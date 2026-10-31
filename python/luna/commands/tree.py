@@ -1,0 +1,93 @@
+from __future__ import annotations
+
+from collections.abc import Iterator, Sequence
+
+from luna.commands.core import Command, Group
+from luna.commands.params import OptionType
+from luna.commands.view import StringView
+from luna.models import InteractionData, InteractionOption
+
+__all__ = ("CommandTree",)
+
+
+class CommandTree:
+    """Lookup tables for prefix names (and aliases) and slash names."""
+
+    __slots__: tuple[str, ...] = ("_commands", "_prefix", "_slash", "case_insensitive")
+
+    case_insensitive: bool
+    _prefix: dict[str, Command]
+    _slash: dict[str, Command]
+    _commands: list[Command]
+
+    def __init__(self, *, case_insensitive: bool = True) -> None:
+        self.case_insensitive = case_insensitive
+        self._prefix = {}
+        self._slash = {}
+        self._commands = []
+
+    def _key(self, name: str) -> str:
+        return name.lower() if self.case_insensitive else name
+
+    def add(self, cmd: Command) -> None:
+        if cmd.prefix:
+            for name in (cmd.name, *cmd.aliases):
+                key = self._key(name)
+                if key in self._prefix:
+                    msg = f"a prefix command named {name!r} already exists"
+                    raise ValueError(msg)
+                self._prefix[key] = cmd
+        if cmd.slash:
+            if cmd.name in self._slash:
+                msg = f"a slash command named {cmd.name!r} already exists"
+                raise ValueError(msg)
+            self._slash[cmd.name] = cmd
+        self._commands.append(cmd)
+
+    def remove(self, cmd: Command) -> None:
+        self._prefix = {k: v for k, v in self._prefix.items() if v is not cmd}
+        self._slash = {k: v for k, v in self._slash.items() if v is not cmd}
+        self._commands = [c for c in self._commands if c is not cmd]
+
+    def __iter__(self) -> Iterator[Command]:
+        return iter(self._commands)
+
+    def walk(self) -> Iterator[Command]:
+        stack = list(reversed(self._commands))
+        while stack:
+            cmd = stack.pop()
+            yield cmd
+            if isinstance(cmd, Group):
+                stack.extend(reversed(cmd.unique_children()))
+
+    def resolve_prefix(self, view: StringView) -> tuple[Command, str] | None:
+        word = view.get_word()
+        if word is None:
+            return None
+        cmd = self._prefix.get(self._key(word))
+        if cmd is None:
+            return None
+        invoked = word
+        while isinstance(cmd, Group):
+            nxt = view.peek_word()
+            child = cmd.children.get(self._key(nxt)) if nxt is not None else None
+            if child is None or not child.prefix:
+                break
+            _ = view.get_word()
+            cmd = child
+            invoked = f"{invoked} {nxt}"
+        return cmd, invoked
+
+    def resolve_slash(self, data: InteractionData) -> tuple[Command, Sequence[InteractionOption]] | None:
+        cmd = self._slash.get(data.name)
+        options: Sequence[InteractionOption] = data.options
+        while cmd is not None and isinstance(cmd, Group):
+            sub = next(
+                (o for o in options if o.type in {OptionType.SUB_COMMAND, OptionType.SUB_COMMAND_GROUP}),
+                None,
+            )
+            if sub is None:
+                return None
+            cmd = cmd.children.get(sub.name)
+            options = sub.options
+        return (cmd, options) if cmd is not None else None

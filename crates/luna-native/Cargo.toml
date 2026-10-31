@@ -1,0 +1,23 @@
+[package]
+name = "luna-native"
+description = "Python bindings for luna-core, imported as luna._native."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+name = "_native"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+luna-core = { path = "../luna-core" }
+bytes.workspace = true
+pyo3 = { version = "0.30", features = ["abi3-py312"] }
+pyo3-async-runtimes = { version = "0.30", features = ["tokio-runtime"] }
+serde_json.workspace = true
+tokio.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"

@@ -1,0 +1,969 @@
+"""The bot: owns the REST client, cache, shards, command tree and background tasks."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import importlib
+import logging
+import os
+import signal
+import sys
+import time
+from collections.abc import Awaitable, Callable, Coroutine, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from types import ModuleType
+from typing import Self, cast
+
+import msgspec
+
+from luna._native import (
+    Cache,
+    GatewayEvent,
+    RedisStore,
+    RestClient,
+    SessionState,
+    ShardManager,
+    decode_snapshot,
+    encode_snapshot,
+    load_snapshot,
+    save_snapshot,
+)
+from luna.cache import CachePolicy
+from luna.cluster.worker import run_worker, supervised
+from luna.commands import (
+    Cog,
+    Command,
+    CommandError,
+    CommandInvokeError,
+    CommandTree,
+    Context,
+    Group,
+)
+from luna.commands import (
+    command as _command,
+)
+from luna.commands import (
+    group as _group,
+)
+from luna.commands import (
+    hybrid_command as _hybrid_command,
+)
+from luna.commands import (
+    hybrid_group as _hybrid_group,
+)
+from luna.commands import (
+    slash_command as _slash_command,
+)
+from luna.commands.app import build_payloads, payloads_equal
+from luna.commands.core import Callback
+from luna.commands.view import StringView
+from luna.runtime.config import Presence, RestConfig, ShardConfig, SnapshotConfig, WatchdogConfig
+from luna.errors import LunaError, SnapshotError
+from luna.events import (
+    DISPATCH_EVENTS,
+    AnyListener,
+    Event,
+    GatewayDispatch,
+    InteractionCreate,
+    Listener,
+    LoopBlocked,
+    MessageCreate,
+    ShardStatus,
+)
+from luna.runtime.intents import Intents
+from luna.metrics import MetricsSink, MultiSink, NullSink
+from luna.models import AllowedMentions, Interaction, InteractionOption
+from luna.rest import HTTPClient, Route
+from luna.runtime.watchdog import BlockReport, LoopWatchdog
+
+__all__ = ("Bot",)
+
+_log = logging.getLogger("luna")
+
+type PrefixResolver = Callable[[Bot, MessageCreate], Awaitable[Sequence[str]]]
+type Handler[E] = Callable[[E], Awaitable[None]]
+
+_AUTOCOMPLETE_RESULT = 8
+_STATS_INTERVAL = 15.0
+
+
+class _AutocompleteChoice(msgspec.Struct):
+    name: str
+    value: str | int | float
+
+
+class _AutocompleteData(msgspec.Struct):
+    choices: list[_AutocompleteChoice]
+
+
+class _AutocompleteResponse(msgspec.Struct):
+    type: int
+    data: _AutocompleteData
+
+
+@dataclass(slots=True)
+class _RestCounters:
+    requests: int = 0
+    rate_limited: int = 0
+    client_errors: int = 0
+    server_errors: int = 0
+    halted: int = 0
+
+
+def _env_ints(name: str) -> list[int] | None:
+    raw = os.environ.get(name)
+    if not raw:
+        return None
+    return [int(v) for v in raw.split(",") if v.strip()]
+
+
+class Bot:
+    """A Discord bot.
+
+    ``Bot(token, intents=..., prefix="!")`` then ``bot.run()``. For process-level control
+    use ``await bot.prepare()``, ``await bot.connect()`` and ``await bot.wait_closed()``,
+    which is what :mod:`luna.cluster` workers do.
+    """
+
+    token: str
+    intents: Intents
+    tree: CommandTree
+    shard_config: ShardConfig
+    snapshot_config: SnapshotConfig | None
+    presence: Presence | None
+    sync_on_start: bool
+    mention_prefix: bool
+    _prefix: str | Sequence[str] | PrefixResolver | None
+    _rest: HTTPClient
+    _cache: Cache
+    _cache_policy: CachePolicy
+    _metrics: MetricsSink
+    _watchdog_config: WatchdogConfig | None
+    _watchdog: LoopWatchdog | None
+    _allowed_mentions: AllowedMentions
+    _listeners: dict[str, list[AnyListener]]
+    _decoders: dict[str, msgspec.json.Decoder[GatewayDispatch]]
+    _cogs: dict[str, Cog[Self]]
+    _cog_parts: dict[str, tuple[list[Command], list[AnyListener]]]
+    _extensions: dict[str, ModuleType]
+    _redis_url: str | None
+    _redis_prefix: str
+    _redis: RedisStore | None
+    _manager: ShardManager | None
+    _application_id: int | None
+    _shard_count: int
+    _shard_ids: list[int]
+    _max_concurrency: int
+    _slots: asyncio.Semaphore
+    _tasks: set[asyncio.Task[None]]
+    _notices: set[asyncio.Future[None]]
+    _background: list[asyncio.Task[None]]
+    _dispatcher: asyncio.Task[None] | None
+    _closed: asyncio.Event
+    _closing: bool
+    _frozen: bool
+    _rest_seen: _RestCounters
+    _session_start: tuple[int, int, float]
+
+    def __init__(
+        self,
+        token: str,
+        *,
+        intents: Intents | None = None,
+        prefix: str | Sequence[str] | PrefixResolver | None = None,
+        mention_prefix: bool = True,
+        cache: CachePolicy | None = None,
+        shards: ShardConfig | None = None,
+        rest: RestConfig | None = None,
+        metrics: MetricsSink | Sequence[MetricsSink] | None = None,
+        watchdog: WatchdogConfig | None = None,
+        snapshot: SnapshotConfig | None = None,
+        redis_url: str | None = None,
+        redis_prefix: str = "luna",
+        allowed_mentions: AllowedMentions | None = None,
+        max_concurrent_handlers: int = 1000,
+        sync_commands: bool = True,
+        case_insensitive: bool = True,
+        presence: Presence | None = None,
+    ) -> None:
+        rest = rest or RestConfig()
+        # The global limit is per token and the invalid request ban is per IP, so workers of
+        # one supervisor (same host, same token) split both budgets between them.
+        workers = max(1, int(os.environ.get("LUNA_CLUSTER_COUNT", "1")))
+        self.token = token
+        self.intents = intents if intents is not None else Intents.default()
+        self._prefix = prefix
+        self.mention_prefix = mention_prefix
+        self._cache_policy = cache or CachePolicy()
+        self._cache = Cache(self._cache_policy.to_native())
+        self._rest = HTTPClient(
+            RestClient(
+                token,
+                base_url=rest.base_url,
+                global_per_second=max(1, rest.global_per_second // workers),
+                invalid_limit=max(1, 10_000 // workers),
+                invalid_warn_ratio=rest.invalid_warn_ratio,
+                invalid_halt_ratio=rest.invalid_halt_ratio,
+                max_retries=rest.max_retries,
+                timeout=rest.timeout,
+            )
+        )
+        if metrics is None:
+            self._metrics = NullSink()
+        elif isinstance(metrics, Sequence):
+            self._metrics = MultiSink(metrics)
+        else:
+            self._metrics = metrics
+        self._watchdog_config = watchdog if watchdog is not None else WatchdogConfig()
+        self._watchdog = None
+        self.shard_config = shards or ShardConfig()
+        self.snapshot_config = snapshot
+        self.presence = presence
+        self.sync_on_start = sync_commands
+        self._allowed_mentions = allowed_mentions or AllowedMentions.users_only()
+        self.tree = CommandTree(case_insensitive=case_insensitive)
+        self._listeners = {}
+        self._decoders = {}
+        self._cogs = {}
+        self._cog_parts = {}
+        self._extensions = {}
+        self._redis_url = redis_url
+        self._redis_prefix = redis_prefix
+        self._redis = None
+        self._manager = None
+        self._application_id = None
+        self._shard_count = 0
+        self._shard_ids = []
+        self._max_concurrency = 1
+        self._slots = asyncio.Semaphore(max_concurrent_handlers)
+        self._tasks = set()
+        self._notices = set()
+        self._background = []
+        self._dispatcher = None
+        self._closed = asyncio.Event()
+        self._closing = False
+        self._frozen = False
+        self._rest_seen = _RestCounters()
+        self._session_start = (1000, 1000, 0.0)
+
+    @property
+    def rest(self) -> HTTPClient:
+        return self._rest
+
+    @property
+    def cache(self) -> Cache:
+        return self._cache
+
+    @property
+    def metrics(self) -> MetricsSink:
+        return self._metrics
+
+    @property
+    def allowed_mentions(self) -> AllowedMentions:
+        return self._allowed_mentions
+
+    @property
+    def application_id(self) -> int:
+        if self._application_id is None:
+            msg = "application_id is known after prepare()"
+            raise LunaError(msg)
+        return self._application_id
+
+    @property
+    def shards(self) -> ShardManager:
+        if self._manager is None:
+            msg = "shards exist after connect()"
+            raise LunaError(msg)
+        return self._manager
+
+    @property
+    def shard_ids(self) -> list[int]:
+        return list(self._shard_ids)
+
+    @property
+    def shard_count(self) -> int:
+        return self._shard_count
+
+    def set_cache_policy(self, policy: CachePolicy) -> None:
+        """Applies a new cache policy immediately; shrinking limits evicts right away."""
+        self._cache_policy = policy
+        self._cache.set_policy(policy.to_native())
+
+    def listen[E: Event](self, event_type: type[E]) -> Callable[[Handler[E]], Handler[E]]:
+        def decorator(fn: Handler[E]) -> Handler[E]:
+            self.add_listener(Listener(event_type, fn))
+            return fn
+
+        return decorator
+
+    def add_listener(self, listener: AnyListener) -> None:
+        self._listeners.setdefault(listener.event_name, []).append(listener)
+        self._update_event_filter()
+
+    def remove_listener(self, listener: AnyListener) -> None:
+        handlers = self._listeners.get(listener.event_name, [])
+        self._listeners[listener.event_name] = [h for h in handlers if h is not listener]
+        self._update_event_filter()
+
+    def _wanted_events(self) -> list[str]:
+        names = {name for name, handlers in self._listeners.items() if handlers and name in DISPATCH_EVENTS}
+        if self._prefix is not None or self.mention_prefix:
+            names.add(MessageCreate.__event_name__)
+        names.add(InteractionCreate.__event_name__)
+        return sorted(names)
+
+    def _update_event_filter(self) -> None:
+        if self._manager is not None:
+            self._manager.set_event_names(self._wanted_events())
+
+    async def dispatch(self, event: Event) -> None:
+        """Runs every listener for ``event``. Built-in and custom event types work the same way."""
+        for listener in self._listeners.get(event.__event_name__, ()):
+            await self._spawn(listener.invoke(event), event.__event_name__)
+
+    def add_command(self, cmd: Command) -> Command:
+        self.tree.add(cmd)
+        return cmd
+
+    def remove_command(self, cmd: Command) -> None:
+        self.tree.remove(cmd)
+
+    def command(
+        self, name: str | None = None, *, description: str = "", aliases: Sequence[str] = ()
+    ) -> Callable[[Callback], Command]:
+        def decorator(fn: Callback) -> Command:
+            return self.add_command(_command(name, description=description, aliases=aliases)(fn))
+
+        return decorator
+
+    def slash_command(self, name: str | None = None, *, description: str = "") -> Callable[[Callback], Command]:
+        def decorator(fn: Callback) -> Command:
+            return self.add_command(_slash_command(name, description=description)(fn))
+
+        return decorator
+
+    def hybrid_command(
+        self, name: str | None = None, *, description: str = "", aliases: Sequence[str] = ()
+    ) -> Callable[[Callback], Command]:
+        def decorator(fn: Callback) -> Command:
+            return self.add_command(_hybrid_command(name, description=description, aliases=aliases)(fn))
+
+        return decorator
+
+    def group(
+        self, name: str | None = None, *, description: str = "", invoke_without_command: bool = False
+    ) -> Callable[[Callback], Group]:
+        def decorator(fn: Callback) -> Group:
+            cmd = _group(name, description=description, invoke_without_command=invoke_without_command)(fn)
+            _ = self.add_command(cmd)
+            return cmd
+
+        return decorator
+
+    def hybrid_group(self, name: str | None = None, *, description: str = "") -> Callable[[Callback], Group]:
+        def decorator(fn: Callback) -> Group:
+            cmd = _hybrid_group(name, description=description)(fn)
+            _ = self.add_command(cmd)
+            return cmd
+
+        return decorator
+
+    @property
+    def cogs(self) -> dict[str, Cog[Self]]:
+        return dict(self._cogs)
+
+    async def add_cog(self, cog: Cog[Self]) -> None:
+        name = cog.qualified_name
+        if name in self._cogs:
+            msg = f"a cog named {name!r} is already loaded"
+            raise LunaError(msg)
+        await cog.cog_load()
+        commands = cog.bound_commands()
+        listeners: list[AnyListener] = list(cog.bound_listeners())
+        added: list[Command] = []
+        try:
+            for cmd in commands:
+                self.tree.add(cmd)
+                added.append(cmd)
+        except ValueError:
+            for cmd in added:
+                self.tree.remove(cmd)
+            await cog.cog_unload()
+            raise
+        for listener in listeners:
+            self.add_listener(listener)
+        self._cogs[name] = cog
+        self._cog_parts[name] = (commands, listeners)
+
+    async def remove_cog(self, name: str) -> Cog[Self] | None:
+        cog = self._cogs.pop(name, None)
+        if cog is None:
+            return None
+        commands, listeners = self._cog_parts.pop(name)
+        for cmd in commands:
+            self.tree.remove(cmd)
+        for listener in listeners:
+            self.remove_listener(listener)
+        await cog.cog_unload()
+        return cog
+
+    async def load_extension(self, name: str) -> None:
+        """Imports ``name`` and awaits its ``setup(bot)`` coroutine."""
+        if name in self._extensions:
+            msg = f"extension {name!r} is already loaded"
+            raise LunaError(msg)
+        module = importlib.import_module(name)
+        setup = cast("Callable[[Bot], Awaitable[None]] | None", module.__dict__.get("setup"))
+        if setup is None:
+            msg = f"extension {name!r} has no setup(bot) function"
+            raise LunaError(msg)
+        await setup(self)
+        self._extensions[name] = module
+
+    async def unload_extension(self, name: str) -> None:
+        module = self._extensions.pop(name, None)
+        if module is None:
+            return
+        for cog_name, cog in list(self._cogs.items()):
+            if type(cog).__module__ == module.__name__:
+                _ = await self.remove_cog(cog_name)
+        teardown = cast("Callable[[Bot], Awaitable[None]] | None", module.__dict__.get("teardown"))
+        if teardown is not None:
+            await teardown(self)
+        _ = sys.modules.pop(name, None)
+
+    async def reload_extension(self, name: str) -> None:
+        """Swaps an extension's code in place. Shards stay connected throughout."""
+        await self.unload_extension(name)
+        await self.load_extension(name)
+
+    async def setup_hook(self) -> None:
+        """Runs once in :meth:`prepare`, before shards connect. Load extensions here."""
+
+    async def on_command_error(self, ctx: Context[Self], error: CommandError) -> None:
+        """Called for errors no command or cog handler dealt with. Override to customise."""
+        if isinstance(error, CommandInvokeError):
+            _log.error("command %s raised", ctx.command.qualified_name, exc_info=error.original)
+            return
+        with contextlib.suppress(LunaError):
+            _ = await ctx.send(str(error), ephemeral=True)
+
+    async def get_prefixes(self, message: MessageCreate) -> list[str]:
+        prefixes: list[str] = []
+        match self._prefix:
+            case None:
+                pass
+            case str() as p:
+                prefixes.append(p)
+            case Sequence() as many:
+                prefixes.extend(many)
+            case resolver:
+                prefixes.extend(await resolver(self, message))
+        if self.mention_prefix and self._application_id is not None:
+            me = self._cache.current_user()
+            if me is not None:
+                prefixes.extend((f"<@{me.id}> ", f"<@!{me.id}> "))
+        return prefixes
+
+    async def prepare(self) -> None:
+        """Logs in over REST, resolves sharding and runs :meth:`setup_hook`. No gateway yet."""
+        app = await self._rest.get_current_application()
+        self._application_id = app.id
+        gateway = await self._rest.get_gateway_bot()
+        limit = gateway.session_start_limit
+        self._max_concurrency = limit.max_concurrency
+        self._session_start = (limit.total, limit.remaining, limit.reset_after / 1000)
+        self._shard_count = int(os.environ.get("LUNA_SHARD_COUNT", "0")) or self.shard_config.count or gateway.shards
+        ids = _env_ints("LUNA_SHARD_IDS") or self.shard_config.ids
+        self._shard_ids = sorted(set(ids)) if ids is not None else list(range(self._shard_count))
+        if self._redis_url is not None:
+            self._redis = await RedisStore.connect(self._redis_url, self._redis_prefix)
+        await self._metrics.start()
+        await self.setup_hook()
+
+    async def restore_snapshot(self) -> list[SessionState]:
+        """Loads the configured snapshot into the cache. Returns sessions still worth resuming."""
+        cfg = self.snapshot_config
+        if cfg is None:
+            return []
+        try:
+            if cfg.redis_key is not None and self._redis is not None:
+                raw = await self._redis.get_bytes(cfg.redis_key)
+                if raw is None:
+                    return []
+                info = decode_snapshot(raw, self._cache, max_bytes=cfg.max_bytes, max_session_age=cfg.max_session_age)
+            elif cfg.path is not None and cfg.path.exists():
+                info = await load_snapshot(
+                    cfg.path, self._cache, max_bytes=cfg.max_bytes, max_session_age=cfg.max_session_age
+                )
+            else:
+                return []
+        except SnapshotError as e:
+            _log.warning("ignoring unreadable snapshot: %s", e)
+            return []
+        _log.info("restored cache snapshot taken %.1fs ago", info.age)
+        if info.shard_count != self._shard_count:
+            return []
+        return [s for s in info.sessions if s.shard_id in self._shard_ids]
+
+    async def write_snapshot(self, sessions: Sequence[SessionState] = ()) -> None:
+        cfg = self.snapshot_config
+        if cfg is None:
+            return
+        if cfg.redis_key is not None and self._redis is not None:
+            data = encode_snapshot(self._cache, sessions, self._shard_count)
+            await self._redis.put_bytes(cfg.redis_key, data)
+        if cfg.path is not None:
+            cfg.path.parent.mkdir(parents=True, exist_ok=True)
+            _ = await save_snapshot(cfg.path, self._cache, sessions, self._shard_count)
+
+    async def connect(self, sessions: Sequence[SessionState] | None = None, *, dispatch: bool = True) -> None:
+        """Starts the shards and the dispatch loop.
+
+        ``sessions`` resume existing gateway sessions instead of identifying; by default they
+        come from Redis (if configured) or the snapshot. With ``dispatch=False`` shards fill
+        the cache but deliver no events until :meth:`set_dispatch` turns delivery on.
+        """
+        if self._manager is not None:
+            msg = "already connected"
+            raise LunaError(msg)
+        if sessions is None:
+            sessions = await self.restore_snapshot()
+            if self._redis is not None:
+                taken = await self._redis.take_sessions(self._shard_ids, self._shard_count)
+                if taken:
+                    sessions = taken
+        total, remaining, reset_after = self._session_start
+        cfg = self.shard_config
+        self._manager = ShardManager(
+            self.token,
+            int(self.intents),
+            self._shard_ids,
+            self._shard_count,
+            gateway_url="wss://gateway.discord.gg",
+            max_concurrency=self._max_concurrency,
+            session_start_total=total,
+            session_start_remaining=remaining,
+            session_start_reset_after=reset_after,
+            identify_reserve=cfg.identify_reserve,
+            large_threshold=cfg.large_threshold,
+            presence=self.presence.to_json() if self.presence is not None else None,
+            compress=cfg.compress,
+            compression=cfg.compression,
+            max_message_size=cfg.max_message_size,
+            event_buffer=cfg.event_buffer,
+            cache=self._cache,
+            redis=self._redis,
+        )
+        self._manager.set_event_names(self._wanted_events())
+        self._manager.set_dispatch(dispatch)
+        if self.sync_on_start and 0 in self._shard_ids:
+            await self.sync_commands()
+        self._manager.start(list(sessions))
+        self._start_watchdog()
+        self._background.extend(
+            (
+                asyncio.create_task(self._sweep_loop(), name="luna-cache-sweep"),
+                asyncio.create_task(self._stats_loop(), name="luna-stats"),
+            )
+        )
+        if self.snapshot_config is not None and self.snapshot_config.interval:
+            self._background.append(asyncio.create_task(self._snapshot_loop(), name="luna-snapshot"))
+        self._dispatcher = asyncio.create_task(self._dispatch_loop(), name="luna-dispatch")
+        _log.info("connecting shards %s of %d", _ranges(self._shard_ids), self._shard_count)
+
+    def set_dispatch(self, enabled: bool) -> None:
+        self.shards.set_dispatch(enabled)
+
+    async def start(self) -> None:
+        await self.prepare()
+        await self.connect()
+        await self.wait_closed()
+
+    async def wait_closed(self) -> None:
+        _ = await self._closed.wait()
+
+    def run(self) -> None:
+        """Runs until interrupted. SIGINT/SIGTERM close cleanly.
+
+        Under :mod:`luna.cluster` (``LUNA_SUPERVISED=1``) the supervisor drives the lifecycle.
+        """
+        if supervised():
+            asyncio.run(run_worker(self))
+            return
+
+        async def main() -> None:
+            loop = asyncio.get_running_loop()
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                with contextlib.suppress(NotImplementedError, RuntimeError):
+                    loop.add_signal_handler(sig, lambda: asyncio.ensure_future(self.close()))
+            try:
+                await self.start()
+            finally:
+                await self.close()
+
+        with contextlib.suppress(KeyboardInterrupt):
+            asyncio.run(main())
+
+    async def handoff(self, snapshot_path: Path | None = None) -> list[SessionState]:
+        """Stops the shards without ending their sessions and returns them for another process.
+
+        Events already received are still handled here; Discord replays everything after the
+        returned sequence numbers to whichever process resumes. The cache and sessions go to
+        ``snapshot_path`` if given, otherwise to the configured snapshot.
+        """
+        manager = self.shards
+        sessions = await manager.freeze()
+        self._frozen = True
+        if self._redis is not None:
+            await self._redis.save_sessions(sessions)
+        await self._drain()
+        if snapshot_path is not None:
+            _ = await save_snapshot(snapshot_path, self._cache, sessions, self._shard_count)
+        else:
+            await self.write_snapshot(sessions)
+        return sessions
+
+    async def close(self, *, keep_sessions: bool | None = None) -> None:
+        """Stops the bot.
+
+        With ``keep_sessions`` (the default when a snapshot or Redis is configured) the
+        gateway sessions stay alive and are saved so the next start resumes them. Otherwise
+        shards close with code 1000 and the sessions end.
+        """
+        if self._closing:
+            return
+        self._closing = True
+        keep = (
+            keep_sessions
+            if keep_sessions is not None
+            else (self.snapshot_config is not None or self._redis is not None)
+        )
+        try:
+            if self._manager is not None and not self._frozen:
+                if keep:
+                    _ = await self.handoff()
+                else:
+                    await self._manager.shutdown()
+                    await self._drain()
+                    await self.write_snapshot()
+            for task in self._background:
+                _ = task.cancel()
+            for task in self._background:
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+            if self._watchdog is not None:
+                self._watchdog.stop()
+            await self._metrics.close()
+        finally:
+            self._closed.set()
+
+    async def _drain(self) -> None:
+        if self._dispatcher is not None:
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._dispatcher
+            self._dispatcher = None
+        if self._tasks:
+            _ = await asyncio.wait(self._tasks, timeout=30)
+
+    async def _spawn(self, coro: Coroutine[None, None, None], label: str) -> None:
+        """Runs a handler as a task. Waits for a free slot first, which backs pressure up
+        through the event queue to the shards instead of growing memory without bound."""
+        _ = await self._slots.acquire()
+        task = asyncio.create_task(self._guard(coro, label))
+        self._tasks.add(task)
+        task.add_done_callback(self._finished)
+
+    def _finished(self, task: asyncio.Task[None]) -> None:
+        self._tasks.discard(task)
+        self._slots.release()
+
+    async def _guard(self, coro: Coroutine[None, None, None], label: str) -> None:
+        started = time.perf_counter()
+        try:
+            await coro
+        except Exception:  # noqa: BLE001 - a failing listener is logged and counted, never fatal
+            self._metrics.increment("luna_handler_errors_total", labels={"event": label})
+            _log.exception("handler for %s raised", label)
+        finally:
+            self._metrics.observe("luna_handler_duration_seconds", time.perf_counter() - started, {"event": label})
+
+    def _decoder(self, name: str) -> msgspec.json.Decoder[GatewayDispatch] | None:
+        decoder = self._decoders.get(name)
+        if decoder is None:
+            cls = DISPATCH_EVENTS.get(name)
+            if cls is None:
+                return None
+            decoder = self._decoders[name] = msgspec.json.Decoder(cast("type[GatewayDispatch]", cls), strict=False)
+        return decoder
+
+    async def _dispatch_loop(self) -> None:
+        manager = self.shards
+        while events := await manager.next_events(512):
+            for ev in events:
+                if ev.is_dispatch:
+                    await self._on_dispatch(ev)
+                else:
+                    await self._on_status(ev)
+
+    async def _on_status(self, ev: GatewayEvent) -> None:
+        shard = str(ev.shard_id)
+        self._metrics.increment("luna_shard_status_changes_total", labels={"shard": shard, "status": ev.name})
+        if ev.name == "fatal":
+            _log.error("shard %d stopped: %s", ev.shard_id, ev.detail)
+        elif ev.detail:
+            _log.warning("shard %d %s: %s", ev.shard_id, ev.name, ev.detail)
+        else:
+            _log.debug("shard %d %s", ev.shard_id, ev.name)
+        await self.dispatch(ShardStatus(ev.shard_id, ev.name, ev.detail))
+
+    async def _on_dispatch(self, ev: GatewayEvent) -> None:
+        name = ev.name
+        data = ev.data
+        self._metrics.increment("luna_gateway_events_total", labels={"event": name})
+        decoder = self._decoder(name)
+        if decoder is None or data is None:
+            return
+        try:
+            event = decoder.decode(data)
+        except (msgspec.DecodeError, msgspec.ValidationError) as e:
+            self._metrics.increment("luna_gateway_decode_errors_total", labels={"event": name})
+            _log.warning("could not decode %s: %s", name, e)
+            return
+        event.shard_id = ev.shard_id
+        await self.dispatch(event)
+        if isinstance(event, MessageCreate) and (self._prefix is not None or self.mention_prefix):
+            await self._spawn(self.process_message(event), "command")
+        elif isinstance(event, InteractionCreate):
+            await self._spawn(self.process_interaction(event), "interaction")
+
+    async def process_message(self, message: MessageCreate) -> None:
+        if message.author.bot or message.webhook_id is not None or not message.content:
+            return
+        content = message.content
+        prefix = next(
+            (p for p in sorted(await self.get_prefixes(message), key=len, reverse=True) if p and content.startswith(p)),
+            None,
+        )
+        if prefix is None:
+            return
+        view = StringView(content[len(prefix) :])
+        resolved = self.tree.resolve_prefix(view)
+        if resolved is None:
+            return
+        cmd, invoked = resolved
+        ctx: Context[Self] = Context(
+            self,
+            cmd,
+            kind="prefix",
+            author=message.author,
+            member=message.member,
+            guild_id=message.guild_id,
+            channel_id=message.channel_id,
+            message=message,
+            prefix=prefix,
+            invoked_with=invoked,
+        )
+        await self._invoke(cmd, ctx, lambda: cmd.parse_text(ctx, view))
+
+    async def process_interaction(self, interaction: Interaction) -> None:
+        data = interaction.data
+        author = interaction.author
+        if data is None or author is None or interaction.channel_id is None:
+            return
+        if interaction.type not in {Interaction.APPLICATION_COMMAND, Interaction.AUTOCOMPLETE}:
+            return
+        resolved = self.tree.resolve_slash(data)
+        if resolved is None:
+            return
+        cmd, options = resolved
+        ctx: Context[Self] = Context(
+            self,
+            cmd,
+            kind="slash",
+            author=author,
+            member=interaction.member,
+            guild_id=interaction.guild_id,
+            channel_id=interaction.channel_id,
+            interaction=interaction,
+            invoked_with=cmd.qualified_name,
+        )
+        if interaction.type == Interaction.AUTOCOMPLETE:
+            await self._autocomplete(cmd, ctx, interaction, options)
+            return
+        await self._invoke(cmd, ctx, lambda: cmd.parse_options(ctx, options, data.resolved))
+
+    async def _autocomplete(
+        self, cmd: Command, ctx: Context[Self], interaction: Interaction, options: Sequence[InteractionOption]
+    ) -> None:
+        focused = next((o for o in options if o.focused), None)
+        if focused is None:
+            return
+        param = next((p for p in cmd.parameters if p.display_name == focused.name), None)
+        if param is None or param.option.autocomplete is None:
+            return
+        choices = await param.option.autocomplete(ctx, str(focused.value or ""))
+        response = _AutocompleteResponse(
+            type=_AUTOCOMPLETE_RESULT,
+            data=_AutocompleteData(choices=[_AutocompleteChoice(c.name[:100], c.value) for c in choices[:25]]),
+        )
+        route = Route.of(
+            "POST",
+            "/interactions/{interaction_id}/{interaction_token}/callback",
+            interaction_id=interaction.id,
+            interaction_token=interaction.token,
+        )
+        _ = await self._rest.raw(route, json=response, authenticated=False)
+
+    async def _invoke(
+        self,
+        cmd: Command,
+        ctx: Context[Self],
+        parse: Callable[[], Awaitable[tuple[list[object], dict[str, object]]]],
+    ) -> None:
+        labels = {"command": cmd.qualified_name, "kind": ctx.kind}
+        started = time.perf_counter()
+        self._metrics.increment("luna_command_invocations_total", labels=labels)
+        try:
+            await cmd.run_checks(ctx)
+            args, kwargs = await parse()
+            await cmd.invoke(ctx, args, kwargs)
+        except CommandError as e:
+            await self._command_error(cmd, ctx, e)
+        except Exception as e:  # noqa: BLE001 - every failure in user code is reported, never raised into the loop
+            wrapped = CommandInvokeError(e)
+            wrapped.__cause__ = e
+            await self._command_error(cmd, ctx, wrapped)
+        finally:
+            self._metrics.observe("luna_command_duration_seconds", time.perf_counter() - started, labels)
+        self._metrics.event(
+            "command_used",
+            {"command": cmd.qualified_name, "kind": ctx.kind, "guild_id": str(ctx.guild_id or "")},
+            distinct_id=str(ctx.author.id),
+        )
+
+    async def _command_error(self, cmd: Command, ctx: Context[Self], error: CommandError) -> None:
+        self._metrics.increment(
+            "luna_command_errors_total", labels={"command": cmd.qualified_name, "error": type(error).__name__}
+        )
+        if cmd.on_error is not None:
+            await cmd.on_error(ctx, error)
+            return
+        if isinstance(cmd.binding, Cog) and await cast("Cog[Self]", cmd.binding).cog_command_error(ctx, error):
+            return
+        await self.on_command_error(ctx, error)
+
+    async def sync_commands(self) -> None:
+        """Uploads slash commands where Discord's copy differs. Unchanged scopes are skipped,
+        which keeps restarts from spending the daily command-creation limit."""
+        app_id = self.application_id
+        scopes = build_payloads(self.tree)
+        _ = scopes.setdefault(None, [])
+        for guild_id, payloads in scopes.items():
+            route = (
+                Route.of("GET", "/applications/{application_id}/commands", application_id=app_id)
+                if guild_id is None
+                else Route.of(
+                    "GET",
+                    "/applications/{application_id}/guilds/{guild_id}/commands",
+                    application_id=app_id,
+                    guild_id=guild_id,
+                )
+            )
+            remote = await self._rest.raw(route)
+            if payloads_equal(payloads, remote):
+                continue
+            _ = await self._rest.bulk_overwrite_commands(app_id, payloads, guild_id)
+            _log.info("synced %d commands to %s", len(payloads), "global" if guild_id is None else f"guild {guild_id}")
+
+    def _start_watchdog(self) -> None:
+        cfg = self._watchdog_config
+        if cfg is None or self._watchdog is not None:
+            return
+        self._watchdog = LoopWatchdog(
+            self._on_block, threshold=cfg.threshold, interval=cfg.interval, ignore_paths=cfg.ignore_paths
+        )
+        self._watchdog.start()
+
+    def _on_block(self, report: BlockReport) -> None:
+        _log.warning("event loop blocked for %.3fs at %s", report.duration, report.location)
+        self._metrics.observe("luna_event_loop_blocked_seconds", report.duration)
+        self._metrics.increment("luna_event_loop_blocks_total", labels={"location": report.location})
+        self._metrics.event("event_loop_blocked", {"duration": report.duration, "location": report.location})
+        event = LoopBlocked(-1, report.duration, report.location, report.stack)
+        task = asyncio.ensure_future(self.dispatch(event))
+        self._notices.add(task)
+        task.add_done_callback(self._notices.discard)
+
+    async def _sweep_loop(self) -> None:
+        while True:
+            await asyncio.sleep(self._cache_policy.sweep_interval)
+            removed = self._cache.sweep()
+            buckets = self._rest.native.sweep()
+            _log.debug("sweep removed %d cache entries and %d rate limit buckets", removed, buckets)
+
+    async def _snapshot_loop(self) -> None:
+        cfg = self.snapshot_config
+        if cfg is None or not cfg.interval:
+            return
+        while True:
+            await asyncio.sleep(cfg.interval)
+            try:
+                await self.write_snapshot()
+            except (SnapshotError, OSError) as e:
+                _log.warning("snapshot failed: %s", e)
+
+    def collect_stats(self) -> None:
+        """Pushes REST, shard and cache figures to the metrics sink. Runs every 15 seconds."""
+        m = self._metrics
+        s = self._rest.stats()
+        seen = self._rest_seen
+        m.increment("luna_rest_requests_total", s.requests - seen.requests)
+        m.increment("luna_rest_rate_limited_total", s.rate_limited - seen.rate_limited)
+        m.increment("luna_rest_client_errors_total", s.client_errors - seen.client_errors)
+        m.increment("luna_rest_server_errors_total", s.server_errors - seen.server_errors)
+        m.increment("luna_rest_halted_total", s.halted - seen.halted)
+        self._rest_seen = _RestCounters(s.requests, s.rate_limited, s.client_errors, s.server_errors, s.halted)
+        for kind, value in (
+            ("unauthorized", s.invalid_unauthorized),
+            ("forbidden", s.invalid_forbidden),
+            ("too_many_requests", s.invalid_too_many_requests),
+        ):
+            m.gauge("luna_rest_invalid_requests_window", value, {"status": kind})
+        m.gauge("luna_rest_invalid_requests_limit", s.invalid_limit)
+        m.gauge("luna_rest_buckets", s.buckets)
+        if s.invalid_total >= s.invalid_limit // 2:
+            _log.warning("%d of %d invalid requests used in the last 10 minutes", s.invalid_total, s.invalid_limit)
+        if self._manager is not None:
+            for info in self._manager.shards():
+                labels = {"shard": str(info.shard_id)}
+                if info.latency is not None:
+                    m.gauge("luna_shard_latency_seconds", info.latency, labels)
+                m.gauge("luna_shard_up", 1.0 if info.status in {"ready", "resumed"} else 0.0, labels)
+        for resource, st in self._cache.stats().items():
+            labels = {"resource": resource}
+            m.gauge("luna_cache_entries", st.len, labels)
+            m.gauge("luna_cache_evictions", st.evictions, labels)
+        m.gauge("luna_handlers_in_flight", len(self._tasks))
+
+    async def _stats_loop(self) -> None:
+        while True:
+            await asyncio.sleep(_STATS_INTERVAL)
+            self.collect_stats()
+
+
+def _ranges(ids: Sequence[int]) -> str:
+    if not ids:
+        return "[]"
+    out: list[str] = []
+    start = prev = ids[0]
+    for i in ids[1:]:
+        if i == prev + 1:
+            prev = i
+            continue
+        out.append(f"{start}-{prev}" if start != prev else str(start))
+        start = prev = i
+    out.append(f"{start}-{prev}" if start != prev else str(start))
+    return ",".join(out)

@@ -1,0 +1,79 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "luna"
+version = "0.1.0"
+description = "A typed Discord library for large bots, with a Rust core."
+readme = "README.md"
+requires-python = ">=3.13"
+license = "MIT"
+dependencies = [
+    "msgspec>=0.19",
+]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Rust",
+    "Typing :: Typed",
+    "Framework :: AsyncIO",
+]
+
+[project.scripts]
+luna-supervisor = "luna.cluster.__main__:main"
+
+[dependency-groups]
+dev = ["basedpyright>=1.31", "pytest>=8.4", "ruff>=0.13"]
+
+[tool.maturin]
+manifest-path = "crates/luna-native/Cargo.toml"
+python-source = "python"
+module-name = "luna._native"
+features = ["pyo3/extension-module"]
+profile = "release"
+
+[tool.uv]
+cache-keys = [{ file = "pyproject.toml" }, { file = "Cargo.toml" }, { file = "Cargo.lock" }, { file = "crates/**/*.rs" }, { file = "crates/**/Cargo.toml" }]
+
+[tool.basedpyright]
+typeCheckingMode = "all"
+pythonVersion = "3.13"
+include = ["python", "tests", "examples"]
+reportAny = "error"
+reportExplicitAny = "error"
+reportIgnoreCommentWithoutRule = "error"
+reportUnnecessaryTypeIgnoreComment = "error"
+reportImplicitOverride = "error"
+reportMissingTypeStubs = "error"
+reportPrivateUsage = "error"
+reportUnusedCallResult = "error"
+
+[tool.ruff]
+line-length = 120
+target-version = "py313"
+src = ["python", "tests"]
+
+[tool.ruff.lint]
+select = ["ALL"]
+ignore = [
+    "D",       # docstrings are written where they explain something, not on every symbol
+    "COM812",  # conflicts with the formatter
+    "ANN401",  # Any is already banned by basedpyright
+    "TD", "FIX",
+    "PLR0913", # Discord payloads have many optional fields; keyword-only arguments mirror them
+    "FBT001", "FBT002",
+    "S101",
+    "A005",    # luna.errors is an intentional module name
+    "CPY001",
+    "TC001", "TC002", "TC003",  # msgspec and dataclasses read annotations at runtime
+    "N818",    # exception names mirror Discord's terms (DeadWebhook, RateLimited)
+    "EM101", "EM102", "TRY003",  # short literal messages read better than a variable per raise
+    "RUF009",  # defaults are frozen dataclasses
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["PLR2004", "SLF001", "INP001", "S106", "EM101", "TRY003"]
+"examples/**" = ["INP001", "T201"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

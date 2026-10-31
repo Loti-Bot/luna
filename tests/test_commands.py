@@ -1,0 +1,269 @@
+from __future__ import annotations
+
+import asyncio
+import enum
+from typing import Annotated, Literal
+
+import msgspec
+import pytest
+
+from luna import Permissions
+from luna.commands import (
+    BadArgument,
+    BucketType,
+    Cog,
+    CommandOnCooldown,
+    CommandTree,
+    Context,
+    MissingArgument,
+    MissingPermissions,
+    NoPrivateMessage,
+    Option,
+    cooldown,
+    group,
+    has_permissions,
+    hybrid_command,
+    hybrid_group,
+    listen,
+)
+from luna.commands.app import build_payloads, payloads_equal
+from luna.commands.view import StringView
+from luna.events import MessageCreate
+from luna.models import InteractionData, InteractionOption, Member, Resolved, User
+from tests.fakes import AUTHOR, FakeBot, message
+
+
+class Color(enum.Enum):
+    RED = 1
+    GREEN = 2
+
+
+class Moderation(Cog):
+    def __init__(self) -> None:
+        self.seen: list[tuple[object, ...]] = []
+        self.events: list[int] = []
+
+    @hybrid_command(description="Ban someone")
+    async def ban(
+        self,
+        ctx: Context[FakeBot],
+        user: User,
+        days: Annotated[int, Option(description="Days of messages", min_value=0, max_value=7)] = 0,
+        *,
+        reason: str = "",
+    ) -> None:
+        self.seen.append((ctx.kind, user.id, days, reason))
+
+    @hybrid_group(description="Settings")
+    async def settings(self, ctx: Context[FakeBot]) -> None:
+        self.seen.append(("settings", ctx.invoked_with))
+
+    @settings.command(description="Pick a color")
+    async def color(self, ctx: Context[FakeBot], value: Color, mode: Literal["light", "dark"] = "dark") -> None:
+        self.seen.append((ctx.kind, value, mode))
+
+    @listen(MessageCreate)
+    async def on_message(self, event: MessageCreate) -> None:
+        self.events.append(event.id)
+
+
+def ctx_for(cmd_bot: FakeBot, content: str, cog: Moderation) -> tuple[Context[FakeBot], StringView]:
+    tree = CommandTree()
+    for c in cog.bound_commands():
+        tree.add(c)
+    view = StringView(content)
+    resolved = tree.resolve_prefix(view)
+    assert resolved is not None
+    cmd, invoked = resolved
+    msg = message(content, mentions=[User(id=600000000000000001, username="target")])
+    ctx: Context[FakeBot] = Context(
+        cmd_bot,
+        cmd,
+        kind="prefix",
+        author=AUTHOR,
+        member=None,
+        guild_id=msg.guild_id,
+        channel_id=msg.channel_id,
+        message=msg,
+        prefix="!",
+        invoked_with=invoked,
+    )
+    return ctx, view
+
+
+def test_string_view_quotes_and_rest() -> None:
+    view = StringView('one "two three" \\"four  rest of line ')
+    assert view.get_word() == "one"
+    assert view.get_word() == "two three"
+    assert view.get_word() == '"four'
+    assert view.rest() == "rest of line"
+    assert view.get_word() is None
+
+
+def test_prefix_parsing_with_mentions_defaults_and_rest() -> None:
+    async def main() -> None:
+        cog = Moderation()
+        bot = FakeBot()
+        ctx, view = ctx_for(bot, "ban <@600000000000000001> 3 being rude", cog)
+        cmd = next(c for c in cog.bound_commands() if c.name == "ban")
+        args, kwargs = await cmd.parse_text(ctx, view)
+        await cmd.invoke(ctx, args, kwargs)
+        assert cog.seen == [("prefix", 600000000000000001, 3, "being rude")]
+
+        ctx, view = ctx_for(bot, "ban <@600000000000000001> 9", cog)
+        with pytest.raises(BadArgument, match="at most 7"):
+            _ = await cmd.parse_text(ctx, view)
+
+        ctx, view = ctx_for(bot, "ban", cog)
+        with pytest.raises(MissingArgument):
+            _ = await cmd.parse_text(ctx, view)
+
+    asyncio.run(main())
+
+
+def test_subcommands_resolve_for_prefix_and_slash() -> None:
+    async def main() -> None:
+        cog = Moderation()
+        bot = FakeBot()
+        ctx, view = ctx_for(bot, "settings color green", cog)
+        assert ctx.command.qualified_name == "settings color"
+        tree = CommandTree()
+        for c in cog.bound_commands():
+            tree.add(c)
+        cmd = tree.resolve_prefix(StringView("settings color green"))
+        assert cmd is not None
+        args, kwargs = await cmd[0].parse_text(ctx, view)
+        assert args == [Color.GREEN, "dark"]
+        assert kwargs == {}
+
+        data = InteractionData(
+            name="settings",
+            options=[
+                InteractionOption(
+                    name="color",
+                    type=1,
+                    options=[
+                        InteractionOption(name="value", type=3, value="red"),
+                        InteractionOption(name="mode", type=3, value="light"),
+                    ],
+                )
+            ],
+        )
+        resolved = tree.resolve_slash(data)
+        assert resolved is not None
+        slash_cmd, options = resolved
+        args, _ = await slash_cmd.parse_options(ctx, options, None)
+        assert args == [Color.RED, "light"]
+
+    asyncio.run(main())
+
+
+def test_slash_member_option_uses_resolved_data() -> None:
+    async def main() -> None:
+        cog = Moderation()
+        bot = FakeBot()
+        ctx, _ = ctx_for(bot, "ban x", cog)
+        cmd = next(c for c in cog.bound_commands() if c.name == "ban")
+        target = User(id=700000000000000001, username="resolved")
+        resolved = Resolved(users={target.id: target}, members={target.id: Member(nick="n")})
+        options = [
+            InteractionOption(name="user", type=6, value=str(target.id)),
+            InteractionOption(name="reason", type=3, value="r"),
+        ]
+        args, kwargs = await cmd.parse_options(ctx, options, resolved)
+        assert args == [target, 0]
+        assert kwargs == {"reason": "r"}
+
+    asyncio.run(main())
+
+
+def test_application_command_payloads() -> None:
+    cog = Moderation()
+    scopes = build_payloads(cog.bound_commands())
+    by_name = {p.name: p for p in scopes[None]}
+    ban = by_name["ban"]
+    assert [o.name for o in ban.options] == ["user", "days", "reason"]
+    assert ban.options[0].required
+    assert ban.options[1].min_value == 0
+    assert ban.options[1].max_value == 7
+    settings = by_name["settings"]
+    assert settings.options[0].type == 1
+    color = settings.options[0].options
+    assert not isinstance(color, msgspec.UnsetType)
+    assert color[0].choices != msgspec.UNSET
+    remote = msgspec.json.encode(list(reversed(scopes[None])))
+    assert payloads_equal(scopes[None], remote)
+    assert not payloads_equal(scopes[None], b"[]")
+
+
+def test_annotated_optional_parameters() -> None:
+    async def tag(
+        ctx: Context[FakeBot],
+        limit: Annotated[int, Option(min_value=1)] | None = None,
+        other: Annotated[str | None, Option(description="x")] = None,
+    ) -> None:
+        del ctx, limit, other
+
+    cmd = hybrid_command()(tag)
+    limit, other = cmd.parameters
+    assert not limit.required
+    assert limit.option.min_value == 1
+    assert other.option.description == "x"
+
+
+def test_slash_names_are_validated() -> None:
+    async def Bad(ctx: Context[FakeBot]) -> None:  # noqa: N802
+        del ctx
+
+    with pytest.raises(ValueError, match="lowercase"):
+        _ = hybrid_command()(Bad)
+
+
+def test_cooldown_and_permission_checks() -> None:
+    async def main() -> None:
+        @cooldown(1, 60, BucketType.USER)
+        @group()
+        async def ping(ctx: Context[FakeBot]) -> None:
+            del ctx
+
+        @has_permissions(Permissions.BAN_MEMBERS)
+        @group()
+        async def kick(ctx: Context[FakeBot]) -> None:
+            del ctx
+
+        bot = FakeBot()
+        msg = message("ping")
+        ctx: Context[FakeBot] = Context(
+            bot, ping, kind="prefix", author=AUTHOR, member=None, guild_id=None, channel_id=1, message=msg
+        )
+        await ping.run_checks(ctx)
+        with pytest.raises(CommandOnCooldown):
+            await ping.run_checks(ctx)
+
+        guild_ctx: Context[FakeBot] = Context(
+            bot, kick, kind="prefix", author=AUTHOR, member=None, guild_id=msg.guild_id, channel_id=1, message=msg
+        )
+        with pytest.raises(MissingPermissions, match="BAN_MEMBERS"):
+            await kick.run_checks(guild_ctx)
+
+        dm_ctx: Context[FakeBot] = Context(
+            bot, kick, kind="prefix", author=AUTHOR, member=None, guild_id=None, channel_id=1
+        )
+        with pytest.raises(NoPrivateMessage):
+            await kick.run_checks(dm_ctx)
+        assert Permissions.ADMINISTRATOR not in dm_ctx.permissions
+
+    asyncio.run(main())
+
+
+def test_cog_collects_listeners_and_binds_per_instance() -> None:
+    async def main() -> None:
+        a, b = Moderation(), Moderation()
+        [listener] = a.bound_listeners()
+        await listener.invoke(MessageCreate(id=1, channel_id=2, author=AUTHOR))
+        await listener.invoke("not an event")
+        assert a.events == [1]
+        assert b.events == []
+        assert {c.name for c in Moderation.__cog_commands__} == {"ban", "settings"}
+
+    asyncio.run(main())

@@ -1,0 +1,151 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+
+import msgspec
+import pytest
+
+from luna._native import Cache, SessionState, decode_snapshot, encode_snapshot, plan_clusters, shard_for_guild
+from luna.cache import CachePolicy, Limit
+from luna.cluster.protocol import Booted, Frozen, Start, decode_supervisor, decode_worker, encode
+from luna.events import DISPATCH_EVENTS, MessageCreate
+from luna.runtime.intents import Intents
+from luna.metrics import CallbackSink, PrometheusSink
+from luna.metrics.base import Measurement
+from luna.runtime.watchdog import BlockReport, LoopWatchdog
+
+GUILD = json.dumps(
+    {
+        "id": "100",
+        "name": "Luna",
+        "owner_id": "1",
+        "member_count": 1,
+        "channels": [{"id": "200", "type": 0, "name": "general"}],
+        "roles": [{"id": "100", "name": "@everyone", "permissions": "3072"}],
+        "members": [{"user": {"id": "2", "username": "m"}, "roles": []}],
+    }
+)
+
+
+def blocking_handler() -> None:
+    time.sleep(0.4)
+
+
+def test_watchdog_names_the_blocking_line() -> None:
+    reports: list[BlockReport] = []
+
+    async def main() -> None:
+        dog = LoopWatchdog(reports.append, threshold=0.1, interval=0.02)
+        dog.start()
+        await asyncio.sleep(0.05)
+        blocking_handler()
+        await asyncio.sleep(0.2)
+        dog.stop()
+
+    asyncio.run(main())
+    assert len(reports) == 1
+    report = reports[0]
+    assert "test_runtime.py" in report.location
+    assert "blocking_handler" in report.location
+    assert 0.25 < report.duration < 0.6
+    assert any("blocking_handler" in line for line in report.stack)
+
+
+def test_prometheus_exposition_and_endpoint() -> None:
+    sink = PrometheusSink(port=0)
+    sink.increment("luna_events_total", labels={"event": 'MESSAGE"CREATE'})
+    sink.gauge("luna_shard_latency_seconds", 0.05, {"shard": "0"})
+    sink.observe("luna_handler_duration_seconds", 0.2)
+    text = sink.render()
+    assert 'luna_events_total{event="MESSAGE\\"CREATE"} 1.0' in text
+    assert 'luna_handler_duration_seconds_bucket{le="0.25"} 1' in text
+    assert 'luna_handler_duration_seconds_bucket{le="0.1"} 0' in text
+    assert "luna_handler_duration_seconds_count 1" in text
+
+    async def main() -> None:
+        await sink.start()
+        server = sink._server  # pyright: ignore[reportPrivateUsage]
+        assert server is not None
+        port: int = server.sockets[0].getsockname()[1]  # pyright: ignore[reportAny]
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(b"GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n")
+        body = await reader.read()
+        writer.close()
+        await sink.close()
+        assert b"200 OK" in body
+        assert b"luna_shard_latency_seconds" in body
+
+    asyncio.run(main())
+
+
+def test_prometheus_series_cap() -> None:
+    sink = PrometheusSink(max_series=2)
+    for i in range(10):
+        sink.increment("x", labels={"i": str(i)})
+    assert sink.render().count("x{") == 2
+
+
+def test_callback_sink() -> None:
+    seen: list[Measurement] = []
+    sink = CallbackSink(seen.append)
+    sink.event("command_used", {"command": "ban"}, distinct_id="1")
+    assert seen[0].kind == "event"
+    assert seen[0].properties == {"command": "ban"}
+
+
+def test_cache_policy_snapshot_round_trip() -> None:
+    cache = Cache(CachePolicy().to_native())
+    cache.apply("GUILD_CREATE", GUILD)
+    assert cache.member_permissions(100, 2, 200) == 3072
+    session = SessionState(0, 1, "abc", "wss://gateway.discord.gg", 42)
+    data = encode_snapshot(cache, [session], 1)
+
+    restored = Cache(CachePolicy.minimal().to_native())
+    info = decode_snapshot(data, restored)
+    assert info.shard_count == 1
+    assert info.sessions[0].sequence == 42
+    guild = restored.guild(100)
+    assert guild is not None
+    assert guild.name == "Luna"
+    assert restored.member(100, 2) is None, "minimal policy does not restore members"
+
+    stale = decode_snapshot(data, Cache(CachePolicy().to_native()), max_session_age=-1)
+    assert stale.sessions == [], "sessions past max_session_age are dropped"
+    with pytest.raises(Exception, match="corrupt"):
+        _ = decode_snapshot(data[:-1] + bytes([data[-1] ^ 0xFF]), restored)
+
+
+def test_runtime_policy_change_evicts() -> None:
+    cache = Cache(CachePolicy().to_native())
+    cache.apply("GUILD_CREATE", GUILD)
+    assert cache.stats()["members"].len == 1
+    cache.set_policy(CachePolicy(members=Limit.off()).to_native())
+    assert cache.stats()["members"].len == 0
+    cache.evict_guild(100)
+    assert cache.guild(100) is None
+    assert cache.channel(200) is None
+
+
+def test_events_decode_string_snowflakes() -> None:
+    payload = b'{"id": "1", "channel_id": "2", "author": {"id": "3", "username": "u"}, "content": "hi"}'
+    event = msgspec.json.decode(payload, type=DISPATCH_EVENTS["MESSAGE_CREATE"], strict=False)
+    assert isinstance(event, MessageCreate)
+    assert event.author.id == 3
+
+
+def test_cluster_planning_and_protocol() -> None:
+    assert plan_clusters(32, 2, 16) == [list(range(16)), list(range(16, 32))]
+    assert shard_for_guild(41771983423143937, 1) == 0
+    assert decode_worker(encode(Booted(pid=5))) == Booted(pid=5)
+    assert decode_worker(encode(Frozen(sessions=["{}"]))) == Frozen(sessions=["{}"])
+    assert decode_supervisor(encode(Start(dispatch=False))) == Start(dispatch=False)
+    with pytest.raises(msgspec.ValidationError):
+        _ = decode_supervisor(b'{"type": "rm -rf"}')
+
+
+def test_intents() -> None:
+    assert Intents.GUILDS | Intents.GUILD_MESSAGES == 513
+    assert Intents.MESSAGE_CONTENT not in Intents.default()
+    assert Intents.MESSAGE_CONTENT in Intents.privileged()
