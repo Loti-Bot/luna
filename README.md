@@ -130,6 +130,9 @@ over the library, tests and example. The only code that touches untyped runtime 
 
 ## Development
 
+The [documentation](docs/index.md) is configured for Read the Docs and includes setup guides and a
+generated comparison of Luna's typed REST endpoints with Discord's API reference.
+
 ```sh
 uv sync                     # builds the Rust extension via maturin
 uv run pytest
