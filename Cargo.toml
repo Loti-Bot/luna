@@ -1,0 +1,38 @@
+[workspace]
+resolver = "3"
+members = ["crates/luna-core", "crates/luna-native"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.88"
+
+[workspace.dependencies]
+bytes = "1"
+crc32fast = "1.5"
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+hmac = "0.12"
+parking_lot = "0.12"
+postcard = { version = "1.1", default-features = false, features = ["use-std"] }
+rand = "0.9"
+redis = { version = "1.8", default-features = false, features = ["tokio-rustls-comp", "tls-rustls-webpki-roots", "connection-manager", "script"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "multipart", "http2", "query"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "0.10"
+songbird = { version = "0.6.1", default-features = false, features = ["driver", "rustls", "tungstenite"] }
+symphonia = { version = "0.5", features = ["mp3", "aac", "isomp4"] }
+thiserror = "2"
+tokio = { version = "1.47", features = ["rt-multi-thread", "macros", "time", "sync", "net", "fs", "io-util"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+tracing = "0.1"
+url = "2.5"
+zstd = { version = "0.13", default-features = false }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "unwind"

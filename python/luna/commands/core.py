@@ -1,0 +1,558 @@
+from __future__ import annotations
+
+import inspect
+import re
+import time
+from collections import OrderedDict
+from collections.abc import Awaitable, Callable, Sequence
+from copy import copy
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import TYPE_CHECKING, Protocol, Self, override, runtime_checkable
+
+from luna._introspect import parameters as raw_parameters
+from luna.commands.errors import (
+    CheckFailure,
+    CommandError,
+    CommandOnCooldown,
+    MissingArgument,
+    MissingPermissions,
+    NoPrivateMessage,
+)
+from luna.commands.params import Parameter, resolve_parameter
+from luna.commands.view import StringView
+from luna.models import InteractionOption, Resolved
+from luna.models.permissions import Permissions
+
+if TYPE_CHECKING:
+    from luna.commands.context import BotLike, Context
+
+__all__ = (
+    "BucketType",
+    "Check",
+    "Command",
+    "Cooldown",
+    "Group",
+    "bot_has_permissions",
+    "check",
+    "command",
+    "cooldown",
+    "group",
+    "guild_only",
+    "has_permissions",
+    "hybrid_command",
+    "hybrid_group",
+    "slash_command",
+)
+
+type AnyContext = Context[BotLike]
+type Callback = Callable[..., Awaitable[None]]
+type Check = Callable[[AnyContext], bool | Awaitable[bool]]
+type ErrorHandler = Callable[[AnyContext, CommandError], Awaitable[None]]
+
+
+@runtime_checkable
+class _CogCheck(Protocol):
+    async def cog_check(self, ctx: AnyContext) -> bool: ...
+
+
+_SLASH_NAME = re.compile(r"[-_\w]{1,32}")
+_DEFAULT_DESCRIPTION = "No description provided."
+
+
+def validate_slash_name(name: str) -> None:
+    if not _SLASH_NAME.fullmatch(name) or name != name.lower():
+        msg = f"slash command name {name!r} must be 1-32 lowercase letters, digits, '-' or '_'"
+        raise ValueError(msg)
+
+
+class BucketType(Enum):
+    GLOBAL = "global"
+    USER = "user"
+    MEMBER = "member"
+    GUILD = "guild"
+    CHANNEL = "channel"
+
+    def key(self, ctx: AnyContext) -> tuple[int, int]:
+        match self:
+            case BucketType.GLOBAL:
+                return (0, 0)
+            case BucketType.USER:
+                return (ctx.author.id, 0)
+            case BucketType.MEMBER:
+                return (ctx.guild_id or 0, ctx.author.id)
+            case BucketType.GUILD:
+                return (ctx.guild_id or ctx.channel_id, 0)
+            case BucketType.CHANNEL:
+                return (ctx.channel_id, 0)
+
+
+@dataclass(slots=True)
+class Cooldown:
+    """``rate`` uses per ``per`` seconds per bucket. Idle buckets are forgotten, oldest first,
+    beyond ``max_buckets`` so a cooldown on a popular command cannot grow without bound."""
+
+    rate: int
+    per: float
+    bucket: BucketType = BucketType.USER
+    max_buckets: int = 10_000
+    _windows: OrderedDict[tuple[int, int], list[float]] = field(
+        default_factory=OrderedDict[tuple[int, int], list[float]]
+    )
+
+    def hit(self, ctx: AnyContext, now: float | None = None) -> float | None:
+        """Records a use. Returns seconds to wait if the bucket is exhausted."""
+        now = time.monotonic() if now is None else now
+        key = self.bucket.key(ctx)
+        window = [t for t in self._windows.pop(key, []) if now - t < self.per]
+        if len(window) >= self.rate:
+            self._windows[key] = window
+            return self.per - (now - window[0])
+        window.append(now)
+        self._windows[key] = window
+        while len(self._windows) > self.max_buckets:
+            _ = self._windows.popitem(last=False)
+        return None
+
+
+class Command:
+    """A prefix command, a slash command, or both (hybrid)."""
+
+    name: str
+    description: str
+    aliases: tuple[str, ...]
+    callback: Callback
+    prefix: bool
+    slash: bool
+    guild_ids: tuple[int, ...] | None
+    nsfw: bool
+    default_member_permissions: Permissions | None
+    guild_only: bool
+    hidden: bool
+    checks: list[Check]
+    cooldown: Cooldown | None
+    parent: Group | None
+    binding: object | None
+    in_cog: bool
+    on_error: ErrorHandler | None
+    _parameters: tuple[Parameter, ...] | None
+
+    def __init__(
+        self,
+        callback: Callback,
+        *,
+        name: str | None = None,
+        description: str = "",
+        aliases: Sequence[str] = (),
+        prefix: bool = True,
+        slash: bool = False,
+        guild_ids: Sequence[int] | None = None,
+        nsfw: bool = False,
+        default_member_permissions: Permissions | None = None,
+        guild_only: bool = False,
+        hidden: bool = False,
+    ) -> None:
+        if not inspect.iscoroutinefunction(callback):
+            msg = f"command callback {callback!r} must be an async function"
+            raise TypeError(msg)
+        self.callback = callback
+        self.name = name or callback.__name__
+        doc = inspect.getdoc(callback)
+        self.description = description or (doc.splitlines()[0] if doc else "")
+        self.aliases = tuple(aliases)
+        self.prefix = prefix
+        self.slash = slash
+        self.guild_ids = tuple(guild_ids) if guild_ids is not None else None
+        self.nsfw = nsfw
+        self.default_member_permissions = default_member_permissions
+        self.guild_only = guild_only
+        self.hidden = hidden
+        self.checks = []
+        self.cooldown = None
+        self.parent = None
+        self.binding = None
+        self.in_cog = False
+        self.on_error = None
+        self._parameters = None
+        if slash:
+            validate_slash_name(self.name)
+
+    @property
+    def qualified_name(self) -> str:
+        return f"{self.parent.qualified_name} {self.name}" if self.parent else self.name
+
+    @property
+    def slash_description(self) -> str:
+        return (self.description or _DEFAULT_DESCRIPTION)[:100]
+
+    @property
+    def parameters(self) -> tuple[Parameter, ...]:
+        if self._parameters is None:
+            raw = raw_parameters(self.callback)
+            skip = 2 if self.in_cog else 1
+            if len(raw) < skip:
+                msg = f"{self.qualified_name}: callback must accept {'self, ' if self.in_cog else ''}ctx"
+                raise TypeError(msg)
+            params = tuple(resolve_parameter(p) for p in raw[skip:])
+            if self.slash and any(p.kind == "variadic" for p in params):
+                msg = f"{self.qualified_name}: *args parameters are not supported by slash commands"
+                raise TypeError(msg)
+            self._parameters = params
+        return self._parameters
+
+    def error(self, handler: ErrorHandler) -> ErrorHandler:
+        """Registers a handler for errors raised by this command."""
+        self.on_error = handler
+        return handler
+
+    def bind(self, instance: object) -> Self:
+        bound = copy(self)
+        bound.binding = instance
+        bound.checks = list(self.checks)
+        return bound
+
+    async def run_checks(self, ctx: AnyContext) -> None:
+        if self.guild_only and ctx.guild_id is None:
+            raise NoPrivateMessage
+        if isinstance(self.binding, _CogCheck) and not await self.binding.cog_check(ctx):
+            msg = "the cog check failed"
+            raise CheckFailure(msg)
+        for predicate in self.checks:
+            outcome = predicate(ctx)
+            passed = await outcome if not isinstance(outcome, bool) else outcome
+            if not passed:
+                msg = f"a check for {self.qualified_name} failed"
+                raise CheckFailure(msg)
+        if self.cooldown is not None:
+            retry = self.cooldown.hit(ctx)
+            if retry is not None:
+                raise CommandOnCooldown(retry)
+
+    async def parse_text(self, ctx: AnyContext, view: StringView) -> tuple[list[object], dict[str, object]]:
+        args: list[object] = []
+        kwargs: dict[str, object] = {}
+        for p in self.parameters:
+            match p.kind:
+                case "positional":
+                    word = view.get_word()
+                    if word is None:
+                        if p.required:
+                            raise MissingArgument(p.display_name)
+                        args.append(p.default)
+                    else:
+                        args.append(await p.convert_text(ctx, word))
+                case "variadic":
+                    while (word := view.get_word()) is not None:
+                        args.append(await p.convert_text(ctx, word))
+                case "rest":
+                    text = view.rest()
+                    if not text:
+                        if p.required:
+                            raise MissingArgument(p.display_name)
+                        kwargs[p.name] = p.default
+                    else:
+                        kwargs[p.name] = await p.convert_text(ctx, text)
+        return args, kwargs
+
+    async def parse_options(
+        self, ctx: AnyContext, options: Sequence[InteractionOption], resolved: Resolved | None
+    ) -> tuple[list[object], dict[str, object]]:
+        by_name = {o.name: o for o in options}
+        args: list[object] = []
+        kwargs: dict[str, object] = {}
+        for p in self.parameters:
+            option = by_name.get(p.display_name)
+            if option is None or option.value is None:
+                if p.required:
+                    raise MissingArgument(p.display_name)
+                value = p.default
+            else:
+                value = await p.convert_option(ctx, option.value, resolved)
+            if p.kind == "rest":
+                kwargs[p.name] = value
+            else:
+                args.append(value)
+        return args, kwargs
+
+    async def invoke(self, ctx: AnyContext, args: Sequence[object], kwargs: dict[str, object]) -> None:
+        if self.binding is not None:
+            await self.callback(self.binding, ctx, *args, **kwargs)
+        else:
+            await self.callback(ctx, *args, **kwargs)
+
+    @override
+    def __repr__(self) -> str:
+        kinds = "hybrid" if self.prefix and self.slash else "slash" if self.slash else "prefix"
+        return f"<{type(self).__name__} {self.qualified_name!r} {kinds}>"
+
+
+class Group(Command):
+    children: dict[str, Command]
+    invoke_without_command: bool
+
+    def __init__(
+        self,
+        callback: Callback,
+        *,
+        name: str | None = None,
+        description: str = "",
+        aliases: Sequence[str] = (),
+        prefix: bool = True,
+        slash: bool = False,
+        guild_ids: Sequence[int] | None = None,
+        default_member_permissions: Permissions | None = None,
+        guild_only: bool = False,
+        invoke_without_command: bool = False,
+    ) -> None:
+        super().__init__(
+            callback,
+            name=name,
+            description=description,
+            aliases=aliases,
+            prefix=prefix,
+            slash=slash,
+            guild_ids=guild_ids,
+            default_member_permissions=default_member_permissions,
+            guild_only=guild_only,
+        )
+        self.children = {}
+        self.invoke_without_command = invoke_without_command
+
+    def add(self, cmd: Command) -> Command:
+        if self.slash:
+            cmd.slash = True
+            validate_slash_name(cmd.name)
+        cmd.prefix = cmd.prefix and self.prefix
+        cmd.parent = self
+        cmd.in_cog = self.in_cog
+        for key in (cmd.name, *cmd.aliases):
+            if key in self.children:
+                msg = f"{self.qualified_name} already has a subcommand {key!r}"
+                raise ValueError(msg)
+            self.children[key] = cmd
+        return cmd
+
+    def command(
+        self, name: str | None = None, *, description: str = "", aliases: Sequence[str] = ()
+    ) -> Callable[[Callback], Command]:
+        def decorator(fn: Callback) -> Command:
+            return self.add(
+                Command(fn, name=name, description=description, aliases=aliases, prefix=self.prefix, slash=self.slash)
+            )
+
+        return decorator
+
+    def group(
+        self, name: str | None = None, *, description: str = "", invoke_without_command: bool = False
+    ) -> Callable[[Callback], Group]:
+        def decorator(fn: Callback) -> Group:
+            sub = Group(
+                fn,
+                name=name,
+                description=description,
+                prefix=self.prefix,
+                slash=self.slash,
+                invoke_without_command=invoke_without_command,
+            )
+            _ = self.add(sub)
+            return sub
+
+        return decorator
+
+    def unique_children(self) -> list[Command]:
+        seen: dict[int, Command] = {}
+        for c in self.children.values():
+            _ = seen.setdefault(id(c), c)
+        return list(seen.values())
+
+    @override
+    def bind(self, instance: object) -> Self:
+        bound = super().bind(instance)
+        bound.children = {}
+        rebound: dict[int, Command] = {}
+        for key, child in self.children.items():
+            new = rebound.get(id(child))
+            if new is None:
+                new = rebound[id(child)] = child.bind(instance)
+                new.parent = bound
+            bound.children[key] = new
+        return bound
+
+
+def command(
+    name: str | None = None,
+    *,
+    description: str = "",
+    aliases: Sequence[str] = (),
+    guild_ids: Sequence[int] | None = None,
+    hidden: bool = False,
+) -> Callable[[Callback], Command]:
+    """A prefix-only command."""
+
+    def decorator(fn: Callback) -> Command:
+        return Command(fn, name=name, description=description, aliases=aliases, guild_ids=guild_ids, hidden=hidden)
+
+    return decorator
+
+
+def slash_command(
+    name: str | None = None,
+    *,
+    description: str = "",
+    guild_ids: Sequence[int] | None = None,
+    nsfw: bool = False,
+    default_member_permissions: Permissions | None = None,
+    guild_only: bool = False,
+) -> Callable[[Callback], Command]:
+    def decorator(fn: Callback) -> Command:
+        return Command(
+            fn,
+            name=name,
+            description=description,
+            prefix=False,
+            slash=True,
+            guild_ids=guild_ids,
+            nsfw=nsfw,
+            default_member_permissions=default_member_permissions,
+            guild_only=guild_only,
+        )
+
+    return decorator
+
+
+def hybrid_command(
+    name: str | None = None,
+    *,
+    description: str = "",
+    aliases: Sequence[str] = (),
+    guild_ids: Sequence[int] | None = None,
+    nsfw: bool = False,
+    default_member_permissions: Permissions | None = None,
+    guild_only: bool = False,
+) -> Callable[[Callback], Command]:
+    """Available as both ``!name`` and ``/name`` from one definition."""
+
+    def decorator(fn: Callback) -> Command:
+        return Command(
+            fn,
+            name=name,
+            description=description,
+            aliases=aliases,
+            prefix=True,
+            slash=True,
+            guild_ids=guild_ids,
+            nsfw=nsfw,
+            default_member_permissions=default_member_permissions,
+            guild_only=guild_only,
+        )
+
+    return decorator
+
+
+def group(
+    name: str | None = None,
+    *,
+    description: str = "",
+    aliases: Sequence[str] = (),
+    invoke_without_command: bool = False,
+    guild_ids: Sequence[int] | None = None,
+) -> Callable[[Callback], Group]:
+    def decorator(fn: Callback) -> Group:
+        return Group(
+            fn,
+            name=name,
+            description=description,
+            aliases=aliases,
+            guild_ids=guild_ids,
+            invoke_without_command=invoke_without_command,
+        )
+
+    return decorator
+
+
+def hybrid_group(
+    name: str | None = None,
+    *,
+    description: str = "",
+    aliases: Sequence[str] = (),
+    invoke_without_command: bool = False,
+    guild_ids: Sequence[int] | None = None,
+    default_member_permissions: Permissions | None = None,
+    guild_only: bool = False,
+) -> Callable[[Callback], Group]:
+    """A group usable as ``!name sub`` and ``/name sub``. Discord does not run the group itself
+    for slash invocations, only its subcommands."""
+
+    def decorator(fn: Callback) -> Group:
+        return Group(
+            fn,
+            name=name,
+            description=description,
+            aliases=aliases,
+            prefix=True,
+            slash=True,
+            guild_ids=guild_ids,
+            invoke_without_command=invoke_without_command,
+            default_member_permissions=default_member_permissions,
+            guild_only=guild_only,
+        )
+
+    return decorator
+
+
+def check[C: Command](predicate: Check) -> Callable[[C], C]:
+    """Adds a predicate run before the command. Apply it above ``@command``."""
+
+    def decorator(cmd: C) -> C:
+        cmd.checks.append(predicate)
+        return cmd
+
+    return decorator
+
+
+def guild_only[C: Command]() -> Callable[[C], C]:
+    def decorator(cmd: C) -> C:
+        cmd.guild_only = True
+        return cmd
+
+    return decorator
+
+
+def has_permissions[C: Command](permissions: Permissions) -> Callable[[C], C]:
+    """Requires the author to hold ``permissions`` in a server channel. Never passes in DMs."""
+
+    def predicate(ctx: AnyContext) -> bool:
+        if ctx.guild_id is None:
+            raise NoPrivateMessage
+        missing = Permissions(permissions & ~ctx.permissions)
+        if missing:
+            raise MissingPermissions(missing)
+        return True
+
+    def decorator(cmd: C) -> C:
+        cmd.checks.append(predicate)
+        if cmd.slash and cmd.default_member_permissions is None:
+            cmd.default_member_permissions = permissions
+        return cmd
+
+    return decorator
+
+
+def bot_has_permissions[C: Command](permissions: Permissions) -> Callable[[C], C]:
+    def predicate(ctx: AnyContext) -> bool:
+        if ctx.guild_id is None:
+            raise NoPrivateMessage
+        missing = Permissions(permissions & ~ctx.bot_permissions)
+        if missing:
+            raise MissingPermissions(missing)
+        return True
+
+    return check(predicate)
+
+
+def cooldown[C: Command](rate: int, per: float, bucket: BucketType = BucketType.USER) -> Callable[[C], C]:
+    def decorator(cmd: C) -> C:
+        cmd.cooldown = Cooldown(rate, per, bucket)
+        return cmd
+
+    return decorator

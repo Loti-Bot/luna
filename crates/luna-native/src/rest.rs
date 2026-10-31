@@ -1,0 +1,165 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use pyo3::prelude::*;
+use pyo3::types::PyBytes;
+
+use luna_core::http::{Attachment, RestClient as CoreClient, RestConfig, RestRequest};
+use luna_core::ratelimit::{InvalidRequestConfig, Route};
+
+use crate::errors;
+
+#[pyclass(frozen, module = "luna._native")]
+pub struct RestResponse {
+    #[pyo3(get)]
+    status: u16,
+    body: Bytes,
+    #[pyo3(get)]
+    retry_after: Option<f64>,
+}
+
+#[pymethods]
+impl RestResponse {
+    #[getter]
+    fn body<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        PyBytes::new(py, &self.body)
+    }
+
+    fn __repr__(&self) -> String {
+        format!("RestResponse(status={}, body=<{} bytes>)", self.status, self.body.len())
+    }
+}
+
+#[pyclass(frozen, module = "luna._native", get_all)]
+pub struct RestStats {
+    requests: u64,
+    success: u64,
+    client_errors: u64,
+    server_errors: u64,
+    rate_limited: u64,
+    global_rate_limited: u64,
+    shared_rate_limited: u64,
+    transport_errors: u64,
+    halted: u64,
+    invalid_unauthorized: u32,
+    invalid_forbidden: u32,
+    invalid_too_many_requests: u32,
+    invalid_total: u32,
+    invalid_limit: u32,
+    buckets: usize,
+    token_rejected: bool,
+}
+
+#[pyclass(frozen, module = "luna._native")]
+pub struct RestClient {
+    inner: Arc<CoreClient>,
+}
+
+#[pymethods]
+impl RestClient {
+    #[new]
+    #[pyo3(signature = (
+        token, *, base_url = None, user_agent = None, global_per_second = 50, invalid_limit = 10_000,
+        invalid_warn_ratio = 0.5, invalid_halt_ratio = 0.9, max_retries = 3, timeout = 30.0, halt_on_unauthorized = true,
+    ))]
+    #[expect(clippy::too_many_arguments)]
+    fn new(
+        token: &str,
+        base_url: Option<String>,
+        user_agent: Option<String>,
+        global_per_second: u32,
+        invalid_limit: u32,
+        invalid_warn_ratio: f32,
+        invalid_halt_ratio: f32,
+        max_retries: u32,
+        timeout: f64,
+        halt_on_unauthorized: bool,
+    ) -> PyResult<Self> {
+        if !(0.0..=1.0).contains(&invalid_halt_ratio) || !(0.0..=1.0).contains(&invalid_warn_ratio) {
+            return Err(pyo3::exceptions::PyValueError::new_err("ratios must be between 0 and 1"));
+        }
+        if !timeout.is_finite() || timeout <= 0.0 {
+            return Err(pyo3::exceptions::PyValueError::new_err("timeout must be positive"));
+        }
+        let mut config = RestConfig::new(token);
+        if let Some(url) = base_url {
+            config.base_url = url;
+        }
+        if let Some(ua) = user_agent {
+            config.user_agent = ua;
+        }
+        config.global_per_second = global_per_second;
+        config.invalid = InvalidRequestConfig {
+            limit: invalid_limit,
+            warn_ratio: invalid_warn_ratio,
+            halt_ratio: invalid_halt_ratio,
+            ..InvalidRequestConfig::default()
+        };
+        config.max_retries = max_retries;
+        config.timeout = Duration::from_secs_f64(timeout);
+        config.halt_on_unauthorized = halt_on_unauthorized;
+        let _guard = pyo3_async_runtimes::tokio::get_runtime().enter();
+        let inner = CoreClient::new(config).map_err(errors::rest)?;
+        Ok(Self { inner })
+    }
+
+    #[pyo3(signature = (method, template, params, *, query = Vec::new(), json = None, files = Vec::new(), reason = None, authenticated = true))]
+    #[expect(clippy::too_many_arguments)]
+    fn request<'py>(
+        &self,
+        py: Python<'py>,
+        method: &str,
+        template: &str,
+        params: Vec<(String, String)>,
+        query: Vec<(String, String)>,
+        json: Option<Vec<u8>>,
+        files: Vec<(String, Vec<u8>, Option<String>)>,
+        reason: Option<String>,
+        authenticated: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let refs: Vec<(&str, &str)> = params.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let route = Route::new(method, template, &refs).map_err(|e| errors::InvalidRoute::new_err(e.to_string()))?;
+        let mut req = RestRequest::new(route);
+        req.query = query;
+        req.json = json.map(Bytes::from);
+        req.files = files
+            .into_iter()
+            .map(|(filename, data, content_type)| Attachment { filename, content_type, data: Bytes::from(data) })
+            .collect();
+        req.reason = reason;
+        req.authenticated = authenticated;
+        let client = Arc::clone(&self.inner);
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let r = client.execute(req).await.map_err(errors::rest)?;
+            Ok(RestResponse { status: r.status, body: r.body, retry_after: r.retry_after.map(|d| d.as_secs_f64()) })
+        })
+    }
+
+    fn stats(&self) -> RestStats {
+        let s = self.inner.stats();
+        RestStats {
+            requests: s.requests,
+            success: s.success,
+            client_errors: s.client_errors,
+            server_errors: s.server_errors,
+            rate_limited: s.rate_limited,
+            global_rate_limited: s.global_rate_limited,
+            shared_rate_limited: s.shared_rate_limited,
+            transport_errors: s.transport_errors,
+            halted: s.halted,
+            invalid_unauthorized: s.invalid_window.unauthorized,
+            invalid_forbidden: s.invalid_window.forbidden,
+            invalid_too_many_requests: s.invalid_window.too_many_requests,
+            invalid_total: s.invalid_window.total(),
+            invalid_limit: s.invalid_limit,
+            buckets: s.buckets,
+            token_rejected: s.token_rejected,
+        }
+    }
+
+    /// Drops idle rate limit buckets. Returns how many were removed.
+    fn sweep(&self) -> usize {
+        self.inner.sweep()
+    }
+}

@@ -1,0 +1,237 @@
+//! Shard placement across clusters, and Redis-backed coordination between processes.
+
+/// Splits `0..total_shards` into `clusters` contiguous ranges.
+///
+/// Ranges are aligned to `max_concurrency` where possible, so each cluster's shards sit in
+/// whole identify buckets and clusters can identify in parallel without contending.
+#[must_use]
+pub fn plan(total_shards: u32, clusters: u32, max_concurrency: u32) -> Vec<Vec<u32>> {
+    let clusters = clusters.clamp(1, total_shards.max(1));
+    let unit = max_concurrency.max(1);
+    let units = total_shards.div_ceil(unit);
+    let mut out = Vec::with_capacity(clusters as usize);
+    if units >= clusters {
+        let (base, extra) = (units / clusters, units % clusters);
+        let mut start = 0;
+        for c in 0..clusters {
+            let n = (base + u32::from(c < extra)) * unit;
+            let end = (start + n).min(total_shards);
+            out.push((start..end).collect());
+            start = end;
+        }
+    } else {
+        let (base, extra) = (total_shards / clusters, total_shards % clusters);
+        let mut start = 0;
+        for c in 0..clusters {
+            let end = start + base + u32::from(c < extra);
+            out.push((start..end).collect());
+            start = end;
+        }
+    }
+    out
+}
+
+#[cfg(feature = "redis")]
+pub mod redis_backend {
+    //! Coordination through Redis for bots whose shards run in several processes or hosts.
+    //!
+    //! `rediss://` verifies the server certificate and hostname against WebPKI roots.
+
+    use std::time::Duration;
+
+    use redis::AsyncCommands;
+    use redis::aio::ConnectionManager;
+
+    use crate::gateway::identify::{GateError, GateFuture, IDENTIFY_INTERVAL, IdentifyGate, SessionStartLimit};
+    use crate::gateway::SessionState;
+
+    const SESSION_TTL_SECS: u64 = 600;
+
+    /// Takes one session start unless only `reserve` remain. `KEYS[1]` is the counter;
+    /// `ARGV` is initial value, `reset_after_ms`, reserve. Returns the remaining count, or -1 when refused.
+    const TAKE_SESSION_START: &str = r"
+        local v = redis.call('GET', KEYS[1])
+        if not v then
+            redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
+            v = ARGV[1]
+        end
+        if tonumber(v) <= tonumber(ARGV[3]) then return -1 end
+        return redis.call('DECR', KEYS[1])
+    ";
+
+    #[derive(Debug, thiserror::Error)]
+    pub enum RedisError {
+        #[error("redis: {0}")]
+        Redis(#[from] redis::RedisError),
+        #[error("invalid key prefix {0:?}: use letters, digits, ':', '-' or '_'")]
+        Prefix(String),
+        #[error("stored session is malformed")]
+        Malformed,
+    }
+
+    #[derive(Clone)]
+    pub struct RedisStore {
+        conn: ConnectionManager,
+        prefix: String,
+    }
+
+    impl std::fmt::Debug for RedisStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("RedisStore").field("prefix", &self.prefix).finish_non_exhaustive()
+        }
+    }
+
+    impl RedisStore {
+        pub async fn connect(url: &str, prefix: &str) -> Result<Self, RedisError> {
+            crate::install_crypto_provider();
+            if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'-' | b'_')) {
+                return Err(RedisError::Prefix(prefix.to_owned()));
+            }
+            let client = redis::Client::open(url)?;
+            let conn = ConnectionManager::new(client).await?;
+            Ok(Self { conn, prefix: prefix.to_owned() })
+        }
+
+        fn key(&self, parts: &str) -> String {
+            format!("{}:{parts}", self.prefix)
+        }
+
+        pub async fn put_bytes(&self, name: &str, value: &[u8], ttl: Option<Duration>) -> Result<(), RedisError> {
+            let mut c = self.conn.clone();
+            let key = self.key(&format!("blob:{name}"));
+            match ttl {
+                Some(ttl) => c.set_ex::<_, _, ()>(key, value, ttl.as_secs().max(1)).await?,
+                None => c.set::<_, _, ()>(key, value).await?,
+            }
+            Ok(())
+        }
+
+        pub async fn get_bytes(&self, name: &str) -> Result<Option<Vec<u8>>, RedisError> {
+            let mut c = self.conn.clone();
+            Ok(c.get(self.key(&format!("blob:{name}"))).await?)
+        }
+
+        pub async fn delete_bytes(&self, name: &str) -> Result<(), RedisError> {
+            let mut c = self.conn.clone();
+            c.del::<_, ()>(self.key(&format!("blob:{name}"))).await?;
+            Ok(())
+        }
+
+        /// Stores sessions for another process to resume. They expire because Discord only
+        /// keeps a disconnected session resumable for a short time.
+        pub async fn save_sessions(&self, sessions: &[SessionState]) -> Result<(), RedisError> {
+            let mut c = self.conn.clone();
+            let mut pipe = redis::pipe();
+            for s in sessions {
+                let json = serde_json::to_string(s).map_err(|_| RedisError::Malformed)?;
+                pipe.set_ex(self.key(&format!("session:{}:{}", s.shard_count, s.shard_id)), json, SESSION_TTL_SECS).ignore();
+            }
+            pipe.query_async::<()>(&mut c).await?;
+            Ok(())
+        }
+
+        /// Removes and returns the stored sessions for these shards, so two processes cannot
+        /// both resume the same session.
+        pub async fn take_sessions(&self, shard_ids: &[u32], shard_count: u32) -> Result<Vec<SessionState>, RedisError> {
+            let mut c = self.conn.clone();
+            let mut out = Vec::new();
+            for id in shard_ids {
+                let raw: Option<String> = redis::cmd("GETDEL").arg(self.key(&format!("session:{shard_count}:{id}"))).query_async(&mut c).await?;
+                if let Some(raw) = raw {
+                    let s: SessionState = serde_json::from_str(&raw).map_err(|_| RedisError::Malformed)?;
+                    if s.shard_id == *id && s.shard_count == shard_count {
+                        out.push(s);
+                    }
+                }
+            }
+            Ok(out)
+        }
+
+        pub async fn publish(&self, channel: &str, message: &str) -> Result<(), RedisError> {
+            let mut c = self.conn.clone();
+            c.publish::<_, _, ()>(self.key(&format!("chan:{channel}")), message).await?;
+            Ok(())
+        }
+    }
+
+    /// Identify gate shared by every process using the same Redis and prefix.
+    #[derive(Debug)]
+    pub struct RedisIdentifyGate {
+        store: RedisStore,
+        limit: SessionStartLimit,
+        reserve: u32,
+    }
+
+    impl RedisIdentifyGate {
+        #[must_use]
+        pub fn new(store: RedisStore, limit: SessionStartLimit, reserve: u32) -> Self {
+            Self { store, limit, reserve }
+        }
+
+        async fn acquire_inner(&self, shard_id: u32) -> Result<(), GateError> {
+            let backend = |e: redis::RedisError| GateError::Backend(e.to_string());
+            let mut c = self.store.conn.clone();
+            let bucket = shard_id % self.limit.max_concurrency.max(1);
+            let key = self.store.key(&format!("identify:{bucket}"));
+            let interval_ms = u64::try_from(IDENTIFY_INTERVAL.as_millis()).unwrap_or(5000);
+            loop {
+                let got: Option<String> =
+                    redis::cmd("SET").arg(&key).arg(shard_id).arg("NX").arg("PX").arg(interval_ms).query_async(&mut c).await.map_err(backend)?;
+                if got.is_some() {
+                    break;
+                }
+                let ttl: i64 = redis::cmd("PTTL").arg(&key).query_async(&mut c).await.map_err(backend)?;
+                let wait = u64::try_from(ttl).unwrap_or(50).clamp(50, interval_ms);
+                tokio::time::sleep(Duration::from_millis(wait)).await;
+            }
+            let remaining: i64 = redis::Script::new(TAKE_SESSION_START)
+                .key(self.store.key("session_starts"))
+                .arg(self.limit.remaining)
+                .arg(u64::try_from(self.limit.reset_after.as_millis()).unwrap_or(86_400_000).max(1))
+                .arg(self.reserve)
+                .invoke_async(&mut c)
+                .await
+                .map_err(backend)?;
+            if remaining < 0 {
+                let ttl: i64 = redis::cmd("PTTL").arg(self.store.key("session_starts")).query_async(&mut c).await.map_err(backend)?;
+                return Err(GateError::DailyLimit {
+                    remaining: self.reserve,
+                    reserve: self.reserve,
+                    reset_in: Duration::from_millis(u64::try_from(ttl).unwrap_or(60_000)),
+                });
+            }
+            Ok(())
+        }
+    }
+
+    impl IdentifyGate for RedisIdentifyGate {
+        fn acquire(&self, shard_id: u32) -> GateFuture<'_> {
+            Box::pin(self.acquire_inner(shard_id))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aligned_to_buckets() {
+        let p = plan(64, 4, 16);
+        assert_eq!(p.len(), 4);
+        assert_eq!(p[0], (0..16).collect::<Vec<_>>());
+        assert_eq!(p[3], (48..64).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn uneven_and_small() {
+        let p = plan(10, 3, 1);
+        assert_eq!(p.iter().map(Vec::len).collect::<Vec<_>>(), vec![4, 3, 3]);
+        let p = plan(4, 2, 16);
+        assert_eq!(p, vec![vec![0, 1], vec![2, 3]]);
+        let p = plan(2, 8, 1);
+        assert_eq!(p.len(), 2);
+        let all: Vec<u32> = plan(37, 5, 4).into_iter().flatten().collect();
+        assert_eq!(all, (0..37).collect::<Vec<_>>());
+    }
+}

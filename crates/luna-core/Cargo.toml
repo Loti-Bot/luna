@@ -1,0 +1,51 @@
+[package]
+name = "luna-core"
+description = "Runtime for the Luna Discord library: REST rate limiting, gateway shards, cache and snapshots."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["redis", "voice"]
+redis = ["dep:redis"]
+voice = ["dep:songbird", "dep:symphonia"]
+
+[dependencies]
+bytes.workspace = true
+crc32fast.workspace = true
+flate2.workspace = true
+futures-util.workspace = true
+hmac.workspace = true
+parking_lot.workspace = true
+postcard.workspace = true
+rand.workspace = true
+redis = { workspace = true, optional = true }
+reqwest.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+songbird = { workspace = true, optional = true }
+symphonia = { workspace = true, optional = true }
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tracing.workspace = true
+url.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+struct_excessive_bools = "allow"
