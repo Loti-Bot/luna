@@ -1,0 +1,59 @@
+name: Sync Discord API docs
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/docs.yml"
+      - "scripts/check_docs.py"
+      - "docs/**"
+      - "tests/test_docs_coverage.py"
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: discord/discord-api-docs
+          ref: main
+          path: upstream
+          sparse-checkout: |
+            /developers/
+            /LICENSE
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Refresh mirrored source
+        run: |
+          rm -rf docs/_discord-api-docs
+          mkdir -p docs/_discord-api-docs
+          cp -a upstream/developers docs/_discord-api-docs/
+          cp upstream/LICENSE docs/_discord-api-docs/
+          cat > docs/_discord-api-docs/SOURCE.md <<EOF
+          Source: https://github.com/discord/discord-api-docs
+          Revision: $(git -C upstream rev-parse HEAD)
+          Content license: CC BY-SA 4.0 (see LICENSE)
+          EOF
+      - name: Update endpoint coverage
+        run: python scripts/check_docs.py --source docs/_discord-api-docs/developers
+      - uses: peter-evans/create-pull-request@v7
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          branch: automation/sync-discord-api-docs
+          delete-branch: true
+          title: "docs: sync Discord API reference"
+          commit-message: "docs: sync Discord API reference"
+          body: |
+            Refreshes the mirrored Discord API documentation and regenerates the Luna REST endpoint
+            coverage report. Merge this pull request to publish the updated docs through Read the Docs.
