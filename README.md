@@ -105,6 +105,14 @@ Only events with a listener cross into Python, so unused event types cost one ca
 - **Resharding**: `reshard 32`. A full new generation identifies with delivery off and fills its cache,
   then delivery switches over and the old generation shuts down. Events that arrive between the two
   switches (a few milliseconds) are dropped, not duplicated.
+- **Autoscaling**: `luna-supervisor --autoscale --shards-per-cluster 16 -- python bot.py` checks
+  Discord's recommended shard count every 30 minutes and reshards (as above, without a gap) when it
+  grows, adding clusters to keep about 16 shards in each. The count is rounded up to a multiple of
+  `max_concurrency`. `--headroom 0.25` runs 25% above the recommendation; `--min-shards` and
+  `--max-shards` bound it. Shrinking is opt-in with `--scale-down`. Scaling waits at least an hour
+  after the previous scale, and is skipped while the daily session-start budget couldn't cover a
+  full re-identify. Type `scale` on stdin to check now. From code, use
+  `AutoScaler(supervisor, fetch, AutoScalePolicy(...)).run()`.
 - **Extensions** can be reloaded in place with `bot.reload_extension("cogs.music")`; shards stay connected.
 - **Operator commands**: `await supervisor.forward("reload", ["music"])` runs the bot's
   `on_supervisor_command` override in every worker and returns each cluster's reply.
@@ -301,6 +309,15 @@ await channel.send("Need help?", components=Tickets().rows(ticket=42))
   to use the application's owner or accepted team members. Assign `bot.owner_ids` to change it live.
 - **Command sync is a diff**: slash commands are uploaded only when Discord's copy differs.
 - **Events are classes, not strings**: `@bot.listen(MessageCreate)` hands you a typed `MessageCreate`.
+
+## Jishaku
+
+`Bot(..., jishaku=True)` adds an owner-only `jsk` group, ported from
+[Jishaku](https://github.com/scarletcafe/jishaku): `jsk py` (async eval with `yield`), `jsk sh`,
+extension reloads, `jsk exec @user #channel <command>`, `jsk permtrace` and more. Turn it on or
+off at runtime with `await bot.enable_jishaku()` / `await bot.disable_jishaku()` or as the
+`luna.jishaku` extension, and switch feature groups with `jsk disable shell` / `jsk enable shell`.
+See [docs/jishaku.md](docs/jishaku.md).
 
 ## Metrics and blocked event loops
 

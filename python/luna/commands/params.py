@@ -17,7 +17,7 @@ from datetime import UTC, datetime
 from enum import IntEnum
 from typing import TYPE_CHECKING, Literal, override
 
-from luna._introspect import RawParameter, annotated_parts, literal_values, union_members
+from luna._introspect import RawParameter, alias_value, annotated_parts, literal_values, union_members
 from luna._native import Member as CachedMember
 from luna._native import User as CachedUser
 from luna.commands.errors import BadArgument
@@ -430,12 +430,15 @@ class Parameter:
 
 
 def _unwrap(name: str, tp: object) -> tuple[object, Option, Converter[object] | None, bool]:
-    """Peels ``Annotated`` and ``| None`` in either order: ``Annotated[T, ...] | None`` and
-    ``Annotated[T | None, ...]`` are both accepted."""
+    """Peels ``Annotated``, ``| None`` and ``type`` aliases in any order: ``Annotated[T, ...] | None``,
+    ``Annotated[T | None, ...]`` and ``Mode | None`` with ``type Mode = Literal[...]`` are all accepted."""
     option = Option()
     converter: Converter[object] | None = None
     optional = False
     while True:
+        if (aliased := alias_value(tp)) is not None:
+            tp = aliased
+            continue
         parts = annotated_parts(tp)
         if parts is not None:
             tp, metadata = parts

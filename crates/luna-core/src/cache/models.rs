@@ -1,10 +1,17 @@
 //! Compact cached representations of Discord resources.
 //!
-//! Snowflakes are `u64`, timestamps are unix milliseconds, image hashes are packed into 16
-//! bytes, and strings are boxed slices without spare capacity. Fields a bot rarely reads from
-//! cache (embeds, attachments, presences) are not stored at all.
+//! Snowflakes are `u64` (optional ones are [`Id`], so `None` costs no extra space), timestamps
+//! are unix milliseconds, image hashes are packed into 16 bytes, and short strings such as names
+//! are stored inline up to 24 bytes instead of in a separate allocation. Fields a bot rarely
+//! reads from cache (embeds, attachments, presences) are not stored at all.
 
+use std::num::NonZeroU64;
+
+pub use compact_str::CompactString;
 use serde::{Deserialize, Serialize};
+
+/// An optional snowflake. Discord never issues id 0, so `Option<Id>` is 8 bytes, not 16.
+pub type Id = NonZeroU64;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ImageHash {
@@ -61,8 +68,8 @@ fn nibble(b: u8) -> u8 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct User {
     pub id: u64,
-    pub username: Box<str>,
-    pub global_name: Option<Box<str>>,
+    pub username: CompactString,
+    pub global_name: Option<CompactString>,
     pub discriminator: u16,
     pub avatar: Option<ImageHash>,
     pub bot: bool,
@@ -73,15 +80,15 @@ pub struct User {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Guild {
     pub id: u64,
-    pub name: Box<str>,
+    pub name: CompactString,
     pub icon: Option<ImageHash>,
     pub owner_id: u64,
     pub member_count: u32,
     pub premium_tier: u8,
     pub unavailable: bool,
     pub large: bool,
-    pub features: Box<[Box<str>]>,
-    pub preferred_locale: Box<str>,
+    pub features: Box<[CompactString]>,
+    pub preferred_locale: CompactString,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,15 +103,15 @@ pub struct Overwrite {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Channel {
     pub id: u64,
-    pub guild_id: Option<u64>,
+    pub guild_id: Option<Id>,
     pub kind: u8,
-    pub name: Option<Box<str>>,
+    pub name: Option<CompactString>,
     pub position: i32,
-    pub parent_id: Option<u64>,
+    pub parent_id: Option<Id>,
     pub topic: Option<Box<str>>,
     pub nsfw: bool,
     pub rate_limit_per_user: u32,
-    pub owner_id: Option<u64>,
+    pub owner_id: Option<Id>,
     pub overwrites: Box<[Overwrite]>,
 }
 
@@ -112,7 +119,7 @@ pub struct Channel {
 pub struct Role {
     pub id: u64,
     pub guild_id: u64,
-    pub name: Box<str>,
+    pub name: CompactString,
     pub color: u32,
     pub position: i32,
     pub permissions: u64,
@@ -126,7 +133,7 @@ pub struct Role {
 pub struct Emoji {
     pub id: u64,
     pub guild_id: u64,
-    pub name: Box<str>,
+    pub name: CompactString,
     pub animated: bool,
     pub available: bool,
     pub managed: bool,
@@ -137,7 +144,7 @@ pub struct Emoji {
 pub struct Member {
     pub guild_id: u64,
     pub user_id: u64,
-    pub nick: Option<Box<str>>,
+    pub nick: Option<CompactString>,
     pub avatar: Option<ImageHash>,
     pub roles: Box<[u64]>,
     pub joined_at: Option<i64>,
@@ -151,7 +158,7 @@ pub struct Member {
 pub struct Message {
     pub id: u64,
     pub channel_id: u64,
-    pub guild_id: Option<u64>,
+    pub guild_id: Option<Id>,
     pub author_id: u64,
     pub content: Box<str>,
     pub edited_at: Option<i64>,
@@ -160,7 +167,7 @@ pub struct Message {
     pub pinned: bool,
     pub tts: bool,
     pub mention_everyone: bool,
-    pub webhook_id: Option<u64>,
+    pub webhook_id: Option<Id>,
     pub attachment_count: u16,
     pub embed_count: u16,
 }
@@ -169,7 +176,7 @@ pub struct Message {
 pub struct VoiceState {
     pub guild_id: u64,
     pub user_id: u64,
-    pub channel_id: Option<u64>,
+    pub channel_id: Option<Id>,
     pub session_id: Box<str>,
     pub self_mute: bool,
     pub self_deaf: bool,

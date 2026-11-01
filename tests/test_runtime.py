@@ -3,17 +3,20 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from typing import override
 
 import msgspec
 import pytest
 
+from luna import Bot, Context
 from luna._native import Cache, SessionState, decode_snapshot, encode_snapshot, plan_clusters, shard_for_guild
 from luna.cache import CachePolicy, Limit
 from luna.cluster.protocol import Booted, Command, Frozen, Reply, Start, decode_supervisor, decode_worker, encode
+from luna.commands import CheckFailure, CommandError
 from luna.events import DISPATCH_EVENTS, MessageCreate
 from luna.metrics import CallbackSink, PrometheusSink
 from luna.metrics.base import Measurement
-from luna.models import Application
+from luna.models import Application, User
 from luna.runtime.intents import Intents
 from luna.runtime.watchdog import BlockReport, LoopWatchdog
 
@@ -161,3 +164,32 @@ def test_intents() -> None:
     assert Intents.GUILDS | Intents.GUILD_MESSAGES == 513
     assert Intents.MESSAGE_CONTENT not in Intents.default()
     assert Intents.MESSAGE_CONTENT in Intents.privileged()
+
+
+def test_global_checks_run_before_every_command() -> None:
+    ran: list[str] = []
+    failures: list[CommandError] = []
+
+    class Checked(Bot):
+        @override
+        async def on_command_error(self, ctx: Context[Bot], error: CommandError) -> None:
+            del ctx
+            failures.append(error)
+
+    bot = Checked("token", prefix="!")
+
+    @bot.command()
+    async def hello(ctx: Context[Bot]) -> None:
+        del ctx
+        ran.append("hello")
+
+    allowed = {"open": True}
+    bot.add_check(lambda ctx: allowed["open"] and ctx.channel_id == 2)
+    message = MessageCreate(id=1, channel_id=2, author=User(id=3, username="ann"), content="!hello")
+
+    asyncio.run(bot.process_message(message))
+    assert ran == ["hello"]
+    allowed["open"] = False
+    asyncio.run(bot.process_message(message))
+    assert ran == ["hello"]
+    assert isinstance(failures[0], CheckFailure)
