@@ -11,10 +11,12 @@ from luna import Permissions
 from luna.commands import (
     BadArgument,
     BucketType,
+    Choice,
     Cog,
     CommandOnCooldown,
     CommandTree,
     Context,
+    Group,
     MissingArgument,
     MissingPermissions,
     NoPrivateMessage,
@@ -207,6 +209,38 @@ def test_application_command_payloads() -> None:
     assert not payloads_equal(scopes[None], b"[]")
 
 
+def test_groups_are_hidden_by_what_every_subcommand_needs() -> None:
+    @hybrid_group(description="Setup")
+    async def setup(_ctx: Context[FakeBot]) -> None: ...
+
+    @has_permissions(Permissions.MANAGE_GUILD | Permissions.MANAGE_ROLES)
+    @setup.command(description="Roles")
+    async def roles(_ctx: Context[FakeBot]) -> None: ...
+
+    @has_permissions(Permissions.MANAGE_GUILD)
+    @setup.command(description="Channel")
+    async def channel(_ctx: Context[FakeBot]) -> None: ...
+
+    @hybrid_group(description="Mixed")
+    async def mixed(_ctx: Context[FakeBot]) -> None: ...
+
+    @has_permissions(Permissions.MANAGE_GUILD)
+    @mixed.command(description="Locked")
+    async def locked(_ctx: Context[FakeBot]) -> None: ...
+
+    @mixed.command(description="Open")
+    async def open_(_ctx: Context[FakeBot]) -> None: ...
+
+    @has_permissions(Permissions.BAN_MEMBERS)
+    @hybrid_command(description="Ban")
+    async def ban(_ctx: Context[FakeBot]) -> None: ...
+
+    by_name = {p.name: p for p in build_payloads([setup, mixed, ban])[None]}
+    assert by_name["setup"].default_member_permissions == str(Permissions.MANAGE_GUILD.value)
+    assert by_name["mixed"].default_member_permissions is None
+    assert by_name["ban"].default_member_permissions == str(Permissions.BAN_MEMBERS.value)
+
+
 def test_annotated_optional_parameters() -> None:
     async def tag(
         ctx: Context[FakeBot],
@@ -325,3 +359,38 @@ def test_type_aliases_resolve_to_what_they_stand_for() -> None:
     assert [choice.value for choice in mode.choices] == ["fast", "slow"]
     assert mode.required
     assert not other.required
+
+
+def test_cog_completers_reach_the_cog_and_flag_the_option() -> None:
+    class Shop(Cog):
+        def __init__(self) -> None:
+            self.items: list[str] = ["apple", "apricot", "banana"]
+
+        @hybrid_group(description="Shop")
+        async def shop(self, _ctx: Context[FakeBot]) -> None: ...
+
+        @shop.command(description="Buy")
+        async def buy(
+            self, _ctx: Context[FakeBot], _item: Annotated[str, Option(name="item")], amount: int = 1
+        ) -> None:
+            del amount
+
+        @buy.autocomplete("_item")
+        async def _items(self, _ctx: Context[FakeBot], current: str) -> list[Choice]:
+            return [Choice(i, i) for i in self.items if i.startswith(current)]
+
+    (shop,) = Shop().bound_commands()
+    options = build_payloads([shop])[None][0].options
+    assert not isinstance(options, msgspec.UnsetType)
+    buy_options = options[0].options
+    assert not isinstance(buy_options, msgspec.UnsetType)
+    assert [o.autocomplete for o in buy_options] == [True, False]
+
+    async def main() -> None:
+        assert isinstance(shop, Group)
+        buy = shop.children["buy"]
+        ctx, _ = ctx_for(FakeBot(), "ban", Moderation())
+        assert [c.value for c in await buy.complete(ctx, "item", "ap")] == ["apple", "apricot"]
+        assert await buy.complete(ctx, "amount", "1") == ()
+
+    asyncio.run(main())

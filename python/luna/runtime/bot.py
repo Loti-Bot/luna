@@ -1028,10 +1028,11 @@ class Bot:
         focused = next((o for o in options if o.focused), None)
         if focused is None:
             return
-        param = next((p for p in cmd.parameters if p.display_name == focused.name), None)
-        if param is None or param.option.autocomplete is None:
-            return
-        choices = await param.option.autocomplete(ctx, str(focused.value or ""))
+        try:
+            choices = await cmd.complete(ctx, focused.name, str(focused.value or ""))
+        except Exception:  # noqa: BLE001 - a broken completer offers nothing rather than an error
+            _log.exception("autocomplete for %s %s raised", cmd.qualified_name, focused.name)
+            choices = ()
         response = _AutocompleteResponse(
             type=_AUTOCOMPLETE_RESULT,
             data=_AutocompleteData(choices=[_AutocompleteChoice(c.name[:100], c.value) for c in choices[:25]]),
