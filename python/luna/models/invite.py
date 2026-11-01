@@ -3,7 +3,6 @@ from __future__ import annotations
 from datetime import datetime
 from typing import ClassVar
 
-import msgspec
 from msgspec import UNSET, UnsetType
 
 from luna.models._state import client
@@ -26,7 +25,7 @@ class Invite(Model, kw_only=True):
     inviter: User | None = None
     target_type: int | None = None
     target_user: User | None = None
-    target_application: msgspec.Raw | None = None
+    target_application: object = None
     approximate_presence_count: int | None = None
     approximate_member_count: int | None = None
     expires_at: datetime | None = None

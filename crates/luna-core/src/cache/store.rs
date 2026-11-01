@@ -4,7 +4,7 @@
 //! 8 bytes per entry and reads only need a shared lock. When the store overflows, the oldest
 //! sixteenth is found with a selection pass and removed in one batch.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -13,6 +13,10 @@ use std::time::Instant;
 use parking_lot::RwLock;
 
 use super::ResourcePolicy;
+
+/// Cache keys are snowflakes, so a fast seeded hash beats the default `SipHash` on every lookup.
+pub type FastMap<K, V> = HashMap<K, V, foldhash::fast::RandomState>;
+pub type FastSet<K> = HashSet<K, foldhash::fast::RandomState>;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Clock(Instant);
@@ -30,11 +34,30 @@ impl Clock {
     }
 }
 
+/// A `touched` value that marks an entry as pinned: never evicted and never expired.
+const PINNED: u32 = u32::MAX;
+
 #[derive(Debug)]
 struct Slot<V> {
     value: Arc<V>,
     touched: AtomicU32,
     written: u32,
+}
+
+impl<V> Slot<V> {
+    fn pinned(&self) -> bool {
+        self.touched.load(Ordering::Relaxed) == PINNED
+    }
+
+    fn touch(&self, now: u32) {
+        if !self.pinned() {
+            self.touched.store(now.min(PINNED - 1), Ordering::Relaxed);
+        }
+    }
+
+    fn expired(&self, policy: &ResourcePolicy, now: u32) -> bool {
+        !self.pinned() && policy.ttl.is_some_and(|ttl| u64::from(now.saturating_sub(self.written)) >= ttl.as_secs())
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -47,7 +70,7 @@ pub struct StoreStats {
 
 #[derive(Debug)]
 pub struct Store<K, V> {
-    map: RwLock<HashMap<K, Slot<V>>>,
+    map: RwLock<FastMap<K, Slot<V>>>,
     policy: RwLock<ResourcePolicy>,
     hits: AtomicU64,
     misses: AtomicU64,
@@ -58,7 +81,7 @@ impl<K: Eq + Hash + Copy, V> Store<K, V> {
     #[must_use]
     pub fn new(policy: ResourcePolicy) -> Self {
         Self {
-            map: RwLock::new(HashMap::new()),
+            map: RwLock::new(FastMap::default()),
             policy: RwLock::new(policy),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
@@ -90,8 +113,8 @@ impl<K: Eq + Hash + Copy, V> Store<K, V> {
         let policy = *self.policy.read();
         let map = self.map.read();
         match map.get(key) {
-            Some(slot) if !Self::expired(&policy, slot.written, now) => {
-                slot.touched.store(now, Ordering::Relaxed);
+            Some(slot) if !slot.expired(&policy, now) => {
+                slot.touch(now);
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 Some(Arc::clone(&slot.value))
             }
@@ -113,13 +136,23 @@ impl<K: Eq + Hash + Copy, V> Store<K, V> {
     }
 
     pub fn insert_arc(&self, key: K, value: Arc<V>, now: u32) {
+        self.put(key, value, now, now.min(PINNED - 1));
+    }
+
+    /// Inserts an entry that capacity eviction and TTL leave alone until it is removed or
+    /// replaced, for the few entries the library itself depends on.
+    pub fn insert_pinned(&self, key: K, value: V, now: u32) {
+        self.put(key, Arc::new(value), now, PINNED);
+    }
+
+    fn put(&self, key: K, value: Arc<V>, now: u32, touched: u32) {
         let policy = *self.policy.read();
         if !policy.enabled {
             return;
         }
         let len = {
             let mut map = self.map.write();
-            map.insert(key, Slot { value, touched: AtomicU32::new(now), written: now });
+            map.insert(key, Slot { value, touched: AtomicU32::new(touched), written: now });
             map.len()
         };
         if policy.max_entries.is_some_and(|max| len > max) {
@@ -133,7 +166,7 @@ impl<K: Eq + Hash + Copy, V> Store<K, V> {
         let Some(slot) = map.get_mut(key) else { return false };
         slot.value = Arc::new(f(&slot.value));
         slot.written = now;
-        slot.touched.store(now, Ordering::Relaxed);
+        slot.touch(now);
         true
     }
 
@@ -160,7 +193,7 @@ impl<K: Eq + Hash + Copy, V> Store<K, V> {
         let mut map = self.map.write();
         let before = map.len();
         if policy.ttl.is_some() {
-            map.retain(|_, s| !Self::expired(&policy, s.written, now));
+            map.retain(|_, s| !s.expired(&policy, now));
         }
         if map.capacity() > map.len().saturating_mul(2).max(64) {
             map.shrink_to_fit();
@@ -175,13 +208,16 @@ impl<K: Eq + Hash + Copy, V> Store<K, V> {
             return;
         }
         let target = max.saturating_sub(max / 16);
-        let excess = map.len() - target;
-        let mut times: Vec<u32> = map.values().map(|s| s.touched.load(Ordering::Relaxed)).collect();
+        let mut times: Vec<u32> = map.values().filter(|s| !s.pinned()).map(|s| s.touched.load(Ordering::Relaxed)).collect();
+        let excess = (map.len() - target).min(times.len());
+        if excess == 0 {
+            return;
+        }
         let (_, cutoff, _) = times.select_nth_unstable(excess - 1);
         let cutoff = *cutoff;
         let mut removed = 0;
         map.retain(|_, s| {
-            if removed < excess && s.touched.load(Ordering::Relaxed) <= cutoff {
+            if removed < excess && !s.pinned() && s.touched.load(Ordering::Relaxed) <= cutoff {
                 removed += 1;
                 false
             } else {
@@ -252,6 +288,23 @@ mod tests {
         assert!(store.peek(&0).is_some(), "recently read entry survives");
         assert!(store.peek(&1).is_none(), "oldest untouched entry is evicted");
         assert!(store.stats().evictions > 0);
+    }
+
+    #[test]
+    fn pinned_entries_survive_eviction_and_ttl() {
+        let policy = ResourcePolicy { enabled: true, max_entries: Some(16), ttl: Some(Duration::from_secs(10)) };
+        let store: Store<u64, u64> = Store::new(policy);
+        store.insert_pinned(0, 0, 0);
+        for i in 1..100 {
+            store.insert(i, i, u32::try_from(i).unwrap());
+        }
+        assert!(store.len() <= 16);
+        assert!(store.get(&0, 1000).is_some(), "pinned entry is neither evicted nor expired");
+        store.sweep(1000);
+        assert!(store.peek(&0).is_some());
+        store.insert(0, 0, 1000);
+        store.sweep(2000);
+        assert!(store.is_empty(), "a plain insert replaces the pin");
     }
 
     #[test]

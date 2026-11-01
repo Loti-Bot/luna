@@ -3,7 +3,6 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, overload
 
-import msgspec
 from msgspec import UNSET, UnsetType
 
 from luna.models._state import client
@@ -31,8 +30,8 @@ class Webhook(Model, kw_only=True):
     avatar: str | None = None
     token: str | None = None
     application_id: int | None = None
-    source_guild: msgspec.Raw | None = None
-    source_channel: msgspec.Raw | None = None
+    source_guild: object = None
+    source_channel: object = None
     url: str | None = None
 
     def _token(self) -> str:

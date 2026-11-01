@@ -279,9 +279,14 @@ _KINDS: tuple[tuple[tuple[type, ...], Kind], ...] = (
 
 
 def _default(info: msgspec.structs.FieldInfo) -> tuple[bool, object]:
+    """The value existing rows get when the column is added. A ``default_factory`` (such as an empty
+    list) counts: it is called once, so a new ``list[int]`` field can join a table that has rows."""
     default = cast("object", info.default)
     if default is msgspec.NODEFAULT:
-        return False, None
+        factory = cast("object", info.default_factory)
+        if factory is msgspec.NODEFAULT or not callable(factory):
+            return False, None
+        default = factory()
     try:
         return True, msgspec.to_builtins(default)
     except TypeError:
