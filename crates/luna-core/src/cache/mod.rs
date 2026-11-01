@@ -8,16 +8,17 @@ mod policy;
 mod store;
 mod wire;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
-pub use models::{Channel, Emoji, Guild, ImageHash, Member, Message, Overwrite, Role, User, VoiceState};
+pub use models::{Channel, CompactString, Emoji, Guild, Id, ImageHash, Member, Message, Overwrite, Role, User, VoiceState};
 pub use policy::{CachePolicy, ResourcePolicy};
-pub use store::{Clock, Store, StoreStats};
+pub use store::{Clock, FastMap, FastSet, Store, StoreStats};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ResourceKind {
@@ -75,6 +76,9 @@ pub struct Cache {
     clock: Clock,
     policy: RwLock<CachePolicy>,
     current_user: RwLock<Option<Arc<User>>>,
+    /// The current user's id, or 0 before READY. Its members are pinned so permission checks
+    /// for the bot keep working however full the member cache gets.
+    self_id: AtomicU64,
     pub guilds: Store<u64, Guild>,
     pub channels: Store<u64, Channel>,
     pub roles: Store<u64, Role>,
@@ -83,9 +87,9 @@ pub struct Cache {
     pub members: Store<(u64, u64), Member>,
     pub messages: Store<u64, Message>,
     pub voice_states: Store<(u64, u64), VoiceState>,
-    guild_channels: Mutex<HashMap<u64, HashSet<u64>>>,
-    guild_roles: Mutex<HashMap<u64, HashSet<u64>>>,
-    channel_messages: Mutex<HashMap<u64, VecDeque<u64>>>,
+    guild_channels: Mutex<FastMap<u64, FastSet<u64>>>,
+    guild_roles: Mutex<FastMap<u64, FastSet<u64>>>,
+    channel_messages: Mutex<FastMap<u64, VecDeque<u64>>>,
 }
 
 fn decode<'a, T: Deserialize<'a>>(event: &str, data: &'a RawValue) -> Option<T> {
@@ -113,9 +117,10 @@ impl Cache {
             voice_states: Store::new(policy.voice_states),
             policy: RwLock::new(policy),
             current_user: RwLock::new(None),
-            guild_channels: Mutex::new(HashMap::new()),
-            guild_roles: Mutex::new(HashMap::new()),
-            channel_messages: Mutex::new(HashMap::new()),
+            self_id: AtomicU64::new(0),
+            guild_channels: Mutex::new(FastMap::default()),
+            guild_roles: Mutex::new(FastMap::default()),
+            channel_messages: Mutex::new(FastMap::default()),
         }
     }
 
@@ -154,6 +159,11 @@ impl Cache {
         self.current_user.read().clone()
     }
 
+    fn set_current_user(&self, user: User) {
+        self.self_id.store(user.id, Ordering::Relaxed);
+        *self.current_user.write() = Some(Arc::new(user));
+    }
+
     #[must_use]
     pub fn guild_channel_ids(&self, guild_id: u64) -> Vec<u64> {
         self.guild_channels.lock().get(&guild_id).map(|s| s.iter().copied().collect()).unwrap_or_default()
@@ -173,7 +183,7 @@ impl Cache {
         if !self.channels.enabled() {
             return;
         }
-        if let Some(g) = channel.guild_id {
+        if let Some(g) = channel.guild_id.map(Id::get) {
             self.guild_channels.lock().entry(g).or_default().insert(channel.id);
         }
         self.channels.insert(channel.id, channel, now);
@@ -181,7 +191,7 @@ impl Cache {
 
     fn drop_channel(&self, id: u64) {
         if let Some(c) = self.channels.remove(&id)
-            && let Some(g) = c.guild_id
+            && let Some(g) = c.guild_id.map(Id::get)
             && let Some(set) = self.guild_channels.lock().get_mut(&g)
         {
             set.remove(&id);
@@ -219,8 +229,11 @@ impl Cache {
         if let Some(user) = user {
             self.put_user(user, now);
         }
-        if self.member_allowed(member.guild_id) {
-            self.members.insert((member.guild_id, member.user_id), member, now);
+        let key = (member.guild_id, member.user_id);
+        if member.user_id == self.self_id.load(Ordering::Relaxed) {
+            self.members.insert_pinned(key, member, now);
+        } else if self.member_allowed(member.guild_id) {
+            self.members.insert(key, member, now);
         }
     }
 
@@ -250,7 +263,7 @@ impl Cache {
         for c in channels {
             self.drop_channel(c);
         }
-        self.channels.retain(|_, c| c.guild_id != Some(guild_id));
+        self.channels.retain(|_, c| c.guild_id.map(Id::get) != Some(guild_id));
         let roles = self.guild_roles.lock().remove(&guild_id).unwrap_or_default();
         for r in roles {
             self.roles.remove(&r);
@@ -258,7 +271,7 @@ impl Cache {
         self.emojis.retain(|_, e| e.guild_id != guild_id);
         self.members.retain(|(g, _), _| *g != guild_id);
         self.voice_states.retain(|(g, _), _| *g != guild_id);
-        self.messages.retain(|_, m| m.guild_id != Some(guild_id));
+        self.messages.retain(|_, m| m.guild_id.map(Id::get) != Some(guild_id));
     }
 
     /// Drops everything belonging to a guild, for bots that only need some guilds cached.
@@ -291,7 +304,7 @@ impl Cache {
         if let Some(channel_id) = channel_id {
             let mut channel = self.channels.peek(&channel_id)?;
             if THREAD_KINDS.contains(&channel.kind) {
-                channel = self.channels.peek(&channel.parent_id?)?;
+                channel = self.channels.peek(&channel.parent_id?.get())?;
             }
             let find = |id: u64| channel.overwrites.iter().find(|o| o.id == id);
             if let Some(o) = find(guild_id) {
@@ -324,14 +337,14 @@ impl Cache {
             "READY" => {
                 if let Some(r) = decode::<wire::Ready>(event, data) {
                     let user = r.user.into_model();
-                    *self.current_user.write() = Some(Arc::new(user.clone()));
+                    self.set_current_user(user.clone());
                     self.put_user(user, now);
                 }
             }
             "USER_UPDATE" => {
                 if let Some(u) = decode::<wire::WireUser>(event, data) {
                     let user = u.into_model();
-                    *self.current_user.write() = Some(Arc::new(user.clone()));
+                    self.set_current_user(user.clone());
                     self.put_user(user, now);
                 }
             }
@@ -571,13 +584,13 @@ impl Cache {
     pub fn restore(&self, dump: CacheDump) {
         let now = self.now();
         if let Some(u) = dump.current_user {
-            *self.current_user.write() = Some(Arc::new(u));
+            self.set_current_user(u);
         }
         for (g, age) in dump.guilds {
             self.guilds.insert_aged(g.id, g, now, age);
         }
         for (c, age) in dump.channels {
-            if let Some(g) = c.guild_id {
+            if let Some(g) = c.guild_id.map(Id::get) {
                 self.guild_channels.lock().entry(g).or_default().insert(c.id);
             }
             self.channels.insert_aged(c.id, c, now, age);
@@ -592,8 +605,11 @@ impl Cache {
         for (u, age) in dump.users {
             self.users.insert_aged(u.id, u, now, age);
         }
+        let self_id = self.self_id.load(Ordering::Relaxed);
         for (m, age) in dump.members {
-            if self.member_allowed(m.guild_id) {
+            if m.user_id == self_id {
+                self.members.insert_pinned((m.guild_id, m.user_id), m, now);
+            } else if self.member_allowed(m.guild_id) {
                 self.members.insert_aged((m.guild_id, m.user_id), m, now, age);
             }
         }
@@ -655,7 +671,7 @@ mod tests {
         let now = cache.now();
         assert_eq!(&*cache.guilds.get(&100, now).unwrap().name, "Luna");
         let channel = cache.channels.get(&200, now).unwrap();
-        assert_eq!(channel.guild_id, Some(100));
+        assert_eq!(channel.guild_id.map(Id::get), Some(100));
         assert_eq!(channel.overwrites[0].deny, 2048);
         assert_eq!(cache.roles.get(&100, now).unwrap().permissions, 1_071_698_660_929);
         assert_eq!(cache.members.get(&(100, 1), now).unwrap().joined_at, Some(1_609_459_200_000));
@@ -735,6 +751,29 @@ mod tests {
         assert_eq!(in_channel & 2048, 0, "@everyone overwrite denies SEND_MESSAGES");
         assert_eq!(cache.member_permissions(100, 1, Some(200)), Some(u64::MAX), "owner has everything");
         assert_eq!(cache.member_permissions(100, 99, None), None);
+    }
+
+    #[test]
+    fn own_member_outlives_a_full_member_cache() {
+        let policy = CachePolicy {
+            members: ResourcePolicy::bounded(16),
+            member_guilds: Some(HashSet::from([7])),
+            ..CachePolicy::default()
+        };
+        let cache = Cache::new(policy);
+        cache.apply("READY", &raw(r#"{"user":{"id":"1","username":"bot"}}"#));
+        cache.apply("GUILD_CREATE", &raw(GUILD));
+        for id in 2..200 {
+            let m = format!(r#"{{"guild_id":"7","user":{{"id":"{id}","username":"m"}},"roles":[]}}"#);
+            cache.apply("GUILD_MEMBER_ADD", &raw(&m));
+        }
+        assert!(cache.members.len() <= 16);
+        assert!(cache.members.peek(&(100, 1)).is_some(), "kept despite member_guilds and the cap");
+        assert!(cache.member_permissions(100, 1, Some(200)).is_some());
+
+        let restored = Cache::new(CachePolicy { members: ResourcePolicy::bounded(1), ..CachePolicy::default() });
+        restored.restore(cache.dump());
+        assert!(restored.members.peek(&(100, 1)).is_some(), "still pinned after a snapshot restore");
     }
 
     #[test]

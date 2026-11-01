@@ -14,8 +14,10 @@ voice = ["dep:songbird", "dep:symphonia", "dep:async-trait"]
 [dependencies]
 async-trait = { workspace = true, optional = true }
 bytes.workspace = true
+compact_str.workspace = true
 crc32fast.workspace = true
 flate2.workspace = true
+foldhash.workspace = true
 futures-util.workspace = true
 hmac.workspace = true
 parking_lot.workspace = true

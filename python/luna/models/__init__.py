@@ -138,7 +138,9 @@ from luna.models.interaction import (
     InteractionData,
     InteractionOption,
     InteractionResponse,
+    ModalPayload,
     Resolved,
+    SubmittedComponent,
 )
 from luna.models.invite import (
     Invite,
@@ -379,6 +381,7 @@ __all__ = (
     "MessagePin",
     "MessageReference",
     "MessageSearch",
+    "ModalPayload",
     "Model",
     "Onboarding",
     "OnboardingEditPayload",
@@ -438,6 +441,7 @@ __all__ = (
     "StickerItem",
     "StickerPack",
     "StringSelect",
+    "SubmittedComponent",
     "Subscription",
     "TargetUsersJob",
     "Team",

@@ -312,3 +312,16 @@ def test_ctx_send_sets_the_components_v2_flag_for_layouts() -> None:
                 _ = await ctx.send("text", components=[TextDisplay(content="hi")])  # pyright: ignore[reportArgumentType]
 
     asyncio.run(main())
+
+
+type Mode = Literal["fast", "slow"]
+
+
+def test_type_aliases_resolve_to_what_they_stand_for() -> None:
+    async def pick(ctx: Context[FakeBot], mode: Mode, other: Mode | None = None) -> None:
+        del ctx, mode, other
+
+    mode, other = hybrid_command(name="pick")(pick).parameters
+    assert [choice.value for choice in mode.choices] == ["fast", "slow"]
+    assert mode.required
+    assert not other.required

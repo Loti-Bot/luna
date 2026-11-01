@@ -446,7 +446,9 @@ fn column_def(d: Dialect, model: &Model, field: usize, inline_pk: bool) -> Strin
     if !f.nullable {
         def.push_str(" NOT NULL");
     }
-    if let Some(lit) = model.defaults[field].as_ref().and_then(|v| literal(d, v)) {
+    // An identity column takes its value from the database; Postgres rejects a DEFAULT beside it,
+    // and the model's `0` only means "assign one".
+    if let Some(lit) = model.defaults[field].as_ref().filter(|_| !f.auto).and_then(|v| literal(d, v)) {
         let _ = write!(def, " DEFAULT {lit}");
     }
     def
@@ -783,6 +785,22 @@ mod tests {
             r#"SELECT "id", "guild_id", "case", "user_id", "reason" FROM "warns" WHERE ("guild_id" = $1 AND "reason" ILIKE $2 ESCAPE '\') ORDER BY "case" DESC NULLS FIRST, "id" ASC NULLS LAST LIMIT 10 OFFSET 5"#
         );
         assert_eq!(stmt.params[1].0, Value::Text("%50\\%%".into()));
+    }
+
+    #[test]
+    fn identity_columns_get_no_default() {
+        let s = Schema::from_json(
+            br#"{"models":[{"name":"Note","table":"notes","primary_key":["id"],"fields":[
+                {"name":"id","column":"id","kind":"int","auto":true,"default":0},
+                {"name":"body","column":"body","kind":"text","default":""}]}]}"#,
+        )
+        .unwrap();
+        let m = s.model("Note").unwrap();
+        for d in [Dialect::Postgres, Dialect::Sqlite] {
+            let sql = create_table(d, m);
+            assert!(!sql.contains("DEFAULT 0"), "{sql}");
+            assert!(sql.contains(r#""body" TEXT NOT NULL DEFAULT ''"#), "{sql}");
+        }
     }
 
     #[test]

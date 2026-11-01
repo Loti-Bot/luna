@@ -290,3 +290,27 @@ def test_misuse_fails_with_a_clear_message() -> None:
 
 def test_password_is_hidden_in_repr() -> None:
     assert "hunter2" not in repr(Database("postgres://bot:hunter2@db.local/luna"))
+
+
+class Settled(Model, table="evolving"):
+    id: PrimaryKey[int]
+    name: str = ""
+
+
+class Evolved(Model, table="evolving"):
+    id: PrimaryKey[int]
+    name: str = ""
+    tags: list[int] = msgspec.field(default_factory=list[int])
+
+
+def test_a_new_column_with_a_default_factory_fills_existing_rows(tmp_path: Path) -> None:
+    async def main() -> None:
+        url = f"sqlite://{(tmp_path / 'evolving.db').as_posix()}"
+        async with Database(url, models=[Settled]) as db:
+            _ = await db.push()
+            _ = await db[Settled].create(Settled(id=1, name="old"))
+        async with Database(url, models=[Evolved]) as db:
+            _ = await db.push()
+            assert await db[Evolved].get(1) == Evolved(id=1, name="old", tags=[])
+
+    asyncio.run(main())

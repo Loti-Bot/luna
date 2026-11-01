@@ -27,18 +27,61 @@ from luna.models.user import User
 if TYPE_CHECKING:
     from luna.rest.route import File
 
-__all__ = ("Interaction", "InteractionData", "InteractionOption", "InteractionResponse", "Resolved")
+__all__ = (
+    "Interaction",
+    "InteractionData",
+    "InteractionOption",
+    "InteractionResponse",
+    "ModalPayload",
+    "Resolved",
+    "SubmittedComponent",
+)
 
 
 _RESPONSE_MESSAGE = 4
 _RESPONSE_DEFERRED = 5
 _RESPONSE_DEFERRED_UPDATE = 6
 _RESPONSE_UPDATE_MESSAGE = 7
+_RESPONSE_MODAL = 9
+_MAX_MODAL_COMPONENTS = 5
+
+
+class ModalPayload(Payload, kw_only=True):
+    """A modal: its id, title and inputs, usually :class:`~luna.models.Label` components around text inputs."""
+
+    custom_id: str
+    title: str
+    components: list[Component]
 
 
 class InteractionResponse(Payload, kw_only=True):
     type: int
-    data: MessagePayload | UnsetType = UNSET
+    data: MessagePayload | ModalPayload | UnsetType = UNSET
+
+
+class SubmittedComponent(Model, kw_only=True):
+    """One component of a submitted modal as Discord sends it back: a label or row around an input."""
+
+    type: int
+    id: int | None = None
+    custom_id: str | None = None
+    value: str | None = None
+    """What was typed into a text input."""
+    values: list[str] = msgspec.field(default_factory=list[str])
+    """What was picked in a select."""
+    component: SubmittedComponent | None = None
+    """The input inside a :class:`~luna.models.Label`."""
+    components: list[SubmittedComponent] = msgspec.field(default_factory=list["SubmittedComponent"])
+    """The inputs inside an action row."""
+
+    def inputs(self) -> list[SubmittedComponent]:
+        """This component, if it is an input, and every input nested in it."""
+        found: list[SubmittedComponent] = [self] if self.custom_id is not None else []
+        if self.component is not None:
+            found.extend(self.component.inputs())
+        for child in self.components:
+            found.extend(child.inputs())
+        return found
 
 
 class Resolved(Model, kw_only=True):
@@ -67,6 +110,8 @@ class InteractionData(Model, kw_only=True):
     custom_id: str | None = None
     component_type: int | None = None
     values: list[str] = msgspec.field(default_factory=list[str])
+    components: list[SubmittedComponent] = msgspec.field(default_factory=list[SubmittedComponent])
+    """A submitted modal's inputs; :meth:`Interaction.modal_values` reads them by ``custom_id``."""
 
 
 class Interaction(Model, kw_only=True):
@@ -158,6 +203,29 @@ class Interaction(Model, kw_only=True):
         )
         response = InteractionResponse(type=_RESPONSE_MESSAGE, data=payload)
         return await client().create_interaction_response(self.id, self.token, response, files)
+
+    async def show_modal(self, custom_id: str, title: str, components: Sequence[Component]) -> None:
+        """Opens a modal as the initial response. Its submission arrives as a ``MODAL_SUBMIT`` interaction
+        with the same ``custom_id``; read the inputs with :meth:`modal_values`.
+
+        Discord allows at most five top-level components, and no modal in reply to a modal submission.
+        """
+        if len(components) > _MAX_MODAL_COMPONENTS:
+            raise ValueError(f"a modal holds at most {_MAX_MODAL_COMPONENTS} components")
+        data = ModalPayload(custom_id=custom_id, title=title[:45], components=list(components))
+        response = InteractionResponse(type=_RESPONSE_MODAL, data=data)
+        _ = await client().create_interaction_response(self.id, self.token, response)
+
+    def modal_values(self) -> dict[str, str | list[str]]:
+        """A submitted modal's inputs by ``custom_id``: the text typed, or the values picked in a select."""
+        if self.data is None:
+            return {}
+        found: dict[str, str | list[str]] = {}
+        for top in self.data.components:
+            for field in top.inputs():
+                if field.custom_id is not None:
+                    found[field.custom_id] = field.value if field.value is not None else list(field.values)
+        return found
 
     async def defer(self, *, ephemeral: bool = False) -> None:
         """Acknowledges the interaction so the response can take up to 15 minutes. Finish with

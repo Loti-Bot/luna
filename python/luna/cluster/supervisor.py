@@ -151,12 +151,12 @@ class Supervisor:
         self._lock = asyncio.Lock()
         self._stopping = False
 
-    def plan(self, shard_count: int | None = None) -> list[ClusterSpec]:
+    def plan(self, shard_count: int | None = None, clusters: int | None = None) -> list[ClusterSpec]:
         count = shard_count or self.shard_count
-        layout = plan_clusters(count, self.clusters, self.max_concurrency)
+        layout = plan_clusters(count, clusters or self.clusters, self.max_concurrency)
         return [ClusterSpec(i, tuple(ids), count) for i, ids in enumerate(layout)]
 
-    async def _spawn(self, spec: ClusterSpec, generation: int) -> WorkerProcess:
+    async def _spawn(self, spec: ClusterSpec, generation: int, peers: int | None = None) -> WorkerProcess:
         env = {
             **self.env,
             "LUNA_SUPERVISED": "1",
@@ -164,7 +164,7 @@ class Supervisor:
             "LUNA_SHARD_IDS": ",".join(map(str, spec.shard_ids)),
             "LUNA_SHARD_COUNT": str(spec.shard_count),
             # Both generations run side by side during a handoff, so budget for twice as many.
-            "LUNA_CLUSTER_COUNT": str(self.clusters * 2),
+            "LUNA_CLUSTER_COUNT": str(peers or self.clusters * 2),
             "LUNA_GENERATION": str(generation),
         }
         process = await asyncio.create_subprocess_exec(
@@ -179,8 +179,8 @@ class Supervisor:
         _log.info("cluster %d gen %d started as pid %d", spec.cluster_id, generation, process.pid)
         return worker
 
-    async def _boot(self, spec: ClusterSpec, generation: int) -> WorkerProcess:
-        worker = await self._spawn(spec, generation)
+    async def _boot(self, spec: ClusterSpec, generation: int, peers: int | None = None) -> WorkerProcess:
+        worker = await self._spawn(spec, generation, peers)
         try:
             _ = await worker.expect(Booted, self.boot_timeout)
         except (WorkerError, TimeoutError):
@@ -219,16 +219,17 @@ class Supervisor:
                 _ = await new.expect(Ready, self.ready_timeout)
                 _log.info("cluster %d now on generation %d", cluster_id, self._generation)
 
-    async def reshard(self, shard_count: int, clusters: int | None = None) -> None:
-        """Moves to a new shard count without a gap in service."""
+    async def reshard(self, shard_count: int, clusters: int | None = None) -> bool:
+        """Moves to a new shard count without a gap in service. Returns ``False`` if the new
+        generation failed to come up, in which case the current one keeps serving unchanged."""
         async with self._lock:
-            if clusters is not None:
-                self.clusters = clusters
             self._generation += 1
             fresh: dict[int, WorkerProcess] = {}
+            specs = self.plan(shard_count, clusters)
+            peers = max(len(self.workers), self.clusters) + len(specs)
             try:
-                for spec in self.plan(shard_count):
-                    worker = await self._boot(spec, self._generation)
+                for spec in specs:
+                    worker = await self._boot(spec, self._generation, peers)
                     worker.send(Start(dispatch=False))
                     _ = await worker.expect(Started, self.boot_timeout)
                     _ = await worker.expect(Ready, self.ready_timeout)
@@ -240,7 +241,7 @@ class Supervisor:
                     with contextlib.suppress(WorkerError):
                         worker.send(Shutdown())
                     await worker.wait(30)
-                return
+                return False
             for old in self.workers.values():
                 old.send(SetDispatch(enabled=False))
             for new in fresh.values():
@@ -253,6 +254,8 @@ class Supervisor:
                 await old.wait(30)
             self.workers = fresh
             self.shard_count = shard_count
+            self.clusters = len(fresh)
+            return True
 
     async def forward(
         self, name: str, args: Sequence[str] = (), *, cluster: int | None = None, within: float = 60.0

@@ -210,3 +210,42 @@ def test_layout_components_switch_the_message_to_components_v2() -> None:
                 _ = await channel.send("text", components=layout)  # pyright: ignore[reportArgumentType]
 
     asyncio.run(main())
+
+
+def test_show_modal_sends_a_modal_and_modal_values_read_the_submission() -> None:
+    from luna.models import Label, TextInput  # noqa: PLC0415 - only this test needs them
+
+    interaction = msgspec.json.decode(
+        b'{"id": "1", "application_id": "2", "type": 2, "token": "tok"}', type=Interaction, strict=False
+    )
+
+    async def main() -> None:
+        async with FakeDiscord(lambda _m, _p: (204, {}, b"")) as fake:
+            _ = bind(_client(fake))
+            field = Label(label="Title", component=TextInput(custom_id="title", style=1))
+            await interaction.show_modal("editor:7", "Edit embed", [field])
+            sent = msgspec.json.decode(fake.bodies[0], type=_Callback)
+            assert sent.type == 9
+            assert sent.data["custom_id"] == "editor:7"
+            assert sent.data["title"] == "Edit embed"
+            with pytest.raises(ValueError, match="at most 5"):
+                await interaction.show_modal("x", "x", [field] * 6)
+
+    asyncio.run(main())
+
+    body = {
+        "id": "1",
+        "application_id": "2",
+        "type": 5,
+        "token": "tok",
+        "data": {
+            "custom_id": "editor:7",
+            "components": [
+                {"type": 18, "id": 1, "component": {"type": 4, "id": 2, "custom_id": "title", "value": "hello"}},
+                {"type": 1, "components": [{"type": 4, "custom_id": "body", "value": ""}]},
+                {"type": 18, "component": {"type": 3, "custom_id": "kind", "values": ["embed"]}},
+            ],
+        },
+    }
+    submitted = msgspec.json.decode(msgspec.json.encode(body), type=Interaction, strict=False)
+    assert submitted.modal_values() == {"title": "hello", "body": "", "kind": ["embed"]}

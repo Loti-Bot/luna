@@ -14,8 +14,25 @@ from typing import Literal, Self
 
 from luna._native import Cache, ResourcePolicy
 from luna._native import CachePolicy as NativeCachePolicy
+from luna._native import Channel as CachedChannel
+from luna._native import Emoji as CachedEmoji
+from luna._native import Guild as CachedGuild
+from luna._native import Member as CachedMember
+from luna._native import Role as CachedRole
+from luna._native import User as CachedUser
 
-__all__ = ("Cache", "CachePolicy", "Limit", "Resource")
+__all__ = (
+    "Cache",
+    "CachePolicy",
+    "CachedChannel",
+    "CachedEmoji",
+    "CachedGuild",
+    "CachedMember",
+    "CachedRole",
+    "CachedUser",
+    "Limit",
+    "Resource",
+)
 
 type Resource = Literal["guilds", "channels", "roles", "emojis", "users", "members", "messages", "voice_states"]
 
