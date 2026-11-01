@@ -300,6 +300,9 @@ await channel.send("Need help?", components=Tickets().rows(ticket=42))
   `days: Annotated[int, Option(min_value=0, max_value=7)] = 0`, `Literal[...]` and `Enum` become
   choices, keyword-only parameters take the rest of the line, `User`/`Member`/`Role`/`PartialChannel`/`Attachment`
   resolve from mentions, the cache, or interaction data.
+- **Autocomplete is a cog method**: `@buy.autocomplete("item")` on
+  `async def _(self, ctx, current: str) -> list[Choice]` offers up to 25 suggestions as the user
+  types. It runs before any checks, so return nothing the caller shouldn't see.
 - **`ctx.send` returns the `Message` in every case**: prefix message, initial interaction response,
   edit of a deferred response, or follow-up.
 - **Mentions are safe by default**: `@everyone` and roles are never pinged unless you pass `allowed_mentions`.
