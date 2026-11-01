@@ -13,7 +13,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
 
-__all__ = ("RawParameter", "annotated_parts", "literal_values", "parameters", "union_members")
+__all__ = ("RawParameter", "alias_value", "annotated_parts", "literal_values", "parameters", "union_members")
 
 _MISSING = object()
 
@@ -71,6 +71,14 @@ def union_members(tp: object) -> tuple[object, ...] | None:
     # `Annotated[T, ...] | None` builds a typing.Union rather than a types.UnionType.
     if isinstance(tp, types.UnionType) or _origin(tp) is typing.Union:  # pyright: ignore[reportDeprecated]
         return _args(tp)
+    return None
+
+
+def alias_value(tp: object) -> object | None:
+    """What a ``type Name = ...`` alias stands for, or ``None`` when ``tp`` is not one."""
+    if isinstance(tp, typing.TypeAliasType):
+        value: object = tp.__value__  # pyright: ignore[reportAny] - an alias's value is any annotation
+        return value
     return None
 
 

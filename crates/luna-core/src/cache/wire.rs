@@ -5,7 +5,7 @@ use std::fmt;
 use serde::de::{self, Deserializer, IgnoredAny, Visitor};
 use serde::Deserialize;
 
-use super::models::{self, ImageHash, parse_timestamp};
+use super::models::{self, CompactString, Id, ImageHash, parse_timestamp};
 
 /// A snowflake, sent by Discord as a string but accepted as a number too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,26 +37,61 @@ fn sfs(v: Option<Vec<Sf>>) -> Box<[u64]> {
     v.unwrap_or_default().into_iter().map(|s| s.0).collect()
 }
 
+impl Sf {
+    fn id(self) -> Option<Id> {
+        Id::new(self.0)
+    }
+}
+
 fn boxed(s: Option<String>) -> Option<Box<str>> {
     s.map(String::into_boxed_str)
 }
 
-fn image(s: Option<&String>) -> Option<ImageHash> {
-    s.map(|h| ImageHash::parse(h))
+/// Parses an optional string field straight from the JSON text, so image hashes, timestamps
+/// and discriminators never get a `String` of their own.
+struct Parsed<T>(fn(&str) -> Option<T>);
+
+impl<'de, T> Visitor<'de> for Parsed<T> {
+    type Value = Option<T>;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a string or null")
+    }
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Option<T>, E> {
+        Ok((self.0)(v))
+    }
+    fn visit_none<E: de::Error>(self) -> Result<Option<T>, E> {
+        Ok(None)
+    }
+    fn visit_unit<E: de::Error>(self) -> Result<Option<T>, E> {
+        Ok(None)
+    }
+    fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Option<T>, D::Error> {
+        d.deserialize_str(self)
+    }
 }
 
-fn ts(s: Option<&String>) -> Option<i64> {
-    s.and_then(|v| parse_timestamp(v))
+fn image<'de, D: Deserializer<'de>>(d: D) -> Result<Option<ImageHash>, D::Error> {
+    d.deserialize_option(Parsed(|s| Some(ImageHash::parse(s))))
+}
+
+fn ts<'de, D: Deserializer<'de>>(d: D) -> Result<Option<i64>, D::Error> {
+    d.deserialize_option(Parsed(parse_timestamp))
+}
+
+fn discriminator<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u16>, D::Error> {
+    d.deserialize_option(Parsed(|s| s.parse().ok()))
 }
 
 #[derive(Debug, Deserialize)]
 pub struct WireUser {
     pub id: Sf,
     #[serde(default)]
-    pub username: String,
-    pub global_name: Option<String>,
-    pub discriminator: Option<String>,
-    pub avatar: Option<String>,
+    pub username: CompactString,
+    pub global_name: Option<CompactString>,
+    #[serde(default, deserialize_with = "discriminator")]
+    pub discriminator: Option<u16>,
+    #[serde(default, deserialize_with = "image")]
+    pub avatar: Option<ImageHash>,
     #[serde(default)]
     pub bot: bool,
     #[serde(default)]
@@ -70,10 +105,10 @@ impl WireUser {
     pub fn into_model(self) -> models::User {
         models::User {
             id: self.id.0,
-            avatar: image(self.avatar.as_ref()),
-            username: self.username.into_boxed_str(),
-            global_name: boxed(self.global_name),
-            discriminator: self.discriminator.and_then(|d| d.parse().ok()).unwrap_or(0),
+            avatar: self.avatar,
+            username: self.username,
+            global_name: self.global_name,
+            discriminator: self.discriminator.unwrap_or(0),
             bot: self.bot,
             system: self.system,
             public_flags: self.public_flags,
@@ -96,7 +131,7 @@ pub struct WireChannel {
     pub guild_id: Option<Sf>,
     #[serde(rename = "type")]
     pub kind: u8,
-    pub name: Option<String>,
+    pub name: Option<CompactString>,
     pub position: Option<i32>,
     pub parent_id: Option<Sf>,
     pub topic: Option<String>,
@@ -112,15 +147,15 @@ impl WireChannel {
     pub fn into_model(self, guild_id: Option<u64>) -> models::Channel {
         models::Channel {
             id: self.id.0,
-            guild_id: self.guild_id.map(|g| g.0).or(guild_id),
+            guild_id: self.guild_id.and_then(Sf::id).or(guild_id.and_then(Id::new)),
             kind: self.kind,
-            name: boxed(self.name),
+            name: self.name,
             position: self.position.unwrap_or(0),
-            parent_id: self.parent_id.map(|p| p.0),
+            parent_id: self.parent_id.and_then(Sf::id),
             topic: boxed(self.topic),
             nsfw: self.nsfw,
             rate_limit_per_user: self.rate_limit_per_user.unwrap_or(0),
-            owner_id: self.owner_id.map(|o| o.0),
+            owner_id: self.owner_id.and_then(Sf::id),
             overwrites: self
                 .permission_overwrites
                 .unwrap_or_default()
@@ -134,7 +169,7 @@ impl WireChannel {
 #[derive(Debug, Deserialize)]
 pub struct WireRole {
     pub id: Sf,
-    pub name: String,
+    pub name: CompactString,
     #[serde(default)]
     pub color: u32,
     #[serde(default)]
@@ -146,7 +181,8 @@ pub struct WireRole {
     pub managed: bool,
     #[serde(default)]
     pub mentionable: bool,
-    pub icon: Option<String>,
+    #[serde(default, deserialize_with = "image")]
+    pub icon: Option<ImageHash>,
 }
 
 impl WireRole {
@@ -155,8 +191,8 @@ impl WireRole {
         models::Role {
             id: self.id.0,
             guild_id,
-            icon: image(self.icon.as_ref()),
-            name: self.name.into_boxed_str(),
+            icon: self.icon,
+            name: self.name,
             color: self.color,
             position: self.position,
             permissions: self.permissions.0,
@@ -170,7 +206,7 @@ impl WireRole {
 #[derive(Debug, Deserialize)]
 pub struct WireEmoji {
     pub id: Option<Sf>,
-    pub name: Option<String>,
+    pub name: Option<CompactString>,
     #[serde(default)]
     pub animated: bool,
     #[serde(default = "yes")]
@@ -190,7 +226,7 @@ impl WireEmoji {
         Some(models::Emoji {
             id: self.id?.0,
             guild_id,
-            name: self.name.unwrap_or_default().into_boxed_str(),
+            name: self.name.unwrap_or_default(),
             animated: self.animated,
             available: self.available,
             managed: self.managed,
@@ -203,12 +239,16 @@ impl WireEmoji {
 pub struct WireMember {
     pub user: Option<WireUser>,
     pub guild_id: Option<Sf>,
-    pub nick: Option<String>,
-    pub avatar: Option<String>,
+    pub nick: Option<CompactString>,
+    #[serde(default, deserialize_with = "image")]
+    pub avatar: Option<ImageHash>,
     pub roles: Option<Vec<Sf>>,
-    pub joined_at: Option<String>,
-    pub premium_since: Option<String>,
-    pub communication_disabled_until: Option<String>,
+    #[serde(default, deserialize_with = "ts")]
+    pub joined_at: Option<i64>,
+    #[serde(default, deserialize_with = "ts")]
+    pub premium_since: Option<i64>,
+    #[serde(default, deserialize_with = "ts")]
+    pub communication_disabled_until: Option<i64>,
     #[serde(default)]
     pub flags: u32,
     #[serde(default)]
@@ -224,11 +264,11 @@ impl WireMember {
         let member = models::Member {
             guild_id: self.guild_id.map_or(guild_id, |g| g.0),
             user_id,
-            avatar: image(self.avatar.as_ref()),
-            joined_at: ts(self.joined_at.as_ref()),
-            premium_since: ts(self.premium_since.as_ref()),
-            communication_disabled_until: ts(self.communication_disabled_until.as_ref()),
-            nick: boxed(self.nick),
+            avatar: self.avatar,
+            joined_at: self.joined_at,
+            premium_since: self.premium_since,
+            communication_disabled_until: self.communication_disabled_until,
+            nick: self.nick,
             roles: sfs(self.roles),
             flags: self.flags,
             pending: self.pending,
@@ -245,7 +285,8 @@ pub struct WireMessage {
     pub author: Option<WireUser>,
     pub member: Option<WireMember>,
     pub content: Option<String>,
-    pub edited_timestamp: Option<String>,
+    #[serde(default, deserialize_with = "ts")]
+    pub edited_timestamp: Option<i64>,
     #[serde(rename = "type")]
     pub kind: Option<u8>,
     pub flags: Option<u32>,
@@ -274,16 +315,16 @@ impl WireMessage {
         Some(models::Message {
             id: self.id.0,
             channel_id: self.channel_id.0,
-            guild_id: self.guild_id.map(|g| g.0).or(base.and_then(|b| b.guild_id)),
+            guild_id: self.guild_id.and_then(Sf::id).or(base.and_then(|b| b.guild_id)),
             author_id,
             content,
-            edited_at: ts(self.edited_timestamp.as_ref()).or(base.and_then(|b| b.edited_at)),
+            edited_at: self.edited_timestamp.or(base.and_then(|b| b.edited_at)),
             kind: self.kind.or(base.map(|b| b.kind)).unwrap_or(0),
             flags: self.flags.or(base.map(|b| b.flags)).unwrap_or(0),
             pinned: self.pinned.or(base.map(|b| b.pinned)).unwrap_or(false),
             tts: self.tts.or(base.map(|b| b.tts)).unwrap_or(false),
             mention_everyone: self.mention_everyone.or(base.map(|b| b.mention_everyone)).unwrap_or(false),
-            webhook_id: self.webhook_id.map(|w| w.0).or(base.and_then(|b| b.webhook_id)),
+            webhook_id: self.webhook_id.and_then(Sf::id).or(base.and_then(|b| b.webhook_id)),
             attachment_count: count(self.attachments.as_ref()).or(base.map(|b| b.attachment_count)).unwrap_or(0),
             embed_count: count(self.embeds.as_ref()).or(base.map(|b| b.embed_count)).unwrap_or(0),
         })
@@ -320,7 +361,7 @@ impl WireVoiceState {
         models::VoiceState {
             guild_id: self.guild_id.map_or(guild_id, |g| g.0),
             user_id: self.user_id.0,
-            channel_id: self.channel_id.map(|c| c.0),
+            channel_id: self.channel_id.and_then(Sf::id),
             session_id: self.session_id.as_str().into(),
             self_mute: self.self_mute,
             self_deaf: self.self_deaf,
@@ -336,15 +377,16 @@ impl WireVoiceState {
 #[derive(Debug, Deserialize)]
 pub struct WireGuild {
     pub id: Sf,
-    pub name: Option<String>,
-    pub icon: Option<String>,
+    pub name: Option<CompactString>,
+    #[serde(default, deserialize_with = "image")]
+    pub icon: Option<ImageHash>,
     pub owner_id: Option<Sf>,
     pub member_count: Option<u32>,
     pub premium_tier: Option<u8>,
     pub unavailable: Option<bool>,
     pub large: Option<bool>,
-    pub features: Option<Vec<String>>,
-    pub preferred_locale: Option<String>,
+    pub features: Option<Box<[CompactString]>>,
+    pub preferred_locale: Option<CompactString>,
     pub channels: Option<Vec<WireChannel>>,
     pub threads: Option<Vec<WireChannel>>,
     pub roles: Option<Vec<WireRole>>,
@@ -358,8 +400,8 @@ impl WireGuild {
     pub fn guild(&self, base: Option<&models::Guild>) -> models::Guild {
         models::Guild {
             id: self.id.0,
-            name: self.name.as_deref().map(Into::into).or_else(|| base.map(|b| b.name.clone())).unwrap_or_default(),
-            icon: self.icon.as_ref().map(|h| ImageHash::parse(h)).or_else(|| base.and_then(|b| b.icon.clone())),
+            name: self.name.clone().or_else(|| base.map(|b| b.name.clone())).unwrap_or_default(),
+            icon: self.icon.clone().or_else(|| base.and_then(|b| b.icon.clone())),
             owner_id: self.owner_id.map(|o| o.0).or(base.map(|b| b.owner_id)).unwrap_or(0),
             member_count: self.member_count.or(base.map(|b| b.member_count)).unwrap_or(0),
             premium_tier: self.premium_tier.or(base.map(|b| b.premium_tier)).unwrap_or(0),
@@ -367,14 +409,12 @@ impl WireGuild {
             large: self.large.or(base.map(|b| b.large)).unwrap_or(false),
             features: self
                 .features
-                .as_ref()
-                .map(|f| f.iter().map(|s| s.as_str().into()).collect())
+                .clone()
                 .or_else(|| base.map(|b| b.features.clone()))
                 .unwrap_or_default(),
             preferred_locale: self
                 .preferred_locale
-                .as_deref()
-                .map(Into::into)
+                .clone()
                 .or_else(|| base.map(|b| b.preferred_locale.clone()))
                 .unwrap_or_default(),
         }

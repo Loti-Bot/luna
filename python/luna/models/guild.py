@@ -267,7 +267,7 @@ class Integration(Model, kw_only=True):
     synced_at: datetime | None = None
     subscriber_count: int | None = None
     revoked: bool = False
-    application: msgspec.Raw | None = None
+    application: object = None
     scopes: list[str] = msgspec.field(default_factory=list[str])
 
 

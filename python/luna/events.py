@@ -16,6 +16,7 @@ import msgspec
 
 from luna.models import (
     Application,
+    AuditLogEntry,
     Guild,
     Interaction,
     Member,
@@ -33,6 +34,7 @@ __all__ = (
     "ChannelDelete",
     "ChannelUpdate",
     "Event",
+    "GuildAuditLogEntryCreate",
     "GuildCreate",
     "GuildDelete",
     "GuildMemberAdd",
@@ -230,6 +232,14 @@ class GuildRoleDelete(Model, kw_only=True):
     role_id: int
 
 
+class GuildAuditLogEntryCreate(AuditLogEntry, kw_only=True):
+    """Needs the ``GUILD_MODERATION`` intent and **View Audit Log** in that guild."""
+
+    __event_name__: ClassVar[str] = "GUILD_AUDIT_LOG_ENTRY_CREATE"
+    shard_id: int = -1
+    guild_id: int
+
+
 class VoiceStateUpdate(Model, kw_only=True):
     __event_name__: ClassVar[str] = "VOICE_STATE_UPDATE"
     shard_id: int = -1
@@ -312,6 +322,7 @@ DISPATCH_EVENTS: dict[str, type[Model]] = {
         GuildRoleCreate,
         GuildRoleUpdate,
         GuildRoleDelete,
+        GuildAuditLogEntryCreate,
         VoiceStateUpdate,
         VoiceServerUpdate,
         TypingStart,

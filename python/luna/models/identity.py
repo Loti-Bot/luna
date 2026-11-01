@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import msgspec
 from msgspec import UNSET, UnsetType
 
 from luna.models.base import Model, Payload
@@ -76,7 +75,7 @@ class ProfileData(Model, kw_only=True):
 
 class IdentityProfile(Model, kw_only=True):
     username: str | None = None
-    metadata: msgspec.Raw | None = None
+    metadata: object = None
     data: ProfileData | None = None
 
 

@@ -58,7 +58,7 @@ class LunaError(Exception):
 class _ErrorBody(msgspec.Struct):
     code: int = 0
     message: str = ""
-    errors: msgspec.Raw | None = None
+    errors: object = None
 
 
 class HTTPException(LunaError):
@@ -77,7 +77,7 @@ class HTTPException(LunaError):
             parsed = _ErrorBody(message=body[:200].decode(errors="replace"))
         self.code = parsed.code
         self.text = parsed.message
-        self.errors = bytes(parsed.errors).decode() if parsed.errors is not None else None
+        self.errors = msgspec.json.encode(parsed.errors).decode() if parsed.errors is not None else None
         super().__init__(f"{status} (code {self.code}): {self.text}")
 
 

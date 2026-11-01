@@ -105,7 +105,13 @@ class Embed(Payload, kw_only=True):
 
 
 class MessageReference(Payload, kw_only=True):
-    message_id: int
+    """Sent to reply to (``type`` 0) or forward (``type`` 1) a message; also received on messages.
+
+    Received references from channel follows carry no ``message_id``.
+    """
+
+    type: int = 0
+    message_id: int | UnsetType = UNSET
     channel_id: int | UnsetType = UNSET
     guild_id: int | UnsetType = UNSET
     fail_if_not_exists: bool = False
@@ -190,7 +196,7 @@ class Message(Model, kw_only=True):
     type: int = 0
     flags: int = 0
     application_id: int | None = None
-    message_reference: msgspec.Raw | None = None
+    message_reference: MessageReference | None = None
     sticker_items: list[StickerItem] = msgspec.field(default_factory=list[StickerItem])
     poll: Poll | None = None
     thread: Channel | None = None

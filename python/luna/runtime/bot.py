@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from datetime import time as dt_time
 from pathlib import Path
 from types import ModuleType
-from typing import Self, cast
+from typing import TYPE_CHECKING, Self, cast
 
 import msgspec
 
@@ -34,6 +34,8 @@ from luna._native import RedisStore as NativeRedis
 from luna.cache import CachePolicy
 from luna.cluster.worker import run_worker, supervised
 from luna.commands import (
+    Check,
+    CheckFailure,
     Cog,
     Command,
     CommandError,
@@ -83,6 +85,9 @@ from luna.tasks import JobStore, JobType, Loop, RedisStore, Scheduler
 from luna.tasks.loop import schedule_from
 from luna.views import View, ViewStore
 from luna.voice.manager import VoiceManager
+
+if TYPE_CHECKING:
+    from luna.jishaku import Jishaku, JishakuConfig
 
 __all__ = ("Bot",)
 
@@ -162,6 +167,7 @@ class Bot:
     _live: bool
     _voice: VoiceManager | None
     _extensions: dict[str, ModuleType]
+    _jishaku_option: bool | JishakuConfig
     _redis_url: str | None
     _redis_prefix: str
     _redis: NativeRedis | None
@@ -204,6 +210,7 @@ class Bot:
         job_store: JobStore | None = None,
         max_concurrent_jobs: int = 64,
         owner_ids: Iterable[int] | None = None,
+        jishaku: bool | JishakuConfig = False,
     ) -> None:
         rest = rest or RestConfig()
         # The global limit is per token and the invalid request ban is per IP, so workers of
@@ -252,6 +259,7 @@ class Bot:
         self._cog_parts = {}
         self._loops = []
         self._views = ViewStore()
+        self._checks: list[Check] = []
         self._scheduler = Scheduler(
             job_store,
             shards=lambda: (self._shard_ids, self._shard_count),
@@ -261,6 +269,7 @@ class Bot:
         self._live = False
         self._voice = None
         self._extensions = {}
+        self._jishaku_option = jishaku
         self._redis_url = redis_url
         self._redis_prefix = redis_prefix
         self._redis = None
@@ -489,10 +498,36 @@ class Bot:
             await teardown(self)
         _ = sys.modules.pop(name, None)
 
+    @property
+    def extensions(self) -> dict[str, ModuleType]:
+        return dict(self._extensions)
+
     async def reload_extension(self, name: str) -> None:
         """Swaps an extension's code in place. Shards stay connected throughout."""
         await self.unload_extension(name)
         await self.load_extension(name)
+
+    @property
+    def jishaku(self) -> Jishaku | None:
+        """The loaded ``jsk`` cog, or None while it is off."""
+        from luna.jishaku import Jishaku  # noqa: PLC0415 - the cog imports this module
+
+        cog = self._cogs.get(Jishaku.__cog_name__)
+        return cog if isinstance(cog, Jishaku) else None
+
+    async def enable_jishaku(self, config: JishakuConfig | None = None) -> None:
+        """Adds the owner-only ``jsk`` commands (see :mod:`luna.jishaku`), replacing a loaded copy.
+
+        Without ``config`` the settings come from ``LUNA_JISHAKU_*`` environment variables.
+        """
+        from luna.jishaku import Jishaku  # noqa: PLC0415 - the cog imports this module
+
+        await self.disable_jishaku()
+        await self.add_cog(Jishaku(self, config))
+
+    async def disable_jishaku(self) -> None:
+        if self.jishaku is not None:
+            _ = await self.remove_cog(self.jishaku.qualified_name)
 
     def add_view(self, view: View[Self], *, message_id: int | None = None) -> None:
         """Routes clicks on ``view``'s components to it, including on messages sent before a restart.
@@ -504,6 +539,23 @@ class Bot:
 
     def remove_view(self, view: View[Self], *, message_id: int | None = None) -> None:
         self._views.remove(view, message_id=message_id)
+
+    def add_check(self, predicate: Check) -> None:
+        """Runs ``predicate`` before every command, ahead of the command's own checks.
+
+        Return ``False`` (or raise a :class:`~luna.commands.CheckFailure`) to stop the command; the
+        failure goes to :meth:`on_command_error` like any other check.
+        """
+        self._checks.append(predicate)
+
+    def remove_check(self, predicate: Check) -> None:
+        self._checks.remove(predicate)
+
+    async def _run_global_checks(self, ctx: Context[Self]) -> None:
+        for predicate in self._checks:
+            outcome = predicate(ctx)
+            if not (await outcome if not isinstance(outcome, bool) else outcome):
+                raise CheckFailure("a global check failed")
 
     async def setup_hook(self) -> None:
         """Runs once in :meth:`prepare`, before shards connect. Load extensions here."""
@@ -551,6 +603,13 @@ class Bot:
             if isinstance(self._scheduler.store, RedisStore):
                 self._scheduler.store.attach(self._redis)
         await self._metrics.start()
+        match self._jishaku_option:
+            case False:
+                pass
+            case True:
+                await self.enable_jishaku()
+            case config:
+                await self.enable_jishaku(config)
         await self.setup_hook()
 
     async def restore_snapshot(self) -> list[SessionState]:
@@ -636,8 +695,6 @@ class Bot:
         )
         self._manager.set_event_names(self._wanted_events())
         self._manager.set_dispatch(dispatch)
-        if self.sync_on_start and 0 in self._shard_ids:
-            await self.sync_commands()
         self._manager.start(list(sessions))
         self._start_watchdog()
         self._background.extend(
@@ -646,6 +703,9 @@ class Bot:
                 asyncio.create_task(self._stats_loop(), name="luna-stats"),
             )
         )
+        if self.sync_on_start and 0 in self._shard_ids:
+            # REST only, so shards need not wait for it; a rate-limited upload can take minutes.
+            self._background.append(asyncio.create_task(self._sync_on_start(), name="luna-command-sync"))
         if self.snapshot_config is not None and self.snapshot_config.interval:
             self._background.append(asyncio.create_task(self._snapshot_loop(), name="luna-snapshot"))
         self._dispatcher = asyncio.create_task(self._dispatch_loop(), name="luna-dispatch")
@@ -994,6 +1054,7 @@ class Bot:
         started = time.perf_counter()
         self._metrics.increment("luna_command_invocations_total", labels=labels)
         try:
+            await self._run_global_checks(ctx)
             await cmd.run_checks(ctx)
             args, kwargs = await parse()
             await cmd.invoke(ctx, args, kwargs)
@@ -1043,7 +1104,18 @@ class Bot:
             if payloads_equal(payloads, remote):
                 continue
             _ = await self._rest.bulk_overwrite_commands(app_id, payloads, guild_id)
-            _log.info("synced %d commands to %s", len(payloads), "global" if guild_id is None else f"guild {guild_id}")
+            _log.info(
+                "synced %d commands to %s (Discord had %d)",
+                len(payloads),
+                "global" if guild_id is None else f"guild {guild_id}",
+                len(msgspec.json.decode(remote, type=list[object])),
+            )
+
+    async def _sync_on_start(self) -> None:
+        try:
+            await self.sync_commands()
+        except LunaError:
+            _log.exception("could not sync slash commands; run sync_commands() to retry")
 
     def _start_watchdog(self) -> None:
         cfg = self._watchdog_config

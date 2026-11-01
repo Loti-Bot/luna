@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from datetime import datetime
 
-import msgspec
 from msgspec import UNSET, UnsetType
 
 from luna.models.base import Model, Payload
@@ -21,7 +20,7 @@ class GuildTemplate(Model, kw_only=True):
     creator: User | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
-    serialized_source_guild: msgspec.Raw | None = None
+    serialized_source_guild: object = None
     is_dirty: bool | None = None
 
 

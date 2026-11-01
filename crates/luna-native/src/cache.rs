@@ -122,6 +122,10 @@ fn opt(v: Option<&str>) -> Option<String> {
     v.map(str::to_owned)
 }
 
+fn id(v: Option<models::Id>) -> Option<u64> {
+    v.map(models::Id::get)
+}
+
 model!(User, models::User { id: u64, discriminator: u16, bot: bool, system: bool, public_flags: u32 } {
     #[getter]
     fn username(&self) -> String {
@@ -175,9 +179,20 @@ pub struct Overwrite {
 }
 
 model!(Channel, models::Channel {
-    id: u64, guild_id: Option<u64>, kind: u8, position: i32, parent_id: Option<u64>, nsfw: bool,
-    rate_limit_per_user: u32, owner_id: Option<u64>,
+    id: u64, kind: u8, position: i32, nsfw: bool, rate_limit_per_user: u32,
 } {
+    #[getter]
+    fn guild_id(&self) -> Option<u64> {
+        id(self.inner.guild_id)
+    }
+    #[getter]
+    fn parent_id(&self) -> Option<u64> {
+        id(self.inner.parent_id)
+    }
+    #[getter]
+    fn owner_id(&self) -> Option<u64> {
+        id(self.inner.owner_id)
+    }
     #[getter]
     fn name(&self) -> Option<String> {
         opt(self.inner.name.as_deref())
@@ -238,9 +253,17 @@ model!(Member, models::Member {
 });
 
 model!(Message, models::Message {
-    id: u64, channel_id: u64, guild_id: Option<u64>, author_id: u64, edited_at: Option<i64>, kind: u8, flags: u32,
-    pinned: bool, tts: bool, mention_everyone: bool, webhook_id: Option<u64>, attachment_count: u16, embed_count: u16,
+    id: u64, channel_id: u64, author_id: u64, edited_at: Option<i64>, kind: u8, flags: u32,
+    pinned: bool, tts: bool, mention_everyone: bool, attachment_count: u16, embed_count: u16,
 } {
+    #[getter]
+    fn guild_id(&self) -> Option<u64> {
+        id(self.inner.guild_id)
+    }
+    #[getter]
+    fn webhook_id(&self) -> Option<u64> {
+        id(self.inner.webhook_id)
+    }
     #[getter]
     fn content(&self) -> String {
         s(&self.inner.content)
@@ -252,9 +275,13 @@ model!(Message, models::Message {
 });
 
 model!(VoiceState, models::VoiceState {
-    guild_id: u64, user_id: u64, channel_id: Option<u64>, self_mute: bool, self_deaf: bool, mute: bool, deaf: bool,
+    guild_id: u64, user_id: u64, self_mute: bool, self_deaf: bool, mute: bool, deaf: bool,
     self_stream: bool, self_video: bool, suppress: bool,
 } {
+    #[getter]
+    fn channel_id(&self) -> Option<u64> {
+        id(self.inner.channel_id)
+    }
     #[getter]
     fn session_id(&self) -> String {
         s(&self.inner.session_id)
@@ -354,7 +381,7 @@ impl Cache {
     }
 
     fn channel_voice_states(&self, channel_id: u64) -> Vec<VoiceState> {
-        self.inner.voice_states.filter_values(|v| v.channel_id == Some(channel_id)).into_iter().map(|inner| VoiceState { inner }).collect()
+        self.inner.voice_states.filter_values(|v| id(v.channel_id) == Some(channel_id)).into_iter().map(|inner| VoiceState { inner }).collect()
     }
 
     /// Feeds a dispatch by hand. Shards do this automatically.

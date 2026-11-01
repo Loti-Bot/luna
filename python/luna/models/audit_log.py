@@ -15,11 +15,11 @@ __all__ = ("AuditLog", "AuditLogChange", "AuditLogEntry", "AuditLogEntryInfo")
 
 
 class AuditLogChange(Model, kw_only=True):
-    """Values keep their JSON form: their type depends on ``key``."""
+    """Values are decoded JSON (dict, list, str, int, ...): their type depends on ``key``."""
 
     key: str
-    new_value: msgspec.Raw | None = None
-    old_value: msgspec.Raw | None = None
+    new_value: object = None
+    old_value: object = None
 
 
 class AuditLogEntryInfo(Model, kw_only=True):
