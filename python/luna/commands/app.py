@@ -9,6 +9,7 @@ from msgspec import UNSET, UnsetType
 
 from luna.commands.core import Command, Group
 from luna.commands.params import Choice, OptionType, Parameter
+from luna.models.permissions import Permissions
 
 __all__ = ("ApplicationCommandPayload", "CommandOptionPayload", "build_payloads", "payloads_equal")
 
@@ -59,7 +60,7 @@ def _int(v: int | None) -> int | UnsetType:
     return v if v is not None else UNSET
 
 
-def _parameter(p: Parameter) -> CommandOptionPayload:
+def _parameter(cmd: Command, p: Parameter) -> CommandOptionPayload:
     o = p.option
     return CommandOptionPayload(
         type=int(p.option_type),
@@ -71,7 +72,7 @@ def _parameter(p: Parameter) -> CommandOptionPayload:
         max_value=_number(o.max_value),
         min_length=_int(o.min_length),
         max_length=_int(o.max_length),
-        autocomplete=o.autocomplete is not None and not p.choices,
+        autocomplete=cmd.completes(p),
         channel_types=list(o.channel_types) if o.channel_types else UNSET,
     )
 
@@ -89,13 +90,33 @@ def _options(cmd: Command) -> list[CommandOptionPayload]:
                 )
             )
         return out
-    params = [_parameter(p) for p in cmd.parameters]
+    params = [_parameter(cmd, p) for p in cmd.parameters]
     # Discord rejects optional options placed before required ones.
     return sorted(params, key=lambda o: not o.required)
 
 
+def _visible_to(cmd: Command) -> Permissions | None:
+    """The permissions a member needs to see ``cmd`` in Discord's command list.
+
+    Discord reads ``default_member_permissions`` only on top-level commands, so a group without
+    its own needs whatever every slash subcommand needs. One unrestricted subcommand keeps the
+    group visible to everyone.
+    """
+    if cmd.default_member_permissions is not None or not isinstance(cmd, Group):
+        return cmd.default_member_permissions
+    shared: Permissions | None = None
+    for child in cmd.unique_children():
+        if not child.slash:
+            continue
+        needed = _visible_to(child)
+        if needed is None:
+            return None
+        shared = needed if shared is None else Permissions(shared & needed)
+    return shared or None
+
+
 def to_payload(cmd: Command) -> ApplicationCommandPayload:
-    perms = cmd.default_member_permissions
+    perms = _visible_to(cmd)
     return ApplicationCommandPayload(
         name=cmd.name,
         description=cmd.slash_description,
