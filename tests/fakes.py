@@ -75,10 +75,15 @@ class FakeBot:
         return 1
 
     @property
+    def owner_ids(self) -> frozenset[int]:
+        return frozenset({OWNER_ID})
+
+    @property
     def allowed_mentions(self) -> AllowedMentions:
         return AllowedMentions.users_only()
 
 
+OWNER_ID = 200000000000000002
 AUTHOR = User(id=200000000000000001, username="author")
 
 

@@ -8,7 +8,7 @@ import logging
 import os
 import sys
 import threading
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import BinaryIO, Protocol
 
@@ -17,9 +17,11 @@ import msgspec
 from luna._native import Cache, SessionState, ShardManager, SnapshotError, load_snapshot
 from luna.cluster.protocol import (
     Booted,
+    Command,
     Freeze,
     Frozen,
     Ready,
+    Reply,
     SetDispatch,
     Shutdown,
     Start,
@@ -31,7 +33,7 @@ from luna.cluster.protocol import (
     encode,
 )
 
-__all__ = ("WorkerBot", "WorkerChannel", "run_worker", "supervised")
+__all__ = ("WorkerBot", "WorkerChannel", "run_worker", "stdin_lines", "supervised")
 
 _log = logging.getLogger("luna.cluster")
 _READY_STATUSES = frozenset({"ready", "resumed"})
@@ -59,9 +61,30 @@ class WorkerBot(Protocol):
 
     def set_dispatch(self, enabled: bool) -> None: ...
 
+    async def on_supervisor_command(self, name: str, args: Sequence[str]) -> str: ...
+
 
 def supervised() -> bool:
     return os.environ.get("LUNA_SUPERVISED") == "1"
+
+
+def stdin_lines() -> Iterator[bytes]:
+    """Lines from stdin, newline included, read straight from the descriptor.
+
+    Daemon threads read stdin, and one blocked inside ``sys.stdin`` holds its buffer lock, so
+    interpreter shutdown aborts with "could not acquire lock for <_io.BufferedReader>".
+    """
+    fd = sys.stdin.fileno()
+    buffer = bytearray()
+    while chunk := os.read(fd, 65536):
+        start = len(buffer)
+        buffer += chunk
+        while (end := buffer.find(b"\n", start)) != -1:
+            yield bytes(buffer[: end + 1])
+            del buffer[: end + 1]
+            start = 0
+    if buffer:
+        yield bytes(buffer)
 
 
 class WorkerChannel:
@@ -87,7 +110,7 @@ class WorkerChannel:
         inbox: asyncio.Queue[SupervisorMessage | None] = asyncio.Queue()
 
         def read() -> None:
-            for line in sys.stdin.buffer:
+            for line in stdin_lines():
                 try:
                     message = decode_supervisor(line)
                 except msgspec.DecodeError:
@@ -116,6 +139,22 @@ async def _report_ready(bot: WorkerBot, channel: WorkerChannel) -> None:
         await asyncio.sleep(0.5)
 
 
+async def _answer(bot: WorkerBot, command: Command) -> Reply:
+    try:
+        text = await bot.on_supervisor_command(command.name, command.args)
+    except Exception as e:  # noqa: BLE001 - a failed command is reported, never fatal to the worker
+        return Reply(command.id, ok=False, text=str(e) or type(e).__name__)
+    return Reply(command.id, ok=True, text=text)
+
+
+async def _load_handoff(bot: WorkerBot, path: Path) -> None:
+    try:
+        _ = await load_snapshot(path, bot.cache, key=bot.snapshot_key)
+    except SnapshotError as e:
+        _log.warning("handoff snapshot unusable, starting with an empty cache: %s", e)
+    await asyncio.to_thread(path.unlink, missing_ok=True)
+
+
 async def run_worker(bot: WorkerBot) -> None:
     channel = WorkerChannel.open()
     await bot.prepare()
@@ -126,12 +165,7 @@ async def run_worker(bot: WorkerBot) -> None:
         await bot.close(keep_sessions=False)
         return
     if first.snapshot is not None:
-        path = Path(first.snapshot)
-        try:
-            _ = await load_snapshot(path, bot.cache, key=bot.snapshot_key)
-        except SnapshotError as e:
-            _log.warning("handoff snapshot unusable, starting with an empty cache: %s", e)
-        await asyncio.to_thread(path.unlink, missing_ok=True)
+        await _load_handoff(bot, Path(first.snapshot))
     sessions = [SessionState.from_json(s) for s in first.sessions]
     await bot.connect(sessions, dispatch=first.dispatch)
     channel.send(Started())
@@ -155,5 +189,7 @@ async def run_worker(bot: WorkerBot) -> None:
                 return
             case SetDispatch(enabled=enabled):
                 bot.set_dispatch(enabled)
+            case Command():
+                channel.send(await _answer(bot, message))
             case Start():
                 _log.warning("ignoring duplicate start message")

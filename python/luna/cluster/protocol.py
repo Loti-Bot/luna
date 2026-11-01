@@ -10,9 +10,11 @@ import msgspec
 
 __all__ = (
     "Booted",
+    "Command",
     "Freeze",
     "Frozen",
     "Ready",
+    "Reply",
     "SetDispatch",
     "Shutdown",
     "Start",
@@ -51,6 +53,14 @@ class Stopped(msgspec.Struct, tag="stopped", tag_field="type"):
     pass
 
 
+class Reply(msgspec.Struct, tag="reply", tag_field="type"):
+    """The outcome of the :class:`Command` with the same ``id``."""
+
+    id: int
+    ok: bool
+    text: str
+
+
 class Start(msgspec.Struct, tag="start", tag_field="type"):
     sessions: list[str] = msgspec.field(default_factory=list[str])
     dispatch: bool = True
@@ -69,11 +79,21 @@ class Shutdown(msgspec.Struct, tag="shutdown", tag_field="type"):
     pass
 
 
-type WorkerMessage = Booted | Started | Ready | Frozen | Stopped
-type SupervisorMessage = Start | Freeze | SetDispatch | Shutdown
+class Command(msgspec.Struct, tag="command", tag_field="type"):
+    """An operator command for the bot itself, answered by ``Bot.on_supervisor_command``."""
 
-_worker: msgspec.json.Decoder[WorkerMessage] = msgspec.json.Decoder(Booted | Started | Ready | Frozen | Stopped)
-_supervisor: msgspec.json.Decoder[SupervisorMessage] = msgspec.json.Decoder(Start | Freeze | SetDispatch | Shutdown)
+    id: int
+    name: str
+    args: list[str] = msgspec.field(default_factory=list[str])
+
+
+type WorkerMessage = Booted | Started | Ready | Frozen | Stopped | Reply
+type SupervisorMessage = Start | Freeze | SetDispatch | Shutdown | Command
+
+_worker: msgspec.json.Decoder[WorkerMessage] = msgspec.json.Decoder(Booted | Started | Ready | Frozen | Stopped | Reply)
+_supervisor: msgspec.json.Decoder[SupervisorMessage] = msgspec.json.Decoder(
+    Start | Freeze | SetDispatch | Shutdown | Command
+)
 _encoder = msgspec.json.Encoder()
 
 

@@ -13,6 +13,7 @@ __all__ = (
     "MissingArgument",
     "MissingPermissions",
     "NoPrivateMessage",
+    "NotOwner",
     "TooManyArguments",
 )
 
@@ -48,6 +49,11 @@ class CheckFailure(CommandError): ...
 class NoPrivateMessage(CheckFailure):
     def __init__(self) -> None:
         super().__init__("this command can only be used in a server")
+
+
+class NotOwner(CheckFailure):
+    def __init__(self) -> None:
+        super().__init__("only the bot's owners can use this command")
 
 
 class MissingPermissions(CheckFailure):

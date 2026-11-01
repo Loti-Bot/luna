@@ -106,6 +106,8 @@ Only events with a listener cross into Python, so unused event types cost one ca
   then delivery switches over and the old generation shuts down. Events that arrive between the two
   switches (a few milliseconds) are dropped, not duplicated.
 - **Extensions** can be reloaded in place with `bot.reload_extension("cogs.music")`; shards stay connected.
+- **Operator commands**: `await supervisor.forward("reload", ["music"])` runs the bot's
+  `on_supervisor_command` override in every worker and returns each cluster's reply.
 
 With Redis (`redis_url=...`), identify buckets and the daily session budget are shared across
 processes and hosts, and frozen sessions are handed over through Redis with `GETDEL`, so two
@@ -249,6 +251,39 @@ layout sets the `IS_COMPONENTS_V2` flag by itself. Discord rejects such a messag
 or embeds, so the send methods are overloaded to make passing both a type error (and a
 `ValueError` at runtime). Put the text in a `TextDisplay` instead.
 
+## Persistent views
+
+A `View` routes button and select clicks to its methods by `custom_id` alone, so no state has to
+be stored and messages keep working across restarts, rolling deploys and clusters:
+
+```python
+from luna.views import ButtonStyle, ComponentContext, View, button, select
+
+class Tickets(View[MyBot]):
+    @button("Open ticket", style=ButtonStyle.SUCCESS)
+    async def open(self, ctx: ComponentContext[MyBot]) -> None:
+        await ctx.interaction.respond("Opened.", ephemeral=True)
+
+    @button("Close", style=ButtonStyle.DANGER, custom_id="tickets:close:{ticket}")
+    async def close(self, ctx: ComponentContext[MyBot]) -> None:
+        await close_ticket(int(ctx.params["ticket"]))
+        await ctx.interaction.update_message(components=[])
+
+class MyBot(Bot):
+    async def setup_hook(self) -> None:
+        self.add_view(Tickets())
+
+await channel.send("Need help?", components=Tickets().rows(ticket=42))
+```
+
+- An item's id defaults to `ClassName.method`. Renaming either one breaks the buttons on messages that were already sent, so set `custom_id=` on anything you might rename.
+- `{name}` placeholders carry per-message state into `ctx.params`. Rendered ids are capped at 100 characters.
+- Items fill rows in declaration order: five buttons, or one select, per row. A layout that cannot fit fails when the class is defined.
+- `view.component("close", ticket=42)` gives one item, for a Components v2 `Section` accessory.
+- `bot.add_view(view, message_id=...)` binds a view to one message. That view takes precedence over views registered for every message.
+- Adding a view of the same class again replaces it, so extension reloads just call `add_view` again. A different class that claims the same id raises `LunaError`.
+- Override `interaction_check` to drop clicks and `on_error` to handle callback failures (logged by default).
+
 ## Commands
 
 `@command`, `@hybrid_command`, `@slash_command`, `@group` and `@hybrid_group`, with cogs. What differs from discord.py:
@@ -262,6 +297,8 @@ or embeds, so the send methods are overloaded to make passing both a type error 
 - **Mentions are safe by default**: `@everyone` and roles are never pinged unless you pass `allowed_mentions`.
 - **Permission checks fail closed**: `has_permissions` never passes in DMs, and prefix commands
   compute permissions from cached roles and overwrites (in Rust). If those aren't cached, no permissions.
+- **Owners**: `@is_owner()` admits only `bot.owner_ids`. Pass `Bot(owner_ids=[...])`, or leave it out
+  to use the application's owner or accepted team members. Assign `bot.owner_ids` to change it live.
 - **Command sync is a diff**: slash commands are uploaded only when Discord's copy differs.
 - **Events are classes, not strings**: `@bot.listen(MessageCreate)` hands you a typed `MessageCreate`.
 

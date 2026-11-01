@@ -29,9 +29,11 @@ import msgspec
 from luna._native import plan_clusters
 from luna.cluster.protocol import (
     Booted,
+    Command,
     Freeze,
     Frozen,
     Ready,
+    Reply,
     SetDispatch,
     Shutdown,
     Start,
@@ -117,6 +119,7 @@ class Supervisor:
     handoff_dir: Path
     workers: dict[int, WorkerProcess]
     _generation: int
+    _commands: int
     _lock: asyncio.Lock
     _stopping: bool
 
@@ -144,6 +147,7 @@ class Supervisor:
         self.handoff_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.workers = {}
         self._generation = 0
+        self._commands = 0
         self._lock = asyncio.Lock()
         self._stopping = False
 
@@ -249,6 +253,33 @@ class Supervisor:
                 await old.wait(30)
             self.workers = fresh
             self.shard_count = shard_count
+
+    async def forward(
+        self, name: str, args: Sequence[str] = (), *, cluster: int | None = None, within: float = 60.0
+    ) -> dict[int, Reply]:
+        """Sends an operator command to ``Bot.on_supervisor_command`` in every worker, or only in
+        ``cluster``, and returns each cluster's reply. A worker that exits or misses ``within``
+        seconds gets a failed reply."""
+        async with self._lock:
+            self._commands += 1
+            command = Command(self._commands, name, list(args))
+            workers = sorted(item for item in self.workers.items() if cluster in {None, item[0]})
+            replies = await asyncio.gather(*(self._ask(worker, command, within) for _, worker in workers))
+            return {cluster_id: reply for (cluster_id, _), reply in zip(workers, replies, strict=True)}
+
+    @staticmethod
+    async def _ask(worker: WorkerProcess, command: Command, within: float) -> Reply:
+        try:
+            worker.send(command)
+            async with asyncio.timeout(within):
+                # A reply to an earlier command that timed out can still be queued; skip it.
+                while (reply := await worker.expect(Reply, within)).id != command.id:
+                    pass
+        except WorkerError as e:
+            return Reply(command.id, ok=False, text=str(e))
+        except TimeoutError:
+            return Reply(command.id, ok=False, text=f"no reply within {within:g}s")
+        return reply
 
     async def stop(self) -> None:
         self._stopping = True

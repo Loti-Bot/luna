@@ -64,6 +64,9 @@ class BotLike(Protocol):
     def application_id(self) -> int: ...
 
     @property
+    def owner_ids(self) -> frozenset[int]: ...
+
+    @property
     def allowed_mentions(self) -> AllowedMentions: ...
 
 
