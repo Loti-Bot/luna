@@ -46,6 +46,9 @@ class WorkerBot(Protocol):
     @property
     def shards(self) -> ShardManager: ...
 
+    @property
+    def snapshot_key(self) -> bytes | None: ...
+
     async def prepare(self) -> None: ...
 
     async def connect(self, sessions: Sequence[SessionState] | None = None, *, dispatch: bool = True) -> None: ...
@@ -125,7 +128,7 @@ async def run_worker(bot: WorkerBot) -> None:
     if first.snapshot is not None:
         path = Path(first.snapshot)
         try:
-            _ = await load_snapshot(path, bot.cache)
+            _ = await load_snapshot(path, bot.cache, key=bot.snapshot_key)
         except SnapshotError as e:
             _log.warning("handoff snapshot unusable, starting with an empty cache: %s", e)
         await asyncio.to_thread(path.unlink, missing_ok=True)

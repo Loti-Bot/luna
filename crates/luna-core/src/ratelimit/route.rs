@@ -102,6 +102,12 @@ impl Route {
         &self.major
     }
 
+    /// Gives requests sent with another token their own buckets. `owner` should be a digest,
+    /// never the token: bucket keys show up in debug output.
+    pub fn partition(&mut self, owner: &str) {
+        let _ = write!(self.major, "token={owner};");
+    }
+
     /// Interaction callbacks and follow-ups are not bound by the global rate limit.
     #[must_use]
     pub fn exempt_from_global(&self) -> bool {

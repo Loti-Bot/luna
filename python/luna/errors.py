@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
+from typing import cast
+
 import msgspec
 
+from luna._native import DatabaseError as _NativeDatabaseError
 from luna._native import (
     DeadWebhook,
     GatewayError,
@@ -12,10 +16,13 @@ from luna._native import (
     SnapshotError,
     TokenRejected,
     TransportError,
+    VoiceError,
 )
 
 __all__ = (
     "BadRequest",
+    "DatabaseError",
+    "DatabaseUnavailable",
     "DeadWebhook",
     "DiscordServerError",
     "Forbidden",
@@ -25,13 +32,22 @@ __all__ = (
     "LunaError",
     "LunaNativeError",
     "NotFound",
+    "QueryError",
     "RateLimited",
+    "RecordNotFound",
     "RedisError",
     "RequestsHalted",
+    "SchemaError",
+    "SearchIndexing",
     "SnapshotError",
     "TokenRejected",
+    "TransactionClosed",
+    "TransactionConflict",
     "TransportError",
     "Unauthorized",
+    "UniqueViolation",
+    "UnsupportedOperation",
+    "VoiceError",
 )
 
 
@@ -90,6 +106,27 @@ class RateLimited(HTTPException):
 class DiscordServerError(HTTPException): ...
 
 
+class _IndexingBody(msgspec.Struct):
+    retry_after: float = 0.0
+    documents_indexed: int = 0
+
+
+class SearchIndexing(LunaError):
+    """Search answered 202: the guild is not indexed yet. Retry after ``retry_after`` seconds."""
+
+    retry_after: float
+    documents_indexed: int
+
+    def __init__(self, body: bytes) -> None:
+        try:
+            parsed = msgspec.json.decode(body, type=_IndexingBody)
+        except msgspec.DecodeError:
+            parsed = _IndexingBody()
+        self.retry_after = parsed.retry_after
+        self.documents_indexed = parsed.documents_indexed
+        super().__init__(f"the guild is still being indexed; retry in {self.retry_after:g}s")
+
+
 _BY_STATUS: dict[int, type[HTTPException]] = {400: BadRequest, 401: Unauthorized, 403: Forbidden, 404: NotFound}
 _TOO_MANY_REQUESTS = 429
 _SERVER_ERROR = 500
@@ -100,3 +137,75 @@ def http_error(status: int, body: bytes, retry_after: float | None) -> HTTPExcep
         return RateLimited(status, body, retry_after or 0.0)
     cls = _BY_STATUS.get(status) or (DiscordServerError if status >= _SERVER_ERROR else HTTPException)
     return cls(status, body)
+
+
+class DatabaseError(LunaError):
+    """Base class for ``luna.database`` errors. ``model`` names the model involved, when known."""
+
+    model: str | None
+
+    def __init__(self, message: str, model: str | None = None) -> None:
+        super().__init__(message)
+        self.model = model
+
+
+class DatabaseUnavailable(DatabaseError):
+    """The URL was malformed or the server could not be reached."""
+
+
+class SchemaError(DatabaseError):
+    """A model cannot be stored on this backend, or ``push()`` cannot migrate it safely."""
+
+
+class QueryError(DatabaseError):
+    """A ``where``, ``data`` or ``order_by`` argument does not fit the model."""
+
+
+class RecordNotFound(DatabaseError):
+    """``update``, ``delete`` or a ``*_or_raise`` lookup matched no record."""
+
+
+class UniqueViolation(DatabaseError):
+    """A record with the same primary key or unique fields exists. ``fields`` names them."""
+
+    fields: tuple[str, ...]
+
+    def __init__(self, message: str, model: str | None = None, fields: tuple[str, ...] = ()) -> None:
+        super().__init__(message, model)
+        self.fields = fields
+
+
+class UnsupportedOperation(DatabaseError):
+    """The backend cannot do this without changing its meaning, so it refuses."""
+
+
+class TransactionConflict(DatabaseError):
+    """Another write changed the same data first. Running the transaction again is safe."""
+
+
+class TransactionClosed(DatabaseError):
+    """The transaction was already committed or rolled back."""
+
+
+_DATABASE_ERRORS: dict[str, type[DatabaseError]] = {
+    "unavailable": DatabaseUnavailable,
+    "schema": SchemaError,
+    "query": QueryError,
+    "not_found": RecordNotFound,
+    "unsupported": UnsupportedOperation,
+    "conflict": TransactionConflict,
+    "closed": TransactionClosed,
+}
+
+
+def database_error(native: _NativeDatabaseError) -> DatabaseError:
+    """Turns the native ``(kind, message, model, fields)`` error into its typed class."""
+    args = cast("tuple[object, ...]", native.args)
+    match args:
+        case (str(kind), str(message), str() | None as model, fields):
+            if kind == "unique":
+                names = tuple(str(f) for f in cast("Iterable[object]", fields))
+                return UniqueViolation(message, model, names)
+            return _DATABASE_ERRORS.get(kind, DatabaseError)(message, model)
+        case _:
+            return DatabaseError(str(native))
