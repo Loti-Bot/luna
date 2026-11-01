@@ -20,7 +20,7 @@ from luna.commands.errors import (
     NoPrivateMessage,
     NotOwner,
 )
-from luna.commands.params import Parameter, resolve_parameter
+from luna.commands.params import Choice, OptionType, Parameter, resolve_parameter
 from luna.commands.view import StringView
 from luna.models import InteractionOption, Resolved
 from luna.models.permissions import Permissions
@@ -50,6 +50,9 @@ type AnyContext = Context[BotLike]
 type Callback = Callable[..., Awaitable[None]]
 type Check = Callable[[AnyContext], bool | Awaitable[bool]]
 type ErrorHandler = Callable[[AnyContext, CommandError], Awaitable[None]]
+type Completer = Callable[..., Awaitable[Sequence[Choice]]]
+
+_COMPLETABLE = frozenset({OptionType.STRING, OptionType.INTEGER, OptionType.NUMBER})
 
 
 @runtime_checkable
@@ -136,6 +139,7 @@ class Command:
     binding: object | None
     in_cog: bool
     on_error: ErrorHandler | None
+    completers: dict[str, Completer]
     _parameters: tuple[Parameter, ...] | None
 
     def __init__(
@@ -174,6 +178,7 @@ class Command:
         self.binding = None
         self.in_cog = False
         self.on_error = None
+        self.completers = {}
         self._parameters = None
         if slash:
             validate_slash_name(self.name)
@@ -205,6 +210,42 @@ class Command:
         """Registers a handler for errors raised by this command."""
         self.on_error = handler
         return handler
+
+    def autocomplete(self, param: str) -> Callable[[Completer], Completer]:
+        """Registers a completer for ``param``, called as ``(self, ctx, current)`` in a cog or
+        ``(ctx, current)`` outside one, returning up to 25 :class:`Choice` objects.
+
+        ``param`` is the Python parameter name. Unlike ``Option(autocomplete=...)`` the completer
+        can be a cog method, so it reaches the cog's injected resources.
+        """
+
+        def decorator(fn: Completer) -> Completer:
+            if not inspect.iscoroutinefunction(fn):
+                msg = f"autocomplete callback {fn!r} must be an async function"
+                raise TypeError(msg)
+            self.completers[param] = fn
+            return fn
+
+        return decorator
+
+    def completes(self, p: Parameter) -> bool:
+        """Whether Discord should send autocomplete interactions for ``p``."""
+        if p.choices or p.option_type not in _COMPLETABLE:
+            return False
+        return p.name in self.completers or p.option.autocomplete is not None
+
+    async def complete(self, ctx: AnyContext, option: str, current: str) -> Sequence[Choice]:
+        """Suggestions for the slash option named ``option`` while the user has typed ``current``."""
+        p = next((p for p in self.parameters if p.display_name == option), None)
+        if p is None or not self.completes(p):
+            return ()
+        fn = self.completers.get(p.name)
+        if fn is None:
+            assert p.option.autocomplete is not None
+            return await p.option.autocomplete(ctx, current)
+        if self.binding is not None:
+            return await fn(self.binding, ctx, current)
+        return await fn(ctx, current)
 
     def bind(self, instance: object) -> Self:
         bound = copy(self)
