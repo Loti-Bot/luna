@@ -367,6 +367,15 @@ fn gateway_url(base: &str, compression: Compression) -> Result<String, String> {
     Ok(format!("{}/?v={API_VERSION}&encoding=json{compress}", base.trim_end_matches('/')))
 }
 
+fn resume_host_allowed(resume: &str, gateway: &str) -> bool {
+    let host = |raw: &str| url::Url::parse(raw).ok().and_then(|u| u.host_str().map(str::to_ascii_lowercase));
+    let Some(resume) = host(resume) else { return false };
+    resume == "discord.gg"
+        || resume.ends_with(".discord.gg")
+        || matches!(resume.as_str(), "localhost" | "127.0.0.1" | "[::1]")
+        || host(gateway).is_some_and(|g| g == resume)
+}
+
 struct Conn<'a> {
     cfg: &'a ShardConfig,
     ws: Socket,
@@ -446,6 +455,12 @@ async fn connect(cfg: &ShardConfig, session: &mut Option<SessionState>, ctx: &mu
     let retry = |s: &Option<SessionState>| Exit::Reconnect { resume: s.is_some(), delay: Duration::from_secs(1) };
     let base = session.as_ref().map_or(&*cfg.gateway_url, |s| s.resume_url.as_str());
     let url = match gateway_url(base, cfg.compression) {
+        // Resuming sends the token, and sessions can come from snapshots, Redis or another
+        // process, so a resume url must point at Discord (or wherever the gateway url does).
+        Ok(_) if session.is_some() && !resume_host_allowed(base, &cfg.gateway_url) => {
+            tracing::warn!(shard = id, "discarding session whose resume url is not a Discord gateway host");
+            return (Exit::Reconnect { resume: false, delay: Duration::ZERO }, false);
+        }
         Ok(u) => u,
         Err(e) if session.is_some() => {
             tracing::warn!(shard = id, error = %e, "discarding session with unusable resume url");
@@ -700,10 +715,22 @@ mod tests {
 
     #[test]
     fn builds_gateway_url() {
-        assert_eq!(gateway_url("wss://gateway.discord.gg", true).unwrap(), "wss://gateway.discord.gg/?v=10&encoding=json&compress=zlib-stream");
-        assert_eq!(gateway_url("wss://x.discord.gg/", false).unwrap(), "wss://x.discord.gg/?v=10&encoding=json");
-        assert!(gateway_url("ws://gateway.discord.gg", false).is_err());
-        assert!(gateway_url("ws://127.0.0.1:9000", false).is_ok());
+        assert_eq!(gateway_url("wss://gateway.discord.gg", Compression::Zlib).unwrap(), "wss://gateway.discord.gg/?v=10&encoding=json&compress=zlib-stream");
+        assert_eq!(gateway_url("wss://x.discord.gg/", Compression::None).unwrap(), "wss://x.discord.gg/?v=10&encoding=json");
+        assert!(gateway_url("ws://gateway.discord.gg", Compression::None).is_err());
+        assert!(gateway_url("ws://127.0.0.1:9000", Compression::None).is_ok());
+    }
+
+    #[test]
+    fn resume_urls_must_point_at_discord() {
+        let gateway = "wss://gateway.discord.gg";
+        assert!(resume_host_allowed("wss://gateway-us-east1-b.discord.gg", gateway));
+        assert!(resume_host_allowed("ws://127.0.0.1:9000", gateway));
+        assert!(resume_host_allowed("wss://proxy.internal", "wss://proxy.internal"));
+        assert!(!resume_host_allowed("wss://evil.example", gateway));
+        assert!(!resume_host_allowed("wss://discord.gg.evil.example", gateway));
+        assert!(!resume_host_allowed("wss://evildiscord.gg", gateway));
+        assert!(!resume_host_allowed("not a url", gateway));
     }
 
     #[test]
@@ -729,7 +756,7 @@ mod tests {
             gateway_url: "wss://gateway.discord.gg".into(),
             large_threshold: 250,
             presence: Some(r#"{"status":"idle","activities":[],"afk":false,"since":null}"#.into()),
-            compress: true,
+            compression: Compression::Zlib,
             max_message_size: 1 << 20,
         };
         let v: serde_json::Value = serde_json::from_str(&identify_payload(&cfg)).unwrap();

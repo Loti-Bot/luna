@@ -19,6 +19,7 @@ class FakeDiscord:
 
     handler: Callable[[str, str], Reply]
     requests: list[tuple[str, str, dict[str, str]]] = field(default_factory=list[tuple[str, str, dict[str, str]]])
+    bodies: list[bytes] = field(default_factory=list[bytes])
     server: asyncio.Server | None = None
 
     @property
@@ -38,8 +39,7 @@ class FakeDiscord:
                 k, v = h.decode().split(":", 1)
                 headers[k.strip().lower()] = v.strip()
             length = int(headers.get("content-length", "0"))
-            if length:
-                _ = await reader.readexactly(length)
+            self.bodies.append(await reader.readexactly(length) if length else b"")
             self.requests.append((method, path, headers))
             status, extra, body = self.handler(method, path)
             head = f"HTTP/1.1 {status} X\r\nContent-Length: {len(body)}\r\nContent-Type: application/json\r\n"

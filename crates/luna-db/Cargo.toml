@@ -1,0 +1,45 @@
+[package]
+name = "luna-db"
+description = "Storage engine behind luna.database: one Prisma-style query model over JSON, SQLite, Postgres and Scylla."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["sqlite", "postgres", "scylla"]
+sqlite = ["dep:sqlx", "sqlx/sqlite-bundled"]
+postgres = ["dep:sqlx", "sqlx/postgres", "sqlx/tls-rustls-ring-webpki"]
+scylla = ["dep:scylla", "dep:rustls", "dep:webpki-roots", "dep:futures-util"]
+
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+chrono.workspace = true
+futures-util = { workspace = true, optional = true }
+parking_lot.workspace = true
+rustls = { workspace = true, optional = true }
+scylla = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+sqlx = { workspace = true, optional = true }
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+webpki-roots = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/luna-core", "crates/luna-native"]
+members = ["crates/luna-core", "crates/luna-db", "crates/luna-native"]
 
 [workspace.package]
 version = "0.1.0"
@@ -9,7 +9,10 @@ license = "MIT"
 rust-version = "1.88"
 
 [workspace.dependencies]
+async-trait = "0.1"
+base64 = "0.22"
 bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
 crc32fast = "1.5"
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
@@ -22,7 +25,9 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls-no-p
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
+scylla = { version = "1.9", features = ["chrono-04", "rustls-023"] }
 sha2 = "0.10"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "chrono", "uuid", "json"] }
 songbird = { version = "0.6.1", default-features = false, features = ["driver", "rustls", "tungstenite"] }
 symphonia = { version = "0.5", features = ["mp3", "aac", "isomp4"] }
 thiserror = "2"
@@ -30,6 +35,8 @@ tokio = { version = "1.47", features = ["rt-multi-thread", "macros", "time", "sy
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 tracing = "0.1"
 url = "2.5"
+uuid = "1"
+webpki-roots = "1"
 zstd = { version = "0.13", default-features = false }
 
 [profile.release]

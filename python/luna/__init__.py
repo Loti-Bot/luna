@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
-from luna import commands, events, metrics, models
+from luna import commands, database, events, metrics, models
 from luna._native import __version__ as native_version
-from luna.runtime.bot import Bot
 from luna.cache import CachePolicy, Limit
 from luna.commands import Cog, Context
-from luna.runtime.config import Activity, Presence, RestConfig, ShardConfig, SnapshotConfig, WatchdogConfig
-from luna.runtime.intents import Intents
 from luna.models import AllowedMentions, Embed, Member, Message, Role, User
+from luna.models._state import bind
 from luna.models.permissions import Permissions
 from luna.rest import File, HTTPClient, Route
+from luna.runtime.bot import Bot
+from luna.runtime.config import Activity, Presence, RestConfig, ShardConfig, SnapshotConfig, WatchdogConfig
+from luna.runtime.intents import Intents
 
 __version__ = "0.1.0"
 
@@ -38,7 +39,9 @@ __all__ = (
     "SnapshotConfig",
     "User",
     "WatchdogConfig",
+    "bind",
     "commands",
+    "database",
     "events",
     "metrics",
     "models",

@@ -12,6 +12,8 @@ pyo3::create_exception!(_native, TransportError, LunaNativeError, "The request f
 pyo3::create_exception!(_native, SnapshotError, LunaNativeError, "A snapshot could not be read or written.");
 pyo3::create_exception!(_native, GatewayError, LunaNativeError, "The shard manager rejected an operation.");
 pyo3::create_exception!(_native, RedisError, LunaNativeError, "A Redis operation failed.");
+pyo3::create_exception!(_native, VoiceError, LunaNativeError, "A voice connection or track failed.");
+pyo3::create_exception!(_native, DatabaseError, LunaNativeError, "A luna.database operation failed.");
 
 /// Halted and dead-webhook errors carry a second argument (seconds to wait, webhook id).
 pub fn rest(err: RestError) -> PyErr {
@@ -37,5 +39,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("SnapshotError", py.get_type::<SnapshotError>())?;
     m.add("GatewayError", py.get_type::<GatewayError>())?;
     m.add("RedisError", py.get_type::<RedisError>())?;
+    m.add("VoiceError", py.get_type::<VoiceError>())?;
+    m.add("DatabaseError", py.get_type::<DatabaseError>())?;
     Ok(())
 }

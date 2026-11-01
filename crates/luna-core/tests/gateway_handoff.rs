@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use luna_core::cache::{Cache, CachePolicy};
+use luna_core::gateway::inflate::Compression;
 use luna_core::gateway::{LocalIdentifyGate, ManagerConfig, SessionStartLimit, ShardEvent, ShardManager};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -31,7 +32,7 @@ fn config(url: &str) -> ManagerConfig {
         gateway_url: url.into(),
         large_threshold: 250,
         presence: None,
-        compress: false,
+        compression: Compression::None,
         max_message_size: 1 << 20,
         event_buffer: 64,
     }

@@ -12,6 +12,7 @@ import sys
 import time
 from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from dataclasses import dataclass
+from datetime import time as dt_time
 from pathlib import Path
 from types import ModuleType
 from typing import Self, cast
@@ -21,7 +22,6 @@ import msgspec
 from luna._native import (
     Cache,
     GatewayEvent,
-    RedisStore,
     RestClient,
     SessionState,
     ShardManager,
@@ -30,6 +30,7 @@ from luna._native import (
     load_snapshot,
     save_snapshot,
 )
+from luna._native import RedisStore as NativeRedis
 from luna.cache import CachePolicy
 from luna.cluster.worker import run_worker, supervised
 from luna.commands import (
@@ -59,7 +60,6 @@ from luna.commands import (
 from luna.commands.app import build_payloads, payloads_equal
 from luna.commands.core import Callback
 from luna.commands.view import StringView
-from luna.runtime.config import Presence, RestConfig, ShardConfig, SnapshotConfig, WatchdogConfig
 from luna.errors import LunaError, SnapshotError
 from luna.events import (
     DISPATCH_EVENTS,
@@ -72,11 +72,16 @@ from luna.events import (
     MessageCreate,
     ShardStatus,
 )
-from luna.runtime.intents import Intents
 from luna.metrics import MetricsSink, MultiSink, NullSink
 from luna.models import AllowedMentions, Interaction, InteractionOption
+from luna.models._state import bind
 from luna.rest import HTTPClient, Route
+from luna.runtime.config import Presence, RestConfig, ShardConfig, SnapshotConfig, WatchdogConfig
+from luna.runtime.intents import Intents
 from luna.runtime.watchdog import BlockReport, LoopWatchdog
+from luna.tasks import JobStore, JobType, Loop, RedisStore, Scheduler
+from luna.tasks.loop import schedule_from
+from luna.voice.manager import VoiceManager
 
 __all__ = ("Bot",)
 
@@ -146,11 +151,15 @@ class Bot:
     _listeners: dict[str, list[AnyListener]]
     _decoders: dict[str, msgspec.json.Decoder[GatewayDispatch]]
     _cogs: dict[str, Cog[Self]]
-    _cog_parts: dict[str, tuple[list[Command], list[AnyListener]]]
+    _cog_parts: dict[str, tuple[list[Command], list[AnyListener], list[Loop], list[JobType[object]]]]
+    _loops: list[Loop]
+    _scheduler: Scheduler
+    _live: bool
+    _voice: VoiceManager | None
     _extensions: dict[str, ModuleType]
     _redis_url: str | None
     _redis_prefix: str
-    _redis: RedisStore | None
+    _redis: NativeRedis | None
     _manager: ShardManager | None
     _application_id: int | None
     _shard_count: int
@@ -167,7 +176,7 @@ class Bot:
     _rest_seen: _RestCounters
     _session_start: tuple[int, int, float]
 
-    def __init__(
+    def __init__(  # noqa: PLR0915 - one statement per attribute
         self,
         token: str,
         *,
@@ -187,6 +196,8 @@ class Bot:
         sync_commands: bool = True,
         case_insensitive: bool = True,
         presence: Presence | None = None,
+        job_store: JobStore | None = None,
+        max_concurrent_jobs: int = 64,
     ) -> None:
         rest = rest or RestConfig()
         # The global limit is per token and the invalid request ban is per IP, so workers of
@@ -223,11 +234,22 @@ class Bot:
         self.presence = presence
         self.sync_on_start = sync_commands
         self._allowed_mentions = allowed_mentions or AllowedMentions.users_only()
+        # Model methods (message.reply(), member.ban(), ...) call through this client.
+        _ = bind(self._rest, self._allowed_mentions)
         self.tree = CommandTree(case_insensitive=case_insensitive)
         self._listeners = {}
         self._decoders = {}
         self._cogs = {}
         self._cog_parts = {}
+        self._loops = []
+        self._scheduler = Scheduler(
+            job_store,
+            shards=lambda: (self._shard_ids, self._shard_count),
+            max_concurrency=max_concurrent_jobs,
+            metrics=self._metrics,
+        )
+        self._live = False
+        self._voice = None
         self._extensions = {}
         self._redis_url = redis_url
         self._redis_prefix = redis_prefix
@@ -277,6 +299,18 @@ class Bot:
             msg = "shards exist after connect()"
             raise LunaError(msg)
         return self._manager
+
+    @property
+    def voice(self) -> VoiceManager:
+        """Voice connections: ``await bot.voice.join(guild_id, channel_id)``. See :mod:`luna.voice`."""
+        if self._voice is None:
+            self._voice = VoiceManager(self)
+        return self._voice
+
+    @property
+    def scheduler(self) -> Scheduler:
+        """Jobs scheduled at runtime, kept in ``job_store`` until they run. See :mod:`luna.tasks.scheduler`."""
+        return self._scheduler
 
     @property
     def shard_ids(self) -> list[int]:
@@ -394,14 +428,25 @@ class Bot:
             raise
         for listener in listeners:
             self.add_listener(listener)
+        loops = cog.bound_loops()
+        jobs = cog.bound_jobs()
+        for job_type in jobs:
+            self._scheduler.register(job_type)
         self._cogs[name] = cog
-        self._cog_parts[name] = (commands, listeners)
+        self._cog_parts[name] = (commands, listeners, loops, jobs)
+        if self._live:
+            for task in loops:
+                self._start_loop(task)
 
     async def remove_cog(self, name: str) -> Cog[Self] | None:
         cog = self._cogs.pop(name, None)
         if cog is None:
             return None
-        commands, listeners = self._cog_parts.pop(name)
+        commands, listeners, loops, jobs = self._cog_parts.pop(name)
+        for task in loops:
+            await task.stop()
+        for job_type in jobs:
+            self._scheduler.unregister(job_type)
         for cmd in commands:
             self.tree.remove(cmd)
         for listener in listeners:
@@ -479,7 +524,9 @@ class Bot:
         ids = _env_ints("LUNA_SHARD_IDS") or self.shard_config.ids
         self._shard_ids = sorted(set(ids)) if ids is not None else list(range(self._shard_count))
         if self._redis_url is not None:
-            self._redis = await RedisStore.connect(self._redis_url, self._redis_prefix)
+            self._redis = await NativeRedis.connect(self._redis_url, self._redis_prefix)
+            if isinstance(self._scheduler.store, RedisStore):
+                self._scheduler.store.attach(self._redis)
         await self._metrics.start()
         await self.setup_hook()
 
@@ -493,10 +540,12 @@ class Bot:
                 raw = await self._redis.get_bytes(cfg.redis_key)
                 if raw is None:
                     return []
-                info = decode_snapshot(raw, self._cache, max_bytes=cfg.max_bytes, max_session_age=cfg.max_session_age)
+                info = decode_snapshot(
+                    raw, self._cache, max_bytes=cfg.max_bytes, max_session_age=cfg.max_session_age, key=cfg.key
+                )
             elif cfg.path is not None and cfg.path.exists():
                 info = await load_snapshot(
-                    cfg.path, self._cache, max_bytes=cfg.max_bytes, max_session_age=cfg.max_session_age
+                    cfg.path, self._cache, max_bytes=cfg.max_bytes, max_session_age=cfg.max_session_age, key=cfg.key
                 )
             else:
                 return []
@@ -508,16 +557,21 @@ class Bot:
             return []
         return [s for s in info.sessions if s.shard_id in self._shard_ids]
 
+    @property
+    def snapshot_key(self) -> bytes | None:
+        """The key snapshots are signed with, also used for the handoff snapshot between workers."""
+        return self.snapshot_config.key if self.snapshot_config is not None else None
+
     async def write_snapshot(self, sessions: Sequence[SessionState] = ()) -> None:
         cfg = self.snapshot_config
         if cfg is None:
             return
         if cfg.redis_key is not None and self._redis is not None:
-            data = encode_snapshot(self._cache, sessions, self._shard_count)
+            data = encode_snapshot(self._cache, sessions, self._shard_count, key=cfg.key)
             await self._redis.put_bytes(cfg.redis_key, data)
         if cfg.path is not None:
             cfg.path.parent.mkdir(parents=True, exist_ok=True)
-            _ = await save_snapshot(cfg.path, self._cache, sessions, self._shard_count)
+            _ = await save_snapshot(cfg.path, self._cache, sessions, self._shard_count, key=cfg.key)
 
     async def connect(self, sessions: Sequence[SessionState] | None = None, *, dispatch: bool = True) -> None:
         """Starts the shards and the dispatch loop.
@@ -573,9 +627,76 @@ class Bot:
             self._background.append(asyncio.create_task(self._snapshot_loop(), name="luna-snapshot"))
         self._dispatcher = asyncio.create_task(self._dispatch_loop(), name="luna-dispatch")
         _log.info("connecting shards %s of %d", _ranges(self._shard_ids), self._shard_count)
+        self._set_live(dispatch)
 
     def set_dispatch(self, enabled: bool) -> None:
+        """Turns event delivery on or off. Loops and scheduled jobs run only while it is on."""
         self.shards.set_dispatch(enabled)
+        self._set_live(enabled)
+
+    def loop(
+        self,
+        *,
+        seconds: float = 0,
+        minutes: float = 0,
+        hours: float = 0,
+        time: dt_time | Sequence[dt_time] | None = None,
+        count: int | None = None,
+        now: bool = True,
+        shard: int | None = None,
+    ) -> Callable[[Callable[[], Awaitable[None]]], Loop]:
+        """Runs a coroutine function on a schedule while the bot is live; see :mod:`luna.tasks`."""
+        schedule = schedule_from(seconds=seconds, minutes=minutes, hours=hours, at=time)
+
+        def decorator(fn: Callable[[], Awaitable[None]]) -> Loop:
+            task = Loop(fn, schedule, name=fn.__name__, count=count, now=now, shard=shard)
+            self.add_loop(task)
+            return task
+
+        return decorator
+
+    def add_loop(self, task: Loop) -> None:
+        self._loops.append(task)
+        if self._live:
+            self._start_loop(task)
+
+    async def remove_loop(self, task: Loop) -> None:
+        with contextlib.suppress(ValueError):
+            self._loops.remove(task)
+        await task.stop()
+
+    def _all_loops(self) -> list[Loop]:
+        return [*self._loops, *(task for _, _, loops, _ in self._cog_parts.values() for task in loops)]
+
+    def _set_live(self, live: bool) -> None:
+        if live == self._live:
+            return
+        self._live = live
+        if live:
+            self._scheduler.start()
+        else:
+            self._scheduler.pause()
+        for task in self._all_loops():
+            if live:
+                self._start_loop(task)
+            else:
+                task.cancel()
+
+    def _start_loop(self, task: Loop) -> None:
+        if task.shard is not None and task.shard not in self._shard_ids:
+            return
+        task.on_error(self._loop_error)
+        task.start()
+
+    def _loop_error(self, task: Loop, error: Exception) -> None:
+        self._metrics.increment("luna_loop_errors_total", labels={"loop": task.name})
+        _log.error("loop %s raised", task.name, exc_info=error)
+
+    async def _stop_loops(self) -> None:
+        self._live = False
+        for task in self._all_loops():
+            await task.stop()
+        await self._scheduler.stop()
 
     async def start(self) -> None:
         await self.prepare()
@@ -615,13 +736,16 @@ class Bot:
         ``snapshot_path`` if given, otherwise to the configured snapshot.
         """
         manager = self.shards
+        await self._stop_loops()
+        if self._voice is not None:
+            await self._voice.leave_all()
         sessions = await manager.freeze()
         self._frozen = True
         if self._redis is not None:
             await self._redis.save_sessions(sessions)
         await self._drain()
         if snapshot_path is not None:
-            _ = await save_snapshot(snapshot_path, self._cache, sessions, self._shard_count)
+            _ = await save_snapshot(snapshot_path, self._cache, sessions, self._shard_count, key=self.snapshot_key)
         else:
             await self.write_snapshot(sessions)
         return sessions
@@ -642,6 +766,9 @@ class Bot:
             else (self.snapshot_config is not None or self._redis is not None)
         )
         try:
+            await self._stop_loops()
+            if self._voice is not None and self._manager is not None and not self._frozen:
+                await self._voice.leave_all()
             if self._manager is not None and not self._frozen:
                 if keep:
                     _ = await self.handoff()
@@ -700,6 +827,8 @@ class Bot:
         return decoder
 
     async def _dispatch_loop(self) -> None:
+        # Listeners run in tasks created from here, so they see this bot even if another was bound later.
+        _ = bind(self._rest, self._allowed_mentions)
         manager = self.shards
         while events := await manager.next_events(512):
             for ev in events:
