@@ -1,15 +1,17 @@
 //! REST client that enforces every Discord limit before a request leaves the process.
 
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
 use parking_lot::Mutex;
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, RETRY_AFTER, USER_AGENT};
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER, USER_AGENT};
 use reqwest::multipart::{Form, Part};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 use crate::ratelimit::bucket::parse_seconds;
 use crate::ratelimit::{
@@ -64,9 +66,23 @@ impl RestConfig {
 
 #[derive(Debug, Clone)]
 pub struct Attachment {
+    /// Multipart field name: `files[0]` for message attachments, `file` for stickers.
+    pub field: String,
     pub filename: String,
     pub content_type: Option<String>,
     pub data: Bytes,
+}
+
+/// The credential a request is sent with.
+#[derive(Debug, Clone, Default)]
+pub enum Auth {
+    /// The bot token the client was created with.
+    #[default]
+    Bot,
+    /// No `Authorization` header. Webhook and interaction routes carry their token in the path.
+    None,
+    /// A user's `OAuth2` access token. The header value is marked sensitive, so `Debug` hides it.
+    Bearer(HeaderValue),
 }
 
 #[derive(Debug, Clone)]
@@ -74,15 +90,66 @@ pub struct RestRequest {
     pub route: Route,
     pub query: Vec<(String, String)>,
     pub json: Option<Bytes>,
+    /// Plain multipart fields, sent next to `files` (and `payload_json` when `json` is set).
+    pub form: Vec<(String, String)>,
     pub files: Vec<Attachment>,
     pub reason: Option<String>,
-    pub authenticated: bool,
+    pub auth: Auth,
+    /// Extra `x-` headers, added through [`RestRequest::with_header`] only.
+    headers: Vec<(HeaderName, HeaderValue)>,
 }
 
 impl RestRequest {
     #[must_use]
     pub fn new(route: Route) -> Self {
-        Self { route, query: Vec::new(), json: None, files: Vec::new(), reason: None, authenticated: true }
+        Self {
+            route,
+            query: Vec::new(),
+            json: None,
+            form: Vec::new(),
+            files: Vec::new(),
+            reason: None,
+            auth: Auth::Bot,
+            headers: Vec::new(),
+        }
+    }
+
+    /// Adds a custom header, such as the `X-GitHub-Event` a GitHub-compatible webhook reads.
+    ///
+    /// Only `x-` names are accepted, so a caller cannot replace `Authorization`, `Host` or the
+    /// body framing; the audit log reason has its own encoded field.
+    pub fn with_header(mut self, name: &str, value: &str) -> Result<Self, RestError> {
+        let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| RestError::Config(format!("invalid header name {name:?}")))?;
+        if !name.as_str().starts_with("x-") || name.as_str() == "x-audit-log-reason" {
+            return Err(RestError::Config(format!("header {name} cannot be set on a request")));
+        }
+        let value = HeaderValue::from_str(value).map_err(|_| RestError::Config(format!("invalid value for header {name}")))?;
+        self.headers.push((name, value));
+        Ok(self)
+    }
+
+    /// Sends the request with a user's `OAuth2` access token instead of the bot token.
+    ///
+    /// Discord rate limits each token separately, so the route's buckets are partitioned by a
+    /// digest of the token: one user's exhausted bucket never delays the bot or another user,
+    /// and the token itself is never kept as a bucket key.
+    pub fn with_bearer(mut self, token: &str) -> Result<Self, RestError> {
+        let token = token.trim();
+        let token = token.strip_prefix("Bearer ").unwrap_or(token);
+        if token.is_empty() {
+            return Err(RestError::Config("bearer token is empty".into()));
+        }
+        let mut value = HeaderValue::from_str(&format!("Bearer {token}"))
+            .map_err(|_| RestError::Config("bearer token contains characters that are not valid in a header".into()))?;
+        value.set_sensitive(true);
+        let digest = Sha256::digest(token.as_bytes());
+        let owner = digest[..8].iter().fold(String::with_capacity(16), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        });
+        self.route.partition(&owner);
+        self.auth = Auth::Bearer(value);
+        Ok(self)
     }
 }
 
@@ -231,7 +298,7 @@ impl RestClient {
     }
 
     fn preflight(&self, req: &RestRequest) -> Result<(), RestError> {
-        if req.authenticated && self.token_rejected.load(Ordering::Relaxed) {
+        if matches!(req.auth, Auth::Bot) && self.token_rejected.load(Ordering::Relaxed) {
             return Err(RestError::TokenRejected);
         }
         if let Some(id) = req.route.webhook_id
@@ -252,15 +319,20 @@ impl RestClient {
         if !req.query.is_empty() {
             b = b.query(&req.query);
         }
-        if req.authenticated {
-            b = b.header(AUTHORIZATION, self.auth.clone());
+        match &req.auth {
+            Auth::Bot => b = b.header(AUTHORIZATION, self.auth.clone()),
+            Auth::Bearer(value) => b = b.header(AUTHORIZATION, value.clone()),
+            Auth::None => {}
         }
         if let Some(reason) = &req.reason {
             let encoded = encode_reason(reason);
             let value = HeaderValue::from_str(&encoded).map_err(|_| RestError::Config("invalid audit log reason".into()))?;
             b = b.header("x-audit-log-reason", value);
         }
-        if req.files.is_empty() {
+        for (name, value) in &req.headers {
+            b = b.header(name.clone(), value.clone());
+        }
+        if req.files.is_empty() && req.form.is_empty() {
             if let Some(json) = &req.json {
                 b = b.header(CONTENT_TYPE, "application/json").body(json.clone());
             }
@@ -270,12 +342,15 @@ impl RestClient {
                 let part = Part::stream(json.clone()).mime_str("application/json").map_err(|e| RestError::Config(e.to_string()))?;
                 form = form.part("payload_json", part);
             }
-            for (i, file) in req.files.iter().enumerate() {
+            for (name, value) in &req.form {
+                form = form.text(name.clone(), value.clone());
+            }
+            for file in &req.files {
                 let mut part = Part::stream(file.data.clone()).file_name(file.filename.clone());
                 if let Some(ct) = &file.content_type {
                     part = part.mime_str(ct).map_err(|e| RestError::Config(e.to_string()))?;
                 }
-                form = form.part(format!("files[{i}]"), part);
+                form = form.part(file.field.clone(), part);
             }
             b = b.multipart(form);
         }
@@ -351,7 +426,8 @@ impl RestClient {
                 }
                 401 => {
                     self.counters.client_errors.fetch_add(1, Ordering::Relaxed);
-                    if req.authenticated && self.config.halt_on_unauthorized {
+                    // A rejected OAuth2 token is that user's problem; only the bot token halts.
+                    if matches!(req.auth, Auth::Bot) && self.config.halt_on_unauthorized {
                         tracing::error!("Discord rejected the bot token; disabling authenticated requests");
                         self.token_rejected.store(true, Ordering::Relaxed);
                     }
@@ -401,7 +477,6 @@ fn validate_base_url(raw: &str) -> Result<String, RestError> {
 
 /// Discord expects the audit log reason URL-encoded; this also keeps CR/LF out of the header.
 fn encode_reason(reason: &str) -> String {
-    use std::fmt::Write as _;
     let mut end = reason.len().min(MAX_REASON_LEN);
     while !reason.is_char_boundary(end) {
         end -= 1;
@@ -440,6 +515,30 @@ mod tests {
     fn config_debug_hides_token() {
         let cfg = RestConfig::new("secret-token");
         assert!(!format!("{cfg:?}").contains("secret-token"));
+    }
+
+    #[test]
+    fn bearer_requests_get_their_own_buckets_and_hide_the_token() {
+        let route = || Route::new("GET", "/users/@me/connections", &[]).unwrap();
+        let alice = RestRequest::new(route()).with_bearer("alice-token").unwrap();
+        let bob = RestRequest::new(route()).with_bearer("Bearer bob-token").unwrap();
+        let bot = RestRequest::new(route());
+        assert_ne!(alice.route.major(), bob.route.major());
+        assert_ne!(alice.route.major(), bot.route.major());
+        assert!(!alice.route.major().contains("alice-token"));
+        assert!(!format!("{alice:?}").contains("alice-token"));
+        assert!(RestRequest::new(route()).with_bearer(" ").is_err());
+        assert!(RestRequest::new(route()).with_bearer("a\nb").is_err());
+    }
+
+    #[test]
+    fn custom_headers_are_limited_to_x_names() {
+        let req = || RestRequest::new(Route::new("POST", "/x", &[]).unwrap());
+        assert!(req().with_header("X-GitHub-Event", "push").is_ok());
+        assert!(req().with_header("Authorization", "Bot other").is_err());
+        assert!(req().with_header("host", "evil.example").is_err());
+        assert!(req().with_header("x-audit-log-reason", "unencoded").is_err());
+        assert!(req().with_header("x-github-event", "push\r\nAuthorization: x").is_err());
     }
 
     #[test]

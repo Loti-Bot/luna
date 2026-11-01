@@ -28,6 +28,7 @@ A fuller example is in [`examples/bot.py`](examples/bot.py).
 | Path | What it is |
 | --- | --- |
 | `crates/luna-core` | Pure Rust: rate limiting, shards, cache, snapshots, Redis coordination. No Python dependency; tested on its own. |
+| `crates/luna-db` | Pure Rust storage engine behind `luna.database`: memory, JSON, SQLite, Postgres and Scylla. |
 | `crates/luna-native` | PyO3 bindings, imported as `luna._native`. |
 | `python/luna` | The typed public API: `Bot`, commands, events, models, metrics, cluster supervisor. |
 
@@ -52,6 +53,22 @@ in `shard_id % max_concurrency` buckets five seconds apart, and refuses to ident
 `identify_reserve` daily session starts remain. Running out of them makes Discord reset the token.
 
 `RestClient.stats()` exposes the live 401/403/429 counts; they are also exported as metrics.
+
+## REST
+
+`bot.rest` has a typed method for every documented HTTP endpoint (see the
+[coverage report](docs/coverage.md)). The methods are grouped by Discord resource under
+`luna/rest/endpoints/`, and request bodies are `...Payload` structs from `luna.models`, where an
+unset field is left out and `None` clears a value:
+
+```python
+await bot.rest.edit_member(guild_id, user_id, MemberEditPayload(nick=None), reason="reset nickname")
+```
+
+Webhook and interaction token routes are sent without the bot token. Routes that need a user's
+OAuth2 token go through `bot.rest.oauth2(access_token)`: it shares the invalid-request budget
+(which is per IP) but gets its own rate limit buckets, and a rejected user token never disables
+the bot token. Anything else is still reachable with `bot.rest.raw(Route.of(...), json=...)`.
 
 ## Cache
 
@@ -92,7 +109,145 @@ Only events with a listener cross into Python, so unused event types cost one ca
 
 With Redis (`redis_url=...`), identify buckets and the daily session budget are shared across
 processes and hosts, and frozen sessions are handed over through Redis with `GETDEL`, so two
-processes can never resume the same session.
+processes can never resume the same session. `rediss://` URLs use TLS and verify the server
+certificate.
+
+Snapshots are checksummed. Give `SnapshotConfig(key=...)` at least 32 secret bytes and they are
+also signed with HMAC-SHA256: unsigned or tampered snapshots, from a file or Redis, are then
+ignored. Without a key, whoever can write the snapshot decides what the cache starts with.
+Independently, a session is only resumed against a Discord gateway host, so a forged snapshot or
+Redis entry cannot make a shard send the bot token elsewhere.
+
+## Database
+
+`luna.database` stores msgspec models in SQLite, Postgres, Scylla, a JSON file or memory, with
+the same queries on each:
+
+```python
+class Member(Model, primary_key=("guild_id", "user_id")):
+    guild_id: int
+    user_id: int
+    xp: int = 0
+    guild: Guild | None = belongs_to("guild_id")
+
+top = await db.members.where(Member.guild_id == g).order_by(desc(Member.xp)).limit(10).include(Member.guild)
+await db.members.update((g, u), xp=Member.xp + 5)
+```
+
+See the [database guide](docs/database.md) for keys, relations, transactions and what each
+backend can and cannot do.
+
+## Recurring tasks
+
+```python
+from datetime import time
+from luna.tasks import loop
+
+class Reports(Cog[MyBot]):
+    @loop(minutes=10)
+    async def refresh(self) -> None: ...
+
+    @loop(time=time(9, 0), shard=0)       # daily at 09:00 UTC, in one process only
+    async def daily(self) -> None: ...
+```
+
+Loops start with their cog and stop when it is removed or its extension reloads; `@bot.loop(...)`
+does the same for plain functions. They run only while the bot is live, so during a rolling
+restart a job never runs in both workers. A run that raises is logged and counted, and the loop
+continues; a run that overruns its interval skips the missed slots instead of firing them in a
+burst. `self.refresh` is the running loop: `.is_running`, `.runs`, `.cancel()`, `await .stop()`.
+
+## Scheduled jobs
+
+Loops repeat fixed code. Jobs are work the bot decides on at runtime (a reminder, a temp ban
+ending, a giveaway draw), stored until they are due and run across restarts.
+
+```python
+from datetime import timedelta
+from uuid import uuid4
+import msgspec
+from luna.models import PartialChannel
+from luna.tasks import Job, RedisStore, job
+
+class Reminder(msgspec.Struct):
+    channel_id: int
+    user_id: int
+    text: str
+
+class Reminders(Cog[MyBot]):
+    @job(retries=3, max_lateness=timedelta(days=1))
+    async def deliver(self, reminder: Reminder, job: Job[Reminder]) -> None:
+        late = f" (sorry, {job.lateness.seconds // 60} min late)" if job.lateness > timedelta(minutes=1) else ""
+        await PartialChannel(id=reminder.channel_id).send(f"<@{reminder.user_id}> {reminder.text}{late}")
+
+    @hybrid_command(description="Remind you about something")
+    async def remind(self, ctx: Context[MyBot], minutes: int, text: str) -> None:
+        reminder = Reminder(ctx.channel_id, ctx.author.id, text)
+        scheduled = await self.deliver.schedule(
+            reminder,
+            after=timedelta(minutes=minutes),
+            key=f"{ctx.author.id}:{uuid4()}",    # findable per user, see below
+            guild_id=ctx.guild_id,                # runs in the process that owns the guild
+        )
+        await ctx.send(f"I'll remind you <t:{int(scheduled.run_at.timestamp())}:R>.", ephemeral=True)
+
+    @hybrid_command(description="List your reminders")
+    async def reminders(self, ctx: Context[MyBot]) -> None:
+        mine = await self.deliver.pending(prefix=f"{ctx.author.id}:")
+        lines = [f"<t:{int(j.run_at.timestamp())}:R> {j.data.text}" for j in mine]
+        await ctx.send("\n".join(lines) or "Nothing pending.", ephemeral=True)
+
+MyBot(token, redis_url="redis://localhost", job_store=RedisStore())
+```
+
+- **Typed payloads.** The handler's first parameter's annotation is the payload type. It is
+  checked when you call `schedule` and decoded back into a `Reminder` when the job runs, even
+  after a restart. A handler can also take `job: Job[...]` (id, key, attempt, `run_at`,
+  `lateness`), or no parameters at all: `await cleanup.schedule(after=...)`.
+- **Keys.** `key=` makes a job addressable. Scheduling the same key again replaces the job
+  (`replace=False` keeps the existing one). `.get(key)`, `.cancel(key)` and `.pending(prefix=...)`
+  look jobs up, and `schedule` returns a `Job` you can `await job.cancel()`.
+- **Repeating jobs.** `every=timedelta(days=1)` repeats until cancelled, so each guild can have
+  its own daily digest. Slots missed while the bot was down run once, not in a burst.
+- **Failures.** A run that raises is retried `retries` times with exponential `backoff`, then
+  logged (or handed to `bot.scheduler.on_error`). `max_lateness` drops runs that came due too
+  long ago, for example during an outage.
+- **Stores.** The default `MemoryStore` loses jobs on restart. `FileStore("data/jobs")` writes one
+  JSON file per shard. `RedisStore()` uses one key per shard on the bot's Redis connection, or
+  `RedisStore(url)` opens its own. Each shard's jobs are written only by the process that owns
+  the shard, so clusters share a store without locks, and after `reshard` jobs follow their
+  guild to its new shard. Other backends implement `JobStore`.
+
+Jobs run only while the bot is live, like loops, so a rolling restart never runs one in both
+workers. Delivery is at least once, so a handler should tolerate the rare repeat. Reloading an
+extension does not lose jobs: those that come due while their cog is unloaded wait until it is
+back. Default names are `"<Cog>.<method>"` (or the function name for
+`@bot.scheduler.job()`). Stored jobs refer to their type by this name, so pass `name=` if you
+might rename the method.
+
+## Voice
+
+```python
+client = await bot.voice.join(guild_id, channel_id)
+track = await client.play("song.mp3")      # a path or the file's bytes
+await track.ended()                        # "finished", "stopped" or "failed"
+await client.leave()
+```
+
+The voice connection, encryption (including Discord's DAVE end-to-end encryption) and Opus
+encoding run in Rust through songbird; Luna does the gateway handshake and follows moves, server
+changes and disconnects. A voice connection belongs to one process: handing over or closing
+leaves every channel.
+
+## Components v2
+
+`luna.models` has the layout components (`Container`, `Section`, `TextDisplay`, `MediaGallery`,
+`FileDisplay`, `Separator`, `Thumbnail`) and the modal ones (`Label`, the user/role/channel
+selects, `FileUpload`, `RadioGroup`, `CheckboxGroup`, `Checkbox`). Pass them as `components=`
+to `ctx.send`, `channel.send`, `message.reply`, `message.edit` and the other send methods: a
+layout sets the `IS_COMPONENTS_V2` flag by itself. Discord rejects such a message with `content`
+or embeds, so the send methods are overloaded to make passing both a type error (and a
+`ValueError` at runtime). Put the text in a `TextDisplay` instead.
 
 ## Commands
 
@@ -144,9 +299,4 @@ cargo clippy --workspace --all-targets
 
 ## Not done yet
 
-- Voice, zstd-stream compression, and Components v2 layouts.
-- Most REST endpoints have no typed wrapper. Use `bot.rest.raw(Route.of(...), json=...)`, which
-  gets the same rate limiting and invalid-request guard.
-- Redis over TLS (`rediss://`) is not compiled in. Keep Redis on a private network.
-- Snapshot files are checksummed, not signed. Anyone who can write the snapshot directory decides
-  what the cache starts with, so keep it writable only by the bot's user.
+- Receiving voice audio. The bot can play into a channel but does not decode what others say.

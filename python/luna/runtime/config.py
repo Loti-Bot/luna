@@ -44,6 +44,11 @@ class SnapshotConfig:
     Periodic snapshots contain only the cache. Sessions are written only by a clean shutdown
     or handoff, when their sequence numbers are exact; resuming from an older sequence would
     replay events the previous process already handled, and commands would run twice.
+
+    ``key`` signs snapshots with HMAC-SHA256 and makes the bot ignore any snapshot that is
+    unsigned or signed with another key. Without it, whoever can write the snapshot file or
+    Redis key decides what the cache starts with. Use at least 32 random bytes, kept out of
+    the code (``os.environ["LUNA_SNAPSHOT_KEY"].encode()``); every worker needs the same one.
     """
 
     path: Path | None = None
@@ -51,6 +56,7 @@ class SnapshotConfig:
     interval: float | None = 300.0
     max_session_age: float = 120.0
     max_bytes: int = 4 * 1024 * 1024 * 1024
+    key: bytes | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)

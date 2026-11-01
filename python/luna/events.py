@@ -54,6 +54,7 @@ __all__ = (
     "Ready",
     "ShardStatus",
     "TypingStart",
+    "VoiceServerUpdate",
     "VoiceStateUpdate",
 )
 
@@ -162,6 +163,10 @@ class MessageReactionAdd(Model, kw_only=True):
     message_author_id: int | None = None
     burst: bool = False
 
+    def __post_init__(self) -> None:
+        if self.member is not None and self.member.guild_id is None:
+            self.member.guild_id = self.guild_id
+
 
 class MessageReactionRemove(Model, kw_only=True):
     __event_name__: ClassVar[str] = "MESSAGE_REACTION_REMOVE"
@@ -182,13 +187,13 @@ class InteractionCreate(Interaction, kw_only=True):
 class GuildMemberAdd(Member, kw_only=True):
     __event_name__: ClassVar[str] = "GUILD_MEMBER_ADD"
     shard_id: int = -1
-    guild_id: int
+    guild_id: int  # pyright: ignore[reportIncompatibleVariableOverride, reportGeneralTypeIssues] - always sent here
 
 
 class GuildMemberUpdate(Member, kw_only=True):
     __event_name__: ClassVar[str] = "GUILD_MEMBER_UPDATE"
     shard_id: int = -1
-    guild_id: int
+    guild_id: int  # pyright: ignore[reportIncompatibleVariableOverride, reportGeneralTypeIssues] - always sent here
 
 
 class GuildMemberRemove(Model, kw_only=True):
@@ -204,12 +209,18 @@ class GuildRoleCreate(Model, kw_only=True):
     guild_id: int
     role: Role
 
+    def __post_init__(self) -> None:
+        self.role.guild_id = self.guild_id
+
 
 class GuildRoleUpdate(Model, kw_only=True):
     __event_name__: ClassVar[str] = "GUILD_ROLE_UPDATE"
     shard_id: int = -1
     guild_id: int
     role: Role
+
+    def __post_init__(self) -> None:
+        self.role.guild_id = self.guild_id
 
 
 class GuildRoleDelete(Model, kw_only=True):
@@ -231,6 +242,21 @@ class VoiceStateUpdate(Model, kw_only=True):
     self_deaf: bool = False
     mute: bool = False
     deaf: bool = False
+
+    def __post_init__(self) -> None:
+        if self.member is not None and self.member.guild_id is None:
+            self.member.guild_id = self.guild_id
+
+
+class VoiceServerUpdate(Model, kw_only=True):
+    """The voice server for a connection this bot requested. endpoint is None while
+    Discord allocates a server; another update follows. token is a credential."""
+
+    __event_name__: ClassVar[str] = "VOICE_SERVER_UPDATE"
+    shard_id: int = -1
+    guild_id: int
+    token: str
+    endpoint: str | None = None
 
 
 class TypingStart(Model, kw_only=True):
@@ -287,6 +313,7 @@ DISPATCH_EVENTS: dict[str, type[Model]] = {
         GuildRoleUpdate,
         GuildRoleDelete,
         VoiceStateUpdate,
+        VoiceServerUpdate,
         TypingStart,
     )
 }

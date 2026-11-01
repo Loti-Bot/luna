@@ -9,9 +9,10 @@ rust-version.workspace = true
 [features]
 default = ["redis", "voice"]
 redis = ["dep:redis"]
-voice = ["dep:songbird", "dep:symphonia"]
+voice = ["dep:songbird", "dep:symphonia", "dep:async-trait"]
 
 [dependencies]
+async-trait = { workspace = true, optional = true }
 bytes.workspace = true
 crc32fast.workspace = true
 flate2.workspace = true

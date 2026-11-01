@@ -1,8 +1,11 @@
-"""Cogs group commands, listeners and state.
+"""Cogs group commands, listeners, recurring tasks and state.
 
 Commands and listeners are collected when the class is defined, not when it is
 instantiated, and each instance gets its own bound copies. Lifecycle hooks are async, so a
-cog can open connections in ``cog_load`` and close them in ``cog_unload``.
+cog can open connections in ``cog_load`` and close them in ``cog_unload``. Loops declared
+with :func:`luna.tasks.loop` run while the cog is loaded and the bot is live, and so do the
+scheduled jobs of job types declared with :func:`luna.tasks.job`. Jobs that come due while
+the cog is unloaded, as during an extension reload, wait in the store until it is back.
 """
 
 from __future__ import annotations
@@ -13,6 +16,7 @@ from typing import TYPE_CHECKING, ClassVar, cast
 from luna.commands.context import BotLike
 from luna.commands.core import Command, Group
 from luna.events import Event, Listener
+from luna.tasks import CogJob, CogLoop, JobType, Loop
 
 if TYPE_CHECKING:
     from luna.commands.context import Context
@@ -56,12 +60,16 @@ class Cog[BotT: BotLike = BotLike]:
     __cog_name__: ClassVar[str]
     __cog_commands__: ClassVar[tuple[Command, ...]]
     __cog_listeners__: ClassVar[tuple[CogListener[object, Event], ...]]
+    __cog_loops__: ClassVar[tuple[CogLoop[object], ...]]
+    __cog_jobs__: ClassVar[tuple[CogJob[object, object], ...]]
 
     def __init_subclass__(cls, *, name: str | None = None) -> None:
         super().__init_subclass__()
         cls.__cog_name__ = name or cls.__name__
         commands: dict[str, Command] = {}
         listeners: list[CogListener[object, Event]] = []
+        loops: dict[str, CogLoop[object]] = {}
+        jobs: dict[str, CogJob[object, object]] = {}
         for klass in reversed(cls.__mro__):
             members: dict[str, object] = dict(vars(klass))
             for attr, value in members.items():
@@ -70,8 +78,14 @@ class Cog[BotT: BotLike = BotLike]:
                     commands[attr] = value
                 elif isinstance(value, CogListener):
                     listeners.append(cast("CogListener[object, Event]", value))
+                elif isinstance(value, CogLoop):
+                    loops[attr] = cast("CogLoop[object]", value)
+                elif isinstance(value, CogJob):
+                    jobs[attr] = cast("CogJob[object, object]", value)
         cls.__cog_commands__ = tuple(commands.values())
         cls.__cog_listeners__ = tuple(listeners)
+        cls.__cog_loops__ = tuple(loops.values())
+        cls.__cog_jobs__ = tuple(jobs.values())
 
     @property
     def qualified_name(self) -> str:
@@ -82,6 +96,12 @@ class Cog[BotT: BotLike = BotLike]:
 
     def bound_listeners(self) -> list[Listener[Event]]:
         return [listener.bind(self) for listener in self.__cog_listeners__]
+
+    def bound_loops(self) -> list[Loop]:
+        return [spec.bind(self) for spec in self.__cog_loops__]
+
+    def bound_jobs(self) -> list[JobType[object]]:
+        return [spec.bind(self) for spec in self.__cog_jobs__]
 
     async def cog_load(self) -> None:
         """Called after the cog is added and before its commands become reachable."""

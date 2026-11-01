@@ -29,8 +29,17 @@ from luna.commands import (
 from luna.commands.app import build_payloads, payloads_equal
 from luna.commands.view import StringView
 from luna.events import MessageCreate
-from luna.models import InteractionData, InteractionOption, Member, Resolved, User
-from tests.fakes import AUTHOR, FakeBot, message
+from luna.models import (
+    IS_COMPONENTS_V2,
+    Container,
+    InteractionData,
+    InteractionOption,
+    Member,
+    Resolved,
+    TextDisplay,
+    User,
+)
+from tests.fakes import AUTHOR, FakeBot, FakeDiscord, message
 
 
 class Color(enum.Enum):
@@ -265,5 +274,23 @@ def test_cog_collects_listeners_and_binds_per_instance() -> None:
         assert a.events == [1]
         assert b.events == []
         assert {c.name for c in Moderation.__cog_commands__} == {"ban", "settings"}
+
+    asyncio.run(main())
+
+
+def test_ctx_send_sets_the_components_v2_flag_for_layouts() -> None:
+    class _Flags(msgspec.Struct):
+        flags: int
+
+    async def main() -> None:
+        async with FakeDiscord(
+            lambda _m, _p: (200, {}, b'{"id": "1", "channel_id": "2", "author": {"id": "3"}}')
+        ) as fake:
+            ctx, _ = ctx_for(FakeBot(fake.base_url), "ban", Moderation())
+            _ = await ctx.send(components=[Container(components=[TextDisplay(content="hi")])])
+            assert msgspec.json.decode(fake.bodies[0], type=_Flags).flags == IS_COMPONENTS_V2
+            with pytest.raises(ValueError, match="Components v2"):
+                # The overloads reject this mix; the ignore fails the type check if they stop doing so.
+                _ = await ctx.send("text", components=[TextDisplay(content="hi")])  # pyright: ignore[reportArgumentType]
 
     asyncio.run(main())
