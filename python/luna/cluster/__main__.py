@@ -12,13 +12,13 @@ import contextlib
 import logging
 import os
 import signal
-import sys
 import threading
 
 import msgspec
 
 from luna._native import RestClient
 from luna.cluster.supervisor import Supervisor
+from luna.cluster.worker import stdin_lines
 from luna.models import GatewayBot
 
 __all__ = ("main",)
@@ -47,8 +47,8 @@ async def _discover(token: str) -> GatewayBot:
 
 
 def _stdin_lines(loop: asyncio.AbstractEventLoop, queue: asyncio.Queue[str | None]) -> None:
-    for line in sys.stdin:
-        _ = loop.call_soon_threadsafe(queue.put_nowait, line.strip())
+    for line in stdin_lines():
+        _ = loop.call_soon_threadsafe(queue.put_nowait, line.decode(errors="replace").strip())
     _ = loop.call_soon_threadsafe(queue.put_nowait, None)
 
 

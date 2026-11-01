@@ -23,6 +23,8 @@ from luna.models.application import (
     RoleConnection,
     RoleConnectionMetadata,
     RoleConnectionPayload,
+    Team,
+    TeamMember,
 )
 from luna.models.audit_log import (
     AuditLog,
@@ -438,6 +440,8 @@ __all__ = (
     "StringSelect",
     "Subscription",
     "TargetUsersJob",
+    "Team",
+    "TeamMember",
     "TestEntitlementPayload",
     "TextDisplay",
     "TextInput",

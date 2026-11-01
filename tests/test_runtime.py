@@ -9,11 +9,12 @@ import pytest
 
 from luna._native import Cache, SessionState, decode_snapshot, encode_snapshot, plan_clusters, shard_for_guild
 from luna.cache import CachePolicy, Limit
-from luna.cluster.protocol import Booted, Frozen, Start, decode_supervisor, decode_worker, encode
+from luna.cluster.protocol import Booted, Command, Frozen, Reply, Start, decode_supervisor, decode_worker, encode
 from luna.events import DISPATCH_EVENTS, MessageCreate
-from luna.runtime.intents import Intents
 from luna.metrics import CallbackSink, PrometheusSink
 from luna.metrics.base import Measurement
+from luna.models import Application
+from luna.runtime.intents import Intents
 from luna.runtime.watchdog import BlockReport, LoopWatchdog
 
 GUILD = json.dumps(
@@ -141,8 +142,19 @@ def test_cluster_planning_and_protocol() -> None:
     assert decode_worker(encode(Booted(pid=5))) == Booted(pid=5)
     assert decode_worker(encode(Frozen(sessions=["{}"]))) == Frozen(sessions=["{}"])
     assert decode_supervisor(encode(Start(dispatch=False))) == Start(dispatch=False)
+    assert decode_supervisor(encode(Command(1, "reload", ["music"]))) == Command(1, "reload", ["music"])
+    assert decode_worker(encode(Reply(1, ok=False, text="no cog"))) == Reply(1, ok=False, text="no cog")
     with pytest.raises(msgspec.ValidationError):
         _ = decode_supervisor(b'{"type": "rm -rf"}')
+
+
+def test_application_owner_ids() -> None:
+    solo = msgspec.json.decode(b'{"id": "1", "owner": {"id": "7", "username": "vael"}}', type=Application, strict=False)
+    assert solo.owner_ids == frozenset({7})
+    team = b"""{"id": "1", "owner": {"id": "99"}, "team": {"id": "3", "owner_user_id": "7", "members": [
+        {"user": {"id": "8"}, "membership_state": 2}, {"user": {"id": "9"}, "membership_state": 1}]}}"""
+    assert msgspec.json.decode(team, type=Application, strict=False).owner_ids == frozenset({7, 8})
+    assert Application(id=1).owner_ids == frozenset()
 
 
 def test_intents() -> None:

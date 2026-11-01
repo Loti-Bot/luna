@@ -8,6 +8,9 @@ from msgspec import UNSET, UnsetType
 from luna.models.base import Model, Payload
 from luna.models.user import User
 
+# Team member who accepted the invite; invited members are listed but hold no access yet.
+_ACCEPTED = 2
+
 __all__ = (
     "ActivityInstance",
     "ActivityLocation",
@@ -19,6 +22,8 @@ __all__ = (
     "RoleConnection",
     "RoleConnectionMetadata",
     "RoleConnectionPayload",
+    "Team",
+    "TeamMember",
 )
 
 
@@ -31,6 +36,22 @@ class IntegrationTypeConfig(Model, kw_only=True):
     oauth2_install_params: InstallParams | UnsetType = UNSET
 
 
+class TeamMember(Model, kw_only=True):
+    user: User
+    membership_state: int = _ACCEPTED
+    """1 invited, 2 accepted."""
+    team_id: int | None = None
+    role: str = ""
+
+
+class Team(Model, kw_only=True):
+    id: int
+    name: str = ""
+    icon: str | None = None
+    owner_user_id: int | None = None
+    members: list[TeamMember] = msgspec.field(default_factory=list[TeamMember])
+
+
 class Application(Model, kw_only=True):
     id: int
     name: str = ""
@@ -41,7 +62,7 @@ class Application(Model, kw_only=True):
     bot_require_code_grant: bool = False
     bot: User | None = None
     owner: User | None = None
-    team: msgspec.Raw | None = None
+    team: Team | None = None
     verify_key: str = ""
     guild_id: int | None = None
     primary_sku_id: int | None = None
@@ -64,6 +85,16 @@ class Application(Model, kw_only=True):
         default_factory=dict[int, IntegrationTypeConfig]
     )
     custom_install_url: str | None = None
+
+    @property
+    def owner_ids(self) -> frozenset[int]:
+        """The app's owner, or every accepted member of the team that owns it."""
+        if self.team is None:
+            return frozenset({self.owner.id}) if self.owner is not None else frozenset()
+        ids = {member.user.id for member in self.team.members if member.membership_state == _ACCEPTED}
+        if self.team.owner_user_id is not None:
+            ids.add(self.team.owner_user_id)
+        return frozenset(ids)
 
 
 class ApplicationEditPayload(Payload, kw_only=True):

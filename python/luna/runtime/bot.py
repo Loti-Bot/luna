@@ -10,7 +10,7 @@ import os
 import signal
 import sys
 import time
-from collections.abc import Awaitable, Callable, Coroutine, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import time as dt_time
 from pathlib import Path
@@ -81,6 +81,7 @@ from luna.runtime.intents import Intents
 from luna.runtime.watchdog import BlockReport, LoopWatchdog
 from luna.tasks import JobStore, JobType, Loop, RedisStore, Scheduler
 from luna.tasks.loop import schedule_from
+from luna.views import View, ViewStore
 from luna.voice.manager import VoiceManager
 
 __all__ = ("Bot",)
@@ -140,6 +141,9 @@ class Bot:
     presence: Presence | None
     sync_on_start: bool
     mention_prefix: bool
+    owner_ids: frozenset[int]
+    """Who :func:`luna.commands.is_owner` lets through. Assign a new set to change owners at runtime."""
+    _owners_from_application: bool
     _prefix: str | Sequence[str] | PrefixResolver | None
     _rest: HTTPClient
     _cache: Cache
@@ -153,6 +157,7 @@ class Bot:
     _cogs: dict[str, Cog[Self]]
     _cog_parts: dict[str, tuple[list[Command], list[AnyListener], list[Loop], list[JobType[object]]]]
     _loops: list[Loop]
+    _views: ViewStore[Self]
     _scheduler: Scheduler
     _live: bool
     _voice: VoiceManager | None
@@ -198,6 +203,7 @@ class Bot:
         presence: Presence | None = None,
         job_store: JobStore | None = None,
         max_concurrent_jobs: int = 64,
+        owner_ids: Iterable[int] | None = None,
     ) -> None:
         rest = rest or RestConfig()
         # The global limit is per token and the invalid request ban is per IP, so workers of
@@ -207,6 +213,9 @@ class Bot:
         self.intents = intents if intents is not None else Intents.default()
         self._prefix = prefix
         self.mention_prefix = mention_prefix
+        # Without explicit owners, prepare() reads them from the application.
+        self.owner_ids = frozenset(owner_ids or ())
+        self._owners_from_application = owner_ids is None
         self._cache_policy = cache or CachePolicy()
         self._cache = Cache(self._cache_policy.to_native())
         self._rest = HTTPClient(
@@ -242,6 +251,7 @@ class Bot:
         self._cogs = {}
         self._cog_parts = {}
         self._loops = []
+        self._views = ViewStore()
         self._scheduler = Scheduler(
             job_store,
             shards=lambda: (self._shard_ids, self._shard_count),
@@ -484,6 +494,17 @@ class Bot:
         await self.unload_extension(name)
         await self.load_extension(name)
 
+    def add_view(self, view: View[Self], *, message_id: int | None = None) -> None:
+        """Routes clicks on ``view``'s components to it, including on messages sent before a restart.
+
+        Call it in :meth:`setup_hook` (or a cog's ``cog_load``) so it is in place before events
+        arrive. ``message_id`` limits the view to one message, ahead of views registered for all.
+        """
+        self._views.add(view, message_id=message_id)
+
+    def remove_view(self, view: View[Self], *, message_id: int | None = None) -> None:
+        self._views.remove(view, message_id=message_id)
+
     async def setup_hook(self) -> None:
         """Runs once in :meth:`prepare`, before shards connect. Load extensions here."""
 
@@ -516,6 +537,8 @@ class Bot:
         """Logs in over REST, resolves sharding and runs :meth:`setup_hook`. No gateway yet."""
         app = await self._rest.get_current_application()
         self._application_id = app.id
+        if self._owners_from_application:
+            self.owner_ids = app.owner_ids
         gateway = await self._rest.get_gateway_bot()
         limit = gateway.session_start_limit
         self._max_concurrency = limit.max_concurrency
@@ -628,6 +651,18 @@ class Bot:
         self._dispatcher = asyncio.create_task(self._dispatch_loop(), name="luna-dispatch")
         _log.info("connecting shards %s of %d", _ranges(self._shard_ids), self._shard_count)
         self._set_live(dispatch)
+
+    def is_owner(self, user_id: int) -> bool:
+        return user_id in self.owner_ids
+
+    async def on_supervisor_command(self, name: str, args: Sequence[str]) -> str:
+        """Answers an operator command forwarded by :meth:`luna.cluster.Supervisor.forward`.
+
+        Override to add commands. The returned text is shown to the operator; raise to report a failure.
+        """
+        del args
+        msg = f"unknown command {name!r}"
+        raise LunaError(msg)
 
     def set_dispatch(self, enabled: bool) -> None:
         """Turns event delivery on or off. Loops and scheduled jobs run only while it is on."""
@@ -901,6 +936,9 @@ class Bot:
         data = interaction.data
         author = interaction.author
         if data is None or author is None or interaction.channel_id is None:
+            return
+        if interaction.type == Interaction.MESSAGE_COMPONENT:
+            _ = await self._views.dispatch(self, interaction)
             return
         if interaction.type not in {Interaction.APPLICATION_COMMAND, Interaction.AUTOCOMPLETE}:
             return

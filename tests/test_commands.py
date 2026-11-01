@@ -18,12 +18,14 @@ from luna.commands import (
     MissingArgument,
     MissingPermissions,
     NoPrivateMessage,
+    NotOwner,
     Option,
     cooldown,
     group,
     has_permissions,
     hybrid_command,
     hybrid_group,
+    is_owner,
     listen,
 )
 from luna.commands.app import build_payloads, payloads_equal
@@ -39,7 +41,7 @@ from luna.models import (
     TextDisplay,
     User,
 )
-from tests.fakes import AUTHOR, FakeBot, FakeDiscord, message
+from tests.fakes import AUTHOR, OWNER_ID, FakeBot, FakeDiscord, message
 
 
 class Color(enum.Enum):
@@ -261,6 +263,22 @@ def test_cooldown_and_permission_checks() -> None:
         with pytest.raises(NoPrivateMessage):
             await kick.run_checks(dm_ctx)
         assert Permissions.ADMINISTRATOR not in dm_ctx.permissions
+
+        @is_owner()
+        @group()
+        async def shutdown(ctx: Context[FakeBot]) -> None:
+            del ctx
+
+        stranger: Context[FakeBot] = Context(
+            bot, shutdown, kind="prefix", author=AUTHOR, member=None, guild_id=None, channel_id=1
+        )
+        with pytest.raises(NotOwner):
+            await shutdown.run_checks(stranger)
+        owner = User(id=OWNER_ID, username="owner")
+        owner_ctx: Context[FakeBot] = Context(
+            bot, shutdown, kind="prefix", author=owner, member=None, guild_id=None, channel_id=1
+        )
+        await shutdown.run_checks(owner_ctx)
 
     asyncio.run(main())
 

@@ -18,6 +18,7 @@ from luna.commands.errors import (
     MissingArgument,
     MissingPermissions,
     NoPrivateMessage,
+    NotOwner,
 )
 from luna.commands.params import Parameter, resolve_parameter
 from luna.commands.view import StringView
@@ -536,6 +537,17 @@ def has_permissions[C: Command](permissions: Permissions) -> Callable[[C], C]:
         return cmd
 
     return decorator
+
+
+def is_owner[C: Command]() -> Callable[[C], C]:
+    """Lets only the bot's owners (``Bot.owner_ids``) run the command."""
+
+    def predicate(ctx: AnyContext) -> bool:
+        if ctx.author.id not in ctx.bot.owner_ids:
+            raise NotOwner
+        return True
+
+    return check(predicate)
 
 
 def bot_has_permissions[C: Command](permissions: Permissions) -> Callable[[C], C]:
