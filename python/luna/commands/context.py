@@ -8,22 +8,25 @@ returns the created :class:`~luna.models.Message`.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Literal, Protocol
+from typing import Literal, Protocol, overload
 
 from luna._native import Cache
 from luna.models import (
     UNSET,
+    ActionRow,
     AllowedMentions,
     Component,
     Embed,
     Interaction,
     InteractionResponse,
+    LayoutComponent,
     Member,
     Message,
     MessagePayload,
     MessageReference,
     User,
 )
+from luna.models.message import compose
 from luna.models.permissions import Permissions
 from luna.rest import File, HTTPClient
 
@@ -176,15 +179,40 @@ class Context[BotT: BotLike]:
         ephemeral: bool,
         tts: bool,
     ) -> MessagePayload:
-        return MessagePayload(
-            content=content if content is not None else UNSET,
-            embeds=list(embeds) if embeds else UNSET,
-            components=list(components) if components else UNSET,
+        return compose(
+            content,
+            embeds=embeds,
+            components=components,
             allowed_mentions=allowed_mentions or self._bot.allowed_mentions,
             flags=EPHEMERAL if ephemeral and self.interaction is not None else UNSET,
             tts=tts,
         )
 
+    @overload
+    async def send(
+        self,
+        content: str | None = None,
+        *,
+        embed: Embed | None = None,
+        embeds: Sequence[Embed] = (),
+        components: Sequence[ActionRow] = (),
+        files: Sequence[File] = (),
+        ephemeral: bool = False,
+        allowed_mentions: AllowedMentions | None = None,
+        reply: bool = False,
+        tts: bool = False,
+    ) -> Message: ...
+    @overload
+    async def send(
+        self,
+        *,
+        components: Sequence[LayoutComponent],
+        files: Sequence[File] = (),
+        ephemeral: bool = False,
+        allowed_mentions: AllowedMentions | None = None,
+        reply: bool = False,
+        tts: bool = False,
+    ) -> Message: ...
     async def send(
         self,
         content: str | None = None,
@@ -200,8 +228,9 @@ class Context[BotT: BotLike]:
     ) -> Message:
         """Sends a message. ``ephemeral`` only applies to interactions.
 
-        Mentions default to the bot's ``allowed_mentions``, which does not ping ``@everyone``
-        or roles, so echoing user input cannot mass-mention.
+        Text and embeds go with classic action rows; layout components (Components v2) replace
+        them, which the overloads enforce. Mentions default to the bot's ``allowed_mentions``,
+        which does not ping ``@everyone`` or roles, so echoing user input cannot mass-mention.
         """
         all_embeds = [embed, *embeds] if embed is not None else list(embeds)
         payload = self._payload(content, all_embeds, components, allowed_mentions, ephemeral=ephemeral, tts=tts)

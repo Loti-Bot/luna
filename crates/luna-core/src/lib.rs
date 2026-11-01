@@ -9,6 +9,8 @@ pub mod gateway;
 pub mod http;
 pub mod ratelimit;
 pub mod snapshot;
+#[cfg(feature = "voice")]
+pub mod voice;
 
 /// Installs `ring` as the process-wide rustls provider. Both reqwest and tungstenite are
 /// built without a provider so the binary does not need aws-lc's C toolchain.

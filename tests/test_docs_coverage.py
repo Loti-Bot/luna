@@ -73,3 +73,13 @@ def commands_route(method: str, app_id: int) -> Route:
     assert ("GET", "/channels/{}") in implementations
     assert ("GET", "/applications/{}/commands") in implementations
     assert ("PUT", "/applications/{}/commands") in implementations
+
+
+def test_every_documented_endpoint_has_a_typed_wrapper() -> None:
+    endpoints, _ = read_endpoints(Path("docs/_discord-api-docs/developers"))
+    implementations = read_implementations(Path("python/luna"))
+
+    missing = [f"{e.method} {e.path}" for e in endpoints if (e.method, e.path) not in implementations]
+
+    assert endpoints
+    assert missing == []

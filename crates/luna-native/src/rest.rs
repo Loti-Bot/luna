@@ -5,7 +5,7 @@ use bytes::Bytes;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
-use luna_core::http::{Attachment, RestClient as CoreClient, RestConfig, RestRequest};
+use luna_core::http::{Attachment, Auth, RestClient as CoreClient, RestConfig, RestRequest};
 use luna_core::ratelimit::{InvalidRequestConfig, Route};
 
 use crate::errors;
@@ -104,7 +104,13 @@ impl RestClient {
         Ok(Self { inner })
     }
 
-    #[pyo3(signature = (method, template, params, *, query = Vec::new(), json = None, files = Vec::new(), reason = None, authenticated = true))]
+    /// `files` holds `(field, filename, data, content_type)`. `bearer` sends the request with a
+    /// user's OAuth2 access token instead of the bot token; `authenticated=False` sends neither.
+    /// `headers` only accepts `x-` names.
+    #[pyo3(signature = (
+        method, template, params, *, query = Vec::new(), json = None, form = Vec::new(), files = Vec::new(),
+        reason = None, authenticated = true, bearer = None, headers = Vec::new(),
+    ))]
     #[expect(clippy::too_many_arguments)]
     fn request<'py>(
         &self,
@@ -114,21 +120,38 @@ impl RestClient {
         params: Vec<(String, String)>,
         query: Vec<(String, String)>,
         json: Option<Vec<u8>>,
-        files: Vec<(String, Vec<u8>, Option<String>)>,
+        form: Vec<(String, String)>,
+        files: Vec<(String, String, Vec<u8>, Option<String>)>,
         reason: Option<String>,
         authenticated: bool,
+        bearer: Option<String>,
+        headers: Vec<(String, String)>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let refs: Vec<(&str, &str)> = params.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         let route = Route::new(method, template, &refs).map_err(|e| errors::InvalidRoute::new_err(e.to_string()))?;
         let mut req = RestRequest::new(route);
         req.query = query;
         req.json = json.map(Bytes::from);
+        req.form = form;
         req.files = files
             .into_iter()
-            .map(|(filename, data, content_type)| Attachment { filename, content_type, data: Bytes::from(data) })
+            .map(|(field, filename, data, content_type)| Attachment { field, filename, content_type, data: Bytes::from(data) })
             .collect();
         req.reason = reason;
-        req.authenticated = authenticated;
+        req = match (bearer, authenticated) {
+            (Some(token), true) => req.with_bearer(&token).map_err(errors::rest)?,
+            (Some(_), false) => {
+                return Err(pyo3::exceptions::PyValueError::new_err("a bearer request is authenticated by definition"));
+            }
+            (None, true) => req,
+            (None, false) => {
+                req.auth = Auth::None;
+                req
+            }
+        };
+        for (name, value) in &headers {
+            req = req.with_header(name, value).map_err(errors::rest)?;
+        }
         let client = Arc::clone(&self.inner);
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let r = client.execute(req).await.map_err(errors::rest)?;

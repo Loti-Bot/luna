@@ -1,11 +1,13 @@
 //! `luna._native`: the compiled half of Luna. The typed public API is the `luna` package.
 
 mod cache;
+mod database;
 mod errors;
 mod gateway;
 mod redis;
 mod rest;
 mod snapshot;
+mod voice;
 
 use pyo3::prelude::*;
 
@@ -38,12 +40,16 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<cache::Member>()?;
     m.add_class::<cache::Message>()?;
     m.add_class::<cache::VoiceState>()?;
+    m.add_class::<database::DatabaseEngine>()?;
+    m.add_class::<database::DatabaseSession>()?;
     m.add_class::<gateway::SessionState>()?;
     m.add_class::<gateway::GatewayEvent>()?;
     m.add_class::<gateway::ShardInfo>()?;
     m.add_class::<gateway::ShardManager>()?;
     m.add_class::<redis::RedisStore>()?;
     m.add_class::<snapshot::SnapshotInfo>()?;
+    m.add_class::<voice::VoiceCall>()?;
+    m.add_class::<voice::Track>()?;
     m.add_function(wrap_pyfunction!(snapshot::save_snapshot, m)?)?;
     m.add_function(wrap_pyfunction!(snapshot::load_snapshot, m)?)?;
     m.add_function(wrap_pyfunction!(snapshot::encode_snapshot, m)?)?;
