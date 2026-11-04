@@ -116,6 +116,45 @@ Only events with a listener cross into Python, so unused event types cost one ca
 - **Extensions** can be reloaded in place with `bot.reload_extension("cogs.music")`; shards stay connected.
 - **Operator commands**: `await supervisor.forward("reload", ["music"])` runs the bot's
   `on_supervisor_command` override in every worker and returns each cluster's reply.
+- **Clusters on several servers**: the supervisor coordinates and `luna-node` runs clusters on each
+  server. Both read the same `LUNA_CLUSTER_SECRET`, at least 16 random characters:
+
+  ```sh
+  # coordinator
+  luna-supervisor --clusters 8 --listen 0.0.0.0:7400 -- python bot.py
+  # every worker server
+  luna-node --connect coordinator.internal:7400 --capacity 4 --mesh-ports 7500-7599 -- python bot.py
+  ```
+
+  Each cluster goes to the node with the most free capacity (`--local-capacity N` also runs some on
+  the coordinator). `status` shows where each cluster runs. Rolling restarts keep each cluster on its
+  server, because the handoff snapshot is a local file. If a node drops off, its clusters start again
+  on the remaining nodes after `--node-grace` seconds and resume the sessions they saved to Redis. The
+  node only runs its own command, and the supervisor can only set `LUNA_*` variables for it. As a
+  service, pass `--control /run/luna/control` so commands come from that FIFO instead of stdin.
+  [`examples/mesh`](examples/mesh) deploys a fleet like this across AWS, DigitalOcean and Google Cloud.
+- **Cluster-to-cluster mesh**: each worker runs a Rust mesh node, and the supervisor gives every worker
+  the address of every other cluster, so clusters talk directly in one hop, never through the
+  supervisor. Each pair of workers shares one persistent TCP link. Requests are pipelined with
+  correlation ids, frames queued meanwhile go out in one flush, and a slow receiver pushes back on
+  the sender instead of buffering without bound. Payloads are MessagePack:
+
+  ```python
+  @bot.cluster.handler("guild_count")
+  async def guild_count(message: ClusterMessage) -> int:
+      return len(bot.cache.guild_ids())
+
+  counts = await bot.cluster.broadcast("guild_count", type=int)          # {cluster: int | ClusterRequestError}
+  info = await bot.cluster.request_guild(guild_id, "member", [guild_id, user_id], type=MemberInfo)
+  await bot.cluster.publish("invalidate", {"guild": guild_id})           # fire and forget, every cluster
+  ```
+
+  `request` raises `ClusterRequestError` when the remote handler raises or the cluster is unreachable,
+  and `ClusterTimeout` after `within` seconds. A bot running on its own is a single cluster that
+  answers its own requests, so the same code works without a supervisor. Links authenticate with a
+  mutual HMAC-SHA256 challenge using a key derived from the cluster secret. Add
+  `--tls-cert/--tls-key/--tls-ca` on both commands to encrypt the supervisor link and the mesh with
+  TLS when traffic crosses an untrusted network.
 
 With Redis (`redis_url=...`), identify buckets and the daily session budget are shared across
 processes and hosts, and frozen sessions are handed over through Redis with `GETDEL`, so two

@@ -15,11 +15,13 @@ from typing import BinaryIO, Protocol
 import msgspec
 
 from luna._native import Cache, SessionState, ShardManager, SnapshotError, load_snapshot
+from luna.cluster.mesh import ClusterClient
 from luna.cluster.protocol import (
     Booted,
     Command,
     Freeze,
     Frozen,
+    Peers,
     Ready,
     Reply,
     SetDispatch,
@@ -50,6 +52,9 @@ class WorkerBot(Protocol):
 
     @property
     def snapshot_key(self) -> bytes | None: ...
+
+    @property
+    def cluster(self) -> ClusterClient: ...
 
     async def prepare(self) -> None: ...
 
@@ -155,20 +160,28 @@ async def _load_handoff(bot: WorkerBot, path: Path) -> None:
     await asyncio.to_thread(path.unlink, missing_ok=True)
 
 
-async def run_worker(bot: WorkerBot) -> None:
-    channel = WorkerChannel.open()
+async def _start(bot: WorkerBot, channel: WorkerChannel) -> bool:
+    """Boots and connects. ``False`` if the supervisor gave up on this worker before Start."""
     await bot.prepare()
-    channel.send(Booted(os.getpid()))
-
-    first = await channel.receive()
+    channel.send(Booted(os.getpid(), mesh=bot.cluster.address))
+    # The peer table arrives before Start so the mesh routes from the first event on.
+    while isinstance(first := await channel.receive(), Peers):
+        bot.cluster.set_peers(first)
     if not isinstance(first, Start):
         await bot.close(keep_sessions=False)
-        return
+        return False
     if first.snapshot is not None:
         await _load_handoff(bot, Path(first.snapshot))
     sessions = [SessionState.from_json(s) for s in first.sessions]
     await bot.connect(sessions, dispatch=first.dispatch)
     channel.send(Started())
+    return True
+
+
+async def run_worker(bot: WorkerBot) -> None:
+    channel = WorkerChannel.open()
+    if not await _start(bot, channel):
+        return
     ready = asyncio.create_task(_report_ready(bot, channel))
 
     while True:
@@ -189,6 +202,8 @@ async def run_worker(bot: WorkerBot) -> None:
                 return
             case SetDispatch(enabled=enabled):
                 bot.set_dispatch(enabled)
+            case Peers():
+                bot.cluster.set_peers(message)
             case Command():
                 channel.send(await _answer(bot, message))
             case Start():

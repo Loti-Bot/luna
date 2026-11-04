@@ -7,7 +7,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
 use luna_core::gateway::{
-    IdentifyGate, LocalIdentifyGate, ManagerConfig, SessionStartLimit, SessionState as CoreSession, ShardEvent, ShardManager as Core,
+    IdentifyGate, LocalIdentifyGate, ManagerConfig, MessageRule, SessionStartLimit, SessionState as CoreSession, ShardEvent, ShardManager as Core,
 };
 
 use crate::cache::Cache;
@@ -247,6 +247,23 @@ impl ShardManager {
     #[pyo3(signature = (names))]
     fn set_event_names(&self, names: Option<Vec<String>>) {
         self.inner.set_event_names(names.map(|n| n.into_iter().map(String::into_boxed_str).collect::<HashSet<_>>()));
+    }
+
+    /// Drops `MESSAGE_CREATE` events no prefix command could match. `prefixes=None` means
+    /// prefixes are resolved per message; only bot, webhook and empty messages are dropped then.
+    #[pyo3(signature = (prefixes, *, mention))]
+    fn set_message_filter(&self, prefixes: Option<Vec<String>>, mention: bool) {
+        let prefixes = prefixes.map(|p| p.into_iter().map(String::into_boxed_str).collect());
+        self.inner.set_message_rule(Some(MessageRule { prefixes, mention }));
+    }
+
+    fn clear_message_filter(&self) {
+        self.inner.set_message_rule(None);
+    }
+
+    /// `(name, received, forwarded)` per dispatch name since the manager was created.
+    fn event_counts(&self) -> Vec<(String, u64, u64)> {
+        self.inner.event_counts().into_iter().map(|c| (c.name, c.received, c.forwarded)).collect()
     }
 
     fn set_dispatch(&self, enabled: bool) {

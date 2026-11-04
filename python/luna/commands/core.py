@@ -8,7 +8,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from copy import copy
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import TYPE_CHECKING, Protocol, Self, override, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, Self, cast, override
 
 from luna._introspect import parameters as raw_parameters
 from luna.commands.errors import (
@@ -55,7 +55,6 @@ type Completer = Callable[..., Awaitable[Sequence[Choice]]]
 _COMPLETABLE = frozenset({OptionType.STRING, OptionType.INTEGER, OptionType.NUMBER})
 
 
-@runtime_checkable
 class _CogCheck(Protocol):
     async def cog_check(self, ctx: AnyContext) -> bool: ...
 
@@ -256,7 +255,8 @@ class Command:
     async def run_checks(self, ctx: AnyContext) -> None:
         if self.guild_only and ctx.guild_id is None:
             raise NoPrivateMessage
-        if isinstance(self.binding, _CogCheck) and not await self.binding.cog_check(ctx):
+        # hasattr, not isinstance against a runtime Protocol: that check costs ~10 µs per command.
+        if hasattr(self.binding, "cog_check") and not await cast("_CogCheck", self.binding).cog_check(ctx):
             msg = "the cog check failed"
             raise CheckFailure(msg)
         for predicate in self.checks:

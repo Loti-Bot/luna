@@ -1,0 +1,376 @@
+<title>Luna Benchmarks</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo+Narrow:wght@600;700&family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
+<style>
+/* Layout: one dark column; a tabbed race, four headline tiles, a 3-up card grid, then the misses and the method. */
+:root {
+  color-scheme: dark;
+  --bg: #0b0a0d;
+  --panel: #111015;
+  --track: #1a1820;
+  --line: #2a2731;
+  --fg: #ecebf0;
+  --muted: #9c98a8;
+  --dim: #6e6a7a;
+  --bar: #8f8b99;
+  --accent: #b9a6ff;
+  --accent-ink: #d8ccff;
+  --warn: #f2b56b;
+  --display: "Archivo Narrow", "Arial Narrow", "Roboto Condensed", sans-serif;
+  --body: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, "Cascadia Mono", Consolas, monospace;
+}
+body { background: var(--bg); color: var(--fg); font-family: var(--body); font-size: 14px; line-height: 1.5; }
+.wrap { max-width: 1120px; margin: 0 auto; padding-block: 40px 64px; padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); display: grid; gap: 56px; }
+header { display: grid; gap: 10px; max-width: 70ch; }
+.eyebrow { font: 500 11px/1 var(--mono); letter-spacing: .14em; text-transform: uppercase; color: var(--dim); }
+h1 { font: 700 clamp(34px, 6vw, 56px)/1 var(--display); letter-spacing: -.01em; margin: 0; text-wrap: balance; }
+h1 em { font-style: normal; color: var(--accent); }
+h2 { font: 700 26px/1.1 var(--display); margin: 0; text-wrap: balance; }
+p { margin: 0; color: var(--muted); }
+.lede { font-size: 15px; }
+section { display: grid; gap: 18px; min-width: 0; }
+.num { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+
+/* race panel */
+.race { border: 1px solid var(--line); background: var(--panel); max-width: 720px; }
+.tabs { display: grid; grid-template-columns: repeat(4, 1fr); border-bottom: 1px solid var(--line); }
+.tabs button { all: unset; cursor: pointer; text-align: center; padding: 14px 6px; font: 600 13px/1.2 var(--body); color: var(--muted); border-right: 1px solid var(--line); }
+.tabs button:last-child { border-right: 0; }
+.tabs button[aria-selected="true"] { background: var(--track); color: var(--fg); }
+.tabs button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.race-body { padding: 22px 24px 18px; display: grid; gap: 18px; }
+.race-head { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; align-items: start; }
+.race-head h3 { margin: 0; font: 600 18px/1.25 var(--body); }
+.replay { all: unset; cursor: pointer; font: 500 12px var(--mono); color: var(--muted); display: inline-flex; gap: 6px; align-items: center; }
+.replay::before { content: ""; border-left: 7px solid var(--accent); border-block: 5px solid transparent; }
+.replay:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.rows { display: grid; gap: 12px; }
+.row { display: grid; grid-template-columns: 96px minmax(0, 1fr) 72px; gap: 12px; align-items: center; }
+.who { display: grid; line-height: 1.15; }
+.who b { font: 600 13px var(--mono); }
+.who small { font: 400 11px var(--mono); color: var(--dim); }
+.track { position: relative; height: 26px; background: var(--track); }
+.fill { position: absolute; inset: 0 auto 0 0; background: var(--bar); width: 0; }
+.row.lead .fill { background: var(--accent); }
+.row.lead .who b { color: var(--accent-ink); }
+.moon { position: absolute; top: 50%; width: 18px; height: 18px; margin: -9px 0 0 6px; border-radius: 50%; background: var(--accent-ink); box-shadow: inset -5px -2px 0 0 var(--accent); pointer-events: none; }
+.val { text-align: right; font: 500 14px var(--mono); color: var(--muted); }
+.row.lead .val { color: var(--fg); font-weight: 600; font-size: 16px; }
+.axis { display: grid; grid-template-columns: 96px minmax(0, 1fr) 72px; gap: 12px; }
+.ticks { position: relative; height: 18px; border-top: 1px solid var(--line); font: 400 10px var(--mono); color: var(--dim); }
+.ticks span { position: absolute; top: 4px; transform: translateX(-50%); }
+.ticks span:first-child { transform: none; }
+.ticks span:last-child { transform: translateX(-100%); }
+.foot { display: flex; justify-content: space-between; gap: 16px; border-top: 1px solid var(--line); padding-top: 12px; font-size: 12px; color: var(--muted); }
+.foot a { color: var(--fg); white-space: nowrap; }
+
+/* headline tiles */
+.tiles { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); border: 1px solid var(--line); max-width: 720px; }
+.tile { padding: 22px 22px 24px; display: grid; gap: 6px; border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+.tile:nth-child(2n) { border-right: 0; }
+.tile:nth-last-child(-n+2) { border-bottom: 0; }
+.tile .k { font: 500 11px var(--mono); letter-spacing: .14em; text-transform: uppercase; color: var(--dim); }
+.tile .big { font: 700 64px/1 var(--display); letter-spacing: -.01em; }
+.tile p { font-size: 13px; }
+
+/* card grid */
+.grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+.card { border: 1px solid var(--line); background: var(--panel); padding: 18px 18px 14px; display: grid; gap: 14px; align-content: start; min-width: 0; }
+.card h3 { margin: 0; font: 600 15px/1.3 var(--body); }
+.card .sub { font-size: 12px; color: var(--dim); margin-top: 2px; }
+.card .rows { gap: 8px; }
+.card .row { grid-template-columns: 64px minmax(0, 1fr) 64px; gap: 10px; }
+.card .who b { font-size: 12px; }
+.card .track { height: 14px; background: transparent; border-bottom: 1px solid var(--track); }
+.card .moon { width: 14px; height: 14px; margin-top: -7px; box-shadow: inset -4px -1px 0 0 var(--accent); }
+.card .val { font-size: 12px; }
+.card .row.lead .val { font-size: 14px; }
+.card .foot { font: 500 11px var(--mono); }
+.card .foot .x { color: var(--accent-ink); }
+
+/* misses */
+.misses { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.miss { border: 1px solid var(--line); padding: 18px; display: grid; gap: 8px; align-content: start; }
+.miss h3 { margin: 0; font: 600 15px/1.3 var(--body); display: flex; gap: 8px; align-items: center; }
+.miss h3::before { content: ""; width: 8px; height: 8px; background: var(--warn); flex: none; }
+.miss p { font-size: 13px; }
+code { font: 12px var(--mono); color: var(--fg); background: var(--track); padding: 1px 5px; }
+table { border-collapse: collapse; width: 100%; font-size: 13px; }
+.tablebox { overflow-x: auto; border: 1px solid var(--line); }
+th, td { text-align: right; padding: 9px 12px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+th:first-child, td:first-child { text-align: left; }
+th { font: 500 11px var(--mono); letter-spacing: .08em; text-transform: uppercase; color: var(--dim); }
+td { font-family: var(--mono); font-variant-numeric: tabular-nums; color: var(--muted); }
+td.best { color: var(--accent-ink); font-weight: 600; }
+td:first-child { font-family: var(--body); color: var(--fg); }
+tr:last-child td { border-bottom: 0; }
+.method { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 24px; }
+.method ul { margin: 0; padding-left: 18px; color: var(--muted); display: grid; gap: 6px; font-size: 13px; }
+pre { margin: 0; background: var(--panel); border: 1px solid var(--line); padding: 14px; overflow-x: auto; font: 12px/1.6 var(--mono); color: var(--fg); }
+
+@media (max-width: 860px) { .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } .method { grid-template-columns: 1fr; } }
+@media (max-width: 600px) {
+  .grid, .misses, .tiles { grid-template-columns: 1fr; }
+  .tile { border-right: 0; } .tile:nth-last-child(2) { border-bottom: 1px solid var(--line); }
+  .tile .big { font-size: 52px; }
+  .tabs { grid-template-columns: repeat(2, 1fr); }
+  .tabs button:nth-child(2) { border-right: 0; } .tabs button:nth-child(-n+2) { border-bottom: 1px solid var(--line); }
+  .row, .axis { grid-template-columns: 76px minmax(0, 1fr) 60px; gap: 8px; }
+  .race-body { padding: 18px 14px 14px; }
+  .foot { flex-direction: column; }
+}
+@media (prefers-reduced-motion: reduce) { .fill { transition: none !important; } }
+</style>
+
+<div class="wrap">
+  <header>
+    <span class="eyebrow">Luna 0.1.0 · discord.py 2.7.1 · shoal 0.1.0a3</span>
+    <h1>Same Discord traffic, <em>a fraction of the time</em>.</h1>
+    <p class="lede">Three Python Discord libraries replay identical gateway traffic from a local fake Discord, every one of them reading zlib-stream frames and caching every guild, channel, role and member. Each number is the median of three runs (five for the small startup).</p>
+  </header>
+
+  <section aria-label="Head to head">
+    <div class="race">
+      <div class="tabs" role="tablist" id="tabs"></div>
+      <div class="race-body">
+        <div class="race-head">
+          <div><h3 id="race-title"></h3><p id="race-sub" style="font-size:13px"></p></div>
+          <button class="replay" id="replay" type="button">replay in real time</button>
+        </div>
+        <div class="rows" id="race-rows"></div>
+        <div class="axis"><span></span><div class="ticks" id="race-ticks"></div><span></span></div>
+        <div class="foot"><span id="race-note"></span><a href="#method">reproduce</a></div>
+      </div>
+    </div>
+  </section>
+
+  <section aria-label="Headlines">
+    <div class="tiles" id="tiles"></div>
+  </section>
+
+  <section aria-label="Every scenario">
+    <h2>Every scenario</h2>
+    <div class="grid" id="grid"></div>
+  </section>
+
+  <section aria-label="Where Luna does not win">
+    <h2>Where Luna doesn't win</h2>
+    <div class="misses">
+      <div class="miss">
+        <h3>REST calls are a tie, with one stall</h3>
+        <p>500 sequential <code>fetch_message</code> calls in bursts kept under Discord's 50 requests/second limit. Median latency is within 30 µs across all three (Luna <span class="num">326</span>, discord.py <span class="num">300</span>, shoal <span class="num">319</span> µs). Luna's mean is <span class="num">1.1 ms</span> because one call per run stalls for about <span class="num">310 ms</span>; the other 499 look like everyone else's. CPU per call: <span class="num">344 / 250 / 344 µs</span>.</p>
+      </div>
+      <div class="miss">
+        <h3>Listing a guild's members scans the whole cache</h3>
+        <p><code>Cache.guild_members</code>, <code>guild_channels</code>, <code>guild_roles</code> and <code>guild_emojis</code> filter every cached entry instead of using a per-guild index. With 205,000 members cached, the members, channels and roles lookups for one guild cost about <span class="num">2.3 ms</span> together; counting all 5,000 guilds afterwards took Luna <span class="num">11.6 s</span> against well under a second for the others. This is outside the timed numbers above (<code>crates/luna-native/src/cache.rs:375</code>).</p>
+      </div>
+      <div class="miss">
+        <h3>Luna uses more than one core</h3>
+        <p>On the 200,000-message run Luna used <span class="num">6.1 s</span> of CPU in <span class="num">4.7 s</span> of wall time, because decompression and parsing run on Rust threads beside the Python loop. It still used half the CPU of discord.py (<span class="num">12.2 s</span>) and under a third of shoal's (<span class="num">21.3 s</span>), but on a box packed with single-core workers the wall-time gap narrows.</p>
+      </div>
+      <div class="miss">
+        <h3>Debug builds are slower than discord.py</h3>
+        <p>The editable install in the repo's <code>.venv</code> carried a debug <code>_native.pyd</code> (66 MB). With it, Luna took <span class="num">29.7 s</span> on the message run and <span class="num">17.7 s</span> on commands, slower than both rivals. Every number on this page uses a release wheel built with the project's own <code>lto = "fat"</code> profile.</p>
+      </div>
+    </div>
+  </section>
+
+  <section aria-label="All numbers">
+    <h2>All numbers</h2>
+    <div class="tablebox"><table id="table"></table></div>
+  </section>
+
+  <section id="method" aria-label="Method">
+    <h2>How this was measured</h2>
+    <div class="method">
+      <ul>
+        <li>Fake Discord written for Bun replays frames pre-built by <code>gen.py</code>, so the server never limits throughput. It answers REST with generous rate-limit headers.</li>
+        <li>Every client asks for <code>zlib-stream</code> (all three defaults); all intents incl. members, presences and message content; member chunking off; Luna's 100k member cap lifted so all three cache the same 205,000 members.</li>
+        <li>The clock starts at the first line of each client, before imports, and stops when a <code>!done</code> command runs (or <code>!mark</code> on every shard for startup). discord.py's <code>on_ready</code> waits two extra seconds after the last guild, so readiness is timed by command, not by event.</li>
+        <li>Memory is peak working set from <code>psutil</code>. Libraries run interleaved per repetition. A socket guard refuses any host but 127.0.0.1.</li>
+        <li id="machine"></li>
+      </ul>
+      <pre>cd bench
+uv venv .venv-luna --python 3.13
+uv pip install --python .venv-luna/Scripts/python.exe .. psutil
+uv venv .venv-dpy --python 3.13
+uv pip install --python .venv-dpy/Scripts/python.exe discord.py orjson psutil
+uv venv .venv-shoal --python 3.13
+uv pip install --python .venv-shoal/Scripts/python.exe --prerelease=allow shoal psutil
+
+python gen.py            # build the gateway traffic (~1 GB)
+python run.py            # needs bun on PATH
+# results: out/results.json</pre>
+    </div>
+  </section>
+</div>
+
+<script>
+const LIBS = [
+  { key: "luna", name: "luna", ver: "0.1.0" },
+  { key: "dpy", name: "discord.py", ver: "2.7.1" },
+  { key: "shoal", name: "shoal", ver: "0.1.0a3" },
+];
+// Medians from out/summary.json. t = seconds from process start, ram = peak MB, cpu = CPU seconds.
+const S = {
+  importT:  { title: "Importing the library", sub: "import plus commands and events modules · warm bytecode · lower is better", t: { luna: 0.413, dpy: 0.590, shoal: 0.783 }, note: "Median of 15 cold processes. A bare python -c pass takes 54 ms on this machine." },
+  small:    { title: "Startup, 100 guilds", sub: "2,600 members · 1,000 channels · until the first command runs", t: { luna: 0.369, dpy: 0.603, shoal: 0.740 }, ram: { luna: 40.7, dpy: 58.1, shoal: 62.1 }, cpu: { luna: .31, dpy: .47, shoal: .58 } },
+  large:    { title: "Startup, 5,000 guilds", sub: "205,000 members · 75,000 channels · 55,000 roles", t: { luna: 1.03, dpy: 3.62, shoal: 5.87 }, ram: { luna: 137.7, dpy: 306.9, shoal: 480.5 }, cpu: { luna: 1.00, dpy: 3.45, shoal: 5.73 } },
+  shards:   { title: "16 shards, max_concurrency 16", sub: "3,200 guilds · until every shard has run a command", t: { luna: 0.45, dpy: 76.95, shoal: 2.81 }, ram: { luna: 94.4, dpy: 162.2, shoal: 250.3 }, cpu: { luna: 1.52, dpy: 1.75, shoal: 2.63 } },
+  messages: { title: "200,000 messages", sub: "an on_message listener counts every one", t: { luna: 4.68, dpy: 12.53, shoal: 21.71 }, ram: { luna: 59.5, dpy: 67.6, shoal: 76.1 }, cpu: { luna: 6.13, dpy: 12.23, shoal: 21.34 } },
+  noise:    { title: "200,000 events nobody handles", sub: "typing, presence and reaction events · no listeners", t: { luna: 0.91, dpy: 6.39, shoal: 9.23 }, ram: { luna: 42.0, dpy: 61.1, shoal: 65.1 }, cpu: { luna: .83, dpy: 6.19, shoal: 8.98 } },
+  commands: { title: "100,000 prefix commands", sub: "!ping through each library's command framework", t: { luna: 3.23, dpy: 7.30, shoal: 11.54 }, ram: { luna: 54.5, dpy: 65.7, shoal: 73.3 }, cpu: { luna: 4.16, dpy: 7.16, shoal: 11.25 } },
+  mixed:    { title: "Busy chat, 1% commands", sub: "200,000 messages · 2,000 are !ping · no on_message", t: { luna: 1.93, dpy: 11.56, shoal: 21.21 }, ram: { luna: 44.8, dpy: 65.0, shoal: 71.8 }, cpu: { luna: 2.0, dpy: 11.31, shoal: 20.92 } },
+  ready:    { title: "Time until on_ready fires", sub: "100 guilds · discord.py waits 2 s after the last guild", t: { luna: 0.36, dpy: 2.82, shoal: 0.79 } },
+  rest:     { title: "REST call, median latency", sub: "fetch_message against a local server · microseconds", t: { luna: 326e-6, dpy: 300e-6, shoal: 319e-6 }, unit: "us", note: "Tie. Luna's mean is 1.1 ms from one ~310 ms stall per 500 calls; see below." },
+};
+const TABS = [
+  ["messages", "200k messages"], ["large", "5,000 guilds"], ["commands", "Commands"], ["importT", "Import"],
+];
+const GRID = ["small", "shards", "noise", "mixed", "ready", "rest"];
+
+const fmt = (s, unit) => unit === "us" ? `${Math.round(s * 1e6)}µs` : s < 1 ? `${Math.round(s * 1000)}ms` : `${s.toFixed(2)}s`;
+const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+function niceMax(v, unit) {
+  if (unit === "us") return Math.ceil(v * 1e6 / 100) * 100 / 1e6;
+  const steps = [0.25, 0.5, 1, 2, 2.5, 5, 10, 20, 25, 50, 100];
+  for (const s of steps) if (v <= s * 4) return Math.ceil(v / s) * s;
+  return Math.ceil(v / 20) * 20;
+}
+
+function bars(host, sc, { compact = false, max } = {}) {
+  host.innerHTML = "";
+  const lead = Math.min(...LIBS.map(l => sc.t[l.key]));
+  const top = max ?? Math.max(...LIBS.map(l => sc.t[l.key]));
+  const order = compact ? LIBS : LIBS;
+  const fills = [];
+  for (const l of order) {
+    const v = sc.t[l.key];
+    const row = document.createElement("div");
+    row.className = "row" + (l.key === "luna" ? " lead" : "");
+    row.innerHTML = `<div class="who"><b>${l.name}</b>${compact ? "" : `<small>v${l.ver}</small>`}</div>
+      <div class="track"><div class="fill"></div>${l.key === "luna" ? '<span class="moon"></span>' : ""}</div>
+      <div class="val">${fmt(v, sc.unit)}</div>`;
+    host.append(row);
+    const pct = Math.max(0.6, (v / top) * 100);
+    fills.push({ el: row.querySelector(".fill"), moon: row.querySelector(".moon"), pct, v });
+  }
+  for (const f of fills) { f.el.style.width = f.pct + "%"; if (f.moon) f.moon.style.left = f.pct + "%"; }
+  return fills;
+}
+
+let active = "messages";
+function renderRace(key) {
+  active = key;
+  const sc = S[key];
+  document.getElementById("race-title").textContent = sc.title;
+  document.getElementById("race-sub").textContent = sc.sub;
+  const top = niceMax(Math.max(...Object.values(sc.t)), sc.unit);
+  bars(document.getElementById("race-rows"), sc, { max: top });
+  const ticks = document.getElementById("race-ticks");
+  ticks.innerHTML = "";
+  const n = 5;
+  for (let i = 0; i <= n; i++) {
+    const v = top * i / n;
+    const s = document.createElement("span");
+    s.style.left = (i / n * 100) + "%";
+    s.textContent = sc.unit === "us" ? `${Math.round(v * 1e6)}µs` : (top < 2 ? `${Math.round(v * 1000)}ms` : `${+v.toFixed(2)}s`);
+    ticks.append(s);
+  }
+  const ram = sc.ram ? ` · peak RAM ${sc.ram.luna} MB vs ${sc.ram.dpy} MB (discord.py), ${sc.ram.shoal} MB (shoal)` : "";
+  document.getElementById("race-note").textContent = sc.note ?? `Median of 3 runs${ram}.`;
+  for (const b of document.querySelectorAll(".tabs button")) b.setAttribute("aria-selected", String(b.dataset.key === key));
+  try { localStorage.setItem("luna-bench-tab", key); } catch {}
+}
+
+const tabs = document.getElementById("tabs");
+for (const [key, label] of TABS) {
+  const b = document.createElement("button");
+  b.type = "button"; b.role = "tab"; b.dataset.key = key; b.textContent = label;
+  b.addEventListener("click", () => renderRace(key));
+  tabs.append(b);
+}
+let saved = null;
+try { saved = localStorage.getItem("luna-bench-tab"); } catch {}
+renderRace(S[saved] && TABS.some(t => t[0] === saved) ? saved : "messages");
+
+// Replay: every bar grows at the same clock, so the gaps play out as they happened.
+// Runs longer than 12 s are sped up, and the button says by how much.
+let raf = 0;
+document.getElementById("replay").addEventListener("click", () => {
+  cancelAnimationFrame(raf);
+  const sc = S[active];
+  const top = niceMax(Math.max(...Object.values(sc.t)), sc.unit);
+  const fills = bars(document.getElementById("race-rows"), sc, { max: top });
+  const longest = Math.max(...fills.map(f => f.v));
+  const speed = sc.unit === "us" ? longest / 3 : Math.max(1, longest / 12);
+  const btn = document.getElementById("replay");
+  btn.textContent = speed > 1 && sc.unit !== "us" ? `replaying at ${Math.round(speed)}× speed` : "replaying";
+  for (const f of fills) { f.el.style.width = "0%"; if (f.moon) f.moon.style.left = "0%"; }
+  if (reduce) { renderRace(active); btn.textContent = "replay in real time"; return; }
+  const t0 = performance.now();
+  const step = now => {
+    const sim = (now - t0) / 1000 * speed;
+    let running = false;
+    for (const f of fills) {
+      const p = Math.min(sim / f.v, 1) * f.pct;
+      f.el.style.width = p + "%"; if (f.moon) f.moon.style.left = p + "%";
+      if (sim < f.v) running = true;
+    }
+    if (running) raf = requestAnimationFrame(step); else btn.textContent = "replay in real time";
+  };
+  raf = requestAnimationFrame(step);
+});
+
+// Headline tiles
+const x = (a, b) => b / a;
+const tiles = [
+  ["Faster 16-shard startup", `${Math.round(x(S.shards.t.luna, S.shards.t.dpy))}x`, `vs discord.py: 0.45 s, down from 76.95 s. shoal: 2.81 s (${x(S.shards.t.luna, S.shards.t.shoal).toFixed(1)}x).`],
+  ["Faster on busy chat", `${x(S.mixed.t.luna, S.mixed.t.dpy).toFixed(1)}x`, `200,000 messages, 1% commands: 1.93 s vs 11.56 s. Shoal: 21.21 s (${x(S.mixed.t.luna, S.mixed.t.shoal).toFixed(1)}x).`],
+  ["Less memory, 205k members", `${x(S.large.ram.luna, S.large.ram.shoal).toFixed(1)}x`, `vs shoal: 137.7 MB, down from 480.5 MB. discord.py: 306.9 MB (${x(S.large.ram.luna, S.large.ram.dpy).toFixed(1)}x).`],
+  ["Faster with ignored events", `${x(S.noise.t.luna, S.noise.t.dpy).toFixed(1)}x`, `200,000 typing, presence and reaction events: 0.91 s vs 6.39 s. Shoal: 9.23 s.`],
+];
+document.getElementById("tiles").innerHTML = tiles.map(([k, big, p]) =>
+  `<div class="tile"><span class="k">${k}</span><span class="big">${big}</span><p>${p}</p></div>`).join("");
+
+// Card grid
+const grid = document.getElementById("grid");
+for (const key of GRID) {
+  const sc = S[key];
+  const card = document.createElement("div");
+  card.className = "card";
+  const others = ["dpy", "shoal"].map(k => sc.t[k] / sc.t.luna);
+  const lo = Math.min(...others), hi = Math.max(...others);
+  const range = (a, b) => a === b ? `${a}×` : `${a}–${b}×`;
+  const r = v => v >= 10 ? Math.round(v) : +v.toFixed(1);
+  const speed = sc.unit === "us" ? "roughly even" : (lo >= 1 ? `${range(r(lo), r(hi))} faster` : "mixed");
+  const ram = sc.ram ? `RAM ${sc.ram.luna} MB vs ${Math.max(sc.ram.dpy, sc.ram.shoal)} MB` : (key === "ready" ? "discord.py waits 2 s by design" : "p99 within 300 µs");
+  card.innerHTML = `<div><h3>${sc.title}</h3><div class="sub">${sc.sub}</div></div><div class="rows"></div>
+    <div class="foot"><span class="x">${speed}</span><span>${ram}</span></div>`;
+  grid.append(card);
+  bars(card.querySelector(".rows"), sc, { compact: true });
+}
+
+// Full table
+const rowsT = [
+  ["Import", "importT", "t"], ["Startup, 100 guilds", "small", "t"], ["Startup, 5,000 guilds", "large", "t"],
+  ["16 shards", "shards", "t"], ["200k messages", "messages", "t"], ["200k ignored events", "noise", "t"],
+  ["100k commands", "commands", "t"], ["Busy chat, 1% commands", "mixed", "t"], ["Until on_ready", "ready", "t"],
+  ["REST p50", "rest", "t"],
+  ["Peak RAM, 100 guilds (MB)", "small", "ram"], ["Peak RAM, 5,000 guilds (MB)", "large", "ram"],
+  ["Peak RAM, 16 shards (MB)", "shards", "ram"], ["Peak RAM, 200k messages (MB)", "messages", "ram"],
+  ["CPU, 200k messages (s)", "messages", "cpu"], ["CPU, 100k commands (s)", "commands", "cpu"], ["CPU, busy chat (s)", "mixed", "cpu"],
+];
+const table = document.getElementById("table");
+table.innerHTML = `<thead><tr><th>Scenario</th>${LIBS.map(l => `<th>${l.name}</th>`).join("")}</tr></thead><tbody>` +
+  rowsT.map(([label, key, field]) => {
+    const vals = LIBS.map(l => S[key][field][l.key]);
+    const best = Math.min(...vals);
+    return `<tr><td>${label}</td>${vals.map(v => `<td class="${v === best ? "best" : ""}">${field === "t" ? fmt(v, S[key].unit) : v}</td>`).join("")}</tr>`;
+  }).join("") + "</tbody>";
+
+document.getElementById("machine").textContent =
+  "Windows 11 Pro, AMD Ryzen (Zen 2, 24 threads), CPython 3.13.11. discord.py had orjson installed (its [speed] path). Results are from a single machine on loopback, so absolute numbers will differ on Linux and over a real network.";
+</script>

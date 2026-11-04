@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import re
+
 __all__ = ("StringView",)
 
 _QUOTES: dict[str, str] = {'"': '"', "“": "”", "„": "”", "«": "»"}
+# ``\s`` matches exactly what ``str.isspace`` accepts, so these agree with the slow path below.
+_WS = re.compile(r"\s*")
+_PLAIN = re.compile(r"[^\s\\]*")
 
 
 class StringView:
@@ -23,8 +28,9 @@ class StringView:
         return self.index >= len(self.text)
 
     def skip_ws(self) -> None:
-        while self.index < len(self.text) and self.text[self.index].isspace():
-            self.index += 1
+        m = _WS.match(self.text, self.index)
+        if m is not None:
+            self.index = m.end()
 
     def rest(self) -> str:
         self.skip_ws()
@@ -45,7 +51,15 @@ class StringView:
             return None
         text = self.text
         close = _QUOTES.get(text[self.index])
-        if close is not None:
+        if close is None:
+            # Most words have no quotes or escapes: slice them out instead of copying characters.
+            m = _PLAIN.match(text, self.index)
+            end = m.end() if m is not None else self.index
+            if end >= len(text) or text[end] != "\\":
+                word = text[self.index : end]
+                self.index = end
+                return word
+        else:
             self.index += 1
         out: list[str] = []
         while self.index < len(text):

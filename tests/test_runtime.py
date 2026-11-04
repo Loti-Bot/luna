@@ -2,14 +2,24 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import time
-from typing import override
+from collections.abc import Sequence
+from typing import cast, override
 
 import msgspec
 import pytest
 
 from luna import Bot, Context
-from luna._native import Cache, SessionState, decode_snapshot, encode_snapshot, plan_clusters, shard_for_guild
+from luna._native import (
+    Cache,
+    SessionState,
+    ShardManager,
+    decode_snapshot,
+    encode_snapshot,
+    plan_clusters,
+    shard_for_guild,
+)
 from luna.cache import CachePolicy, Limit
 from luna.cluster.protocol import Booted, Command, Frozen, Reply, Start, decode_supervisor, decode_worker, encode
 from luna.commands import CheckFailure, CommandError
@@ -82,6 +92,20 @@ def test_prometheus_exposition_and_endpoint() -> None:
         assert b"luna_shard_latency_seconds" in body
 
     asyncio.run(main())
+
+
+def test_prometheus_label_order_shares_a_series_and_nan_skips_buckets() -> None:
+    sink = PrometheusSink(port=0, buckets=(0.1, 1.0))
+    sink.increment("luna_x_total", labels={"a": "1", "b": "2"})
+    sink.increment("luna_x_total", labels={"b": "2", "a": "1"})
+    sink.observe("luna_y_seconds", 0.5)
+    sink.observe("luna_y_seconds", 0.1)
+    sink.observe("luna_y_seconds", math.nan)
+    text = sink.render()
+    assert 'luna_x_total{a="1",b="2"} 2.0' in text
+    assert 'luna_y_seconds_bucket{le="0.1"} 1' in text
+    assert 'luna_y_seconds_bucket{le="1.0"} 2' in text
+    assert 'luna_y_seconds_bucket{le="+Inf"} 3' in text
 
 
 def test_prometheus_series_cap() -> None:
@@ -193,3 +217,88 @@ def test_global_checks_run_before_every_command() -> None:
     asyncio.run(bot.process_message(message))
     assert ran == ["hello"]
     assert isinstance(failures[0], CheckFailure)
+
+
+class RecordingShards:
+    """Stands in for the native ShardManager where only the filter and counters matter."""
+
+    def __init__(self) -> None:
+        self.filters: list[tuple[list[str] | None, bool] | None] = []
+        self.counts: list[tuple[str, int, int]] = []
+
+    def set_event_names(self, names: Sequence[str] | None) -> None:
+        del names
+
+    def set_message_filter(self, prefixes: Sequence[str] | None, *, mention: bool) -> None:
+        self.filters.append((None if prefixes is None else list(prefixes), mention))
+
+    def clear_message_filter(self) -> None:
+        self.filters.append(None)
+
+    def event_counts(self) -> list[tuple[str, int, int]]:
+        return self.counts
+
+    def shards(self) -> list[object]:
+        return []
+
+
+def attach(bot: Bot) -> RecordingShards:
+    shards = RecordingShards()
+    bot._manager = cast("ShardManager", cast("object", shards))  # pyright: ignore[reportPrivateUsage]
+    bot._update_event_filter()  # pyright: ignore[reportPrivateUsage]
+    return shards
+
+
+def test_message_filter_follows_prefixes_and_listeners() -> None:
+    bot = Bot("token", prefix=["!", "?"])
+    shards = attach(bot)
+    assert shards.filters[-1] == (["!", "?"], True)
+    bot.mention_prefix = False
+    assert shards.filters[-1] == (["!", "?"], False)
+
+    async def on_message(event: MessageCreate) -> None:
+        del event
+
+    _ = bot.listen(MessageCreate)(on_message)
+    assert shards.filters[-1] is None
+
+
+def test_message_filter_defers_to_python_for_custom_prefix_logic() -> None:
+    async def resolve(bot: Bot, message: MessageCreate) -> Sequence[str]:
+        del bot, message
+        return ["!"]
+
+    assert attach(Bot("token", prefix=resolve)).filters[-1] == (None, True)
+
+    class Overridden(Bot):
+        @override
+        async def get_prefixes(self, message: MessageCreate) -> list[str]:
+            del message
+            return ["$"]
+
+    assert attach(Overridden("token", prefix="!")).filters[-1] == (None, True)
+
+    class Custom(Bot):
+        @override
+        async def process_message(self, message: MessageCreate) -> None:
+            del message
+
+    assert attach(Custom("token", prefix="!")).filters[-1] is None
+
+
+def test_gateway_event_counts_are_reported_as_deltas() -> None:
+    seen: list[Measurement] = []
+    bot = Bot("token", metrics=CallbackSink(seen.append))
+    shards = attach(bot)
+
+    def events() -> list[tuple[str, float]]:
+        out = [(m.name, m.value) for m in seen if m.name.startswith("luna_gateway_events")]
+        seen.clear()
+        return out
+
+    shards.counts = [("MESSAGE_CREATE", 10, 2)]
+    bot.collect_stats()
+    assert events() == [("luna_gateway_events_total", 10), ("luna_gateway_events_forwarded_total", 2)]
+    shards.counts = [("MESSAGE_CREATE", 15, 2)]
+    bot.collect_stats()
+    assert events() == [("luna_gateway_events_total", 5), ("luna_gateway_events_forwarded_total", 0)]
