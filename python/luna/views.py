@@ -24,6 +24,7 @@ the ``custom_id``, not on the view.
 
 from __future__ import annotations
 
+import itertools
 import logging
 import re
 from collections.abc import Awaitable, Callable, Sequence
@@ -157,14 +158,13 @@ class ViewItem[S, B: BotLike]:
         return _PLACEHOLDER.findall(self.template)
 
     def match(self, custom_id: str) -> dict[str, str] | None:
-        if not self.placeholders:
-            return {} if custom_id == self.template else None
-        if self._pattern is None:
+        pattern = self._pattern
+        if pattern is None:
             parts = _PLACEHOLDER.split(self.template)
             # split() alternates literal text and placeholder names.
             regex = "".join(re.escape(p) if i % 2 == 0 else f"(?P<{p}>.+?)" for i, p in enumerate(parts))
-            self._pattern = re.compile(regex)
-        found = self._pattern.fullmatch(custom_id)
+            pattern = self._pattern = re.compile(regex)
+        found = pattern.fullmatch(custom_id)
         return found.groupdict() if found is not None else None
 
     def render(self, params: dict[str, str | int]) -> ItemComponent:
@@ -317,20 +317,30 @@ def _layout(owner: str, items: Sequence[ViewItem[object, BotLike]]) -> tuple[tup
 
 
 type _Entry[B: BotLike] = tuple[View[B], ViewItem[object, B]]
+type _Scope = int | None
 type _Match[B: BotLike] = tuple[View[B], ViewItem[object, B], dict[str, str]]
 
 
 class ViewStore[B: BotLike]:
     """Routes component interactions to registered views. :class:`luna.Bot` keeps one."""
 
-    __slots__: tuple[str, ...] = ("_exact", "_templated")
+    __slots__: tuple[str, ...] = ("_exact", "_head_lengths", "_heads", "_order", "_templated")
 
-    _exact: dict[tuple[str, int | None], _Entry[B]]
-    _templated: dict[tuple[str, int | None], _Entry[B]]
+    _exact: dict[tuple[str, _Scope], _Entry[B]]
+    _templated: dict[tuple[str, _Scope], _Entry[B]]
+    _heads: dict[tuple[str, _Scope], dict[str, int]]
+    """Templates keyed by the literal text before their first placeholder, mapped to their
+    registration order. A click only tries the templates its ``custom_id`` starts with."""
+    _head_lengths: dict[int, int]
+    """How many indexed templates have a head of each length."""
+    _order: itertools.count[int]
 
     def __init__(self) -> None:
         self._exact = {}
         self._templated = {}
+        self._heads = {}
+        self._head_lengths = {}
+        self._order = itertools.count()
 
     def __len__(self) -> int:
         return len(self._exact) + len(self._templated)
@@ -344,7 +354,10 @@ class ViewStore[B: BotLike]:
             if current is not None and _identity(current[0]) != _identity(view):
                 raise LunaError(f"custom_id {template!r} is already handled by {_identity(current[0])}")
         for template, item in entries:
-            self._table(template)[template, message_id] = (view, item)
+            table = self._table(template)
+            if table is self._templated and (template, message_id) not in table:
+                self._index(template, message_id)
+            table[template, message_id] = (view, item)
 
     def remove(self, view: View[B], *, message_id: int | None = None) -> None:
         for item in view.__view_items__:
@@ -352,6 +365,8 @@ class ViewStore[B: BotLike]:
             current = table.get((item.template, message_id))
             if current is not None and current[0] is view:
                 del table[item.template, message_id]
+                if table is self._templated:
+                    self._unindex(item.template, message_id)
 
     def find(self, custom_id: str, message_id: int | None) -> _Match[B] | None:
         """Views bound to the message win over views registered for every message."""
@@ -360,10 +375,41 @@ class ViewStore[B: BotLike]:
             exact = self._exact.get((custom_id, scope))
             if exact is not None:
                 return exact[0], exact[1], {}
-            for (_, bound), (view, item) in self._templated.items():
-                if bound == scope and (params := item.match(custom_id)) is not None:
-                    return view, item, params
+            found = self._find_templated(custom_id, scope)
+            if found is not None:
+                return found
         return None
+
+    def _find_templated(self, custom_id: str, scope: _Scope) -> _Match[B] | None:
+        candidates: list[tuple[int, str]] = []
+        for length in self._head_lengths:
+            bucket = self._heads.get((custom_id[:length], scope))
+            if bucket:
+                candidates.extend((order, template) for template, order in bucket.items())
+        # The template registered first wins when several match, as when they were scanned in order.
+        candidates.sort()
+        for _, template in candidates:
+            view, item = self._templated[template, scope]
+            if (params := item.match(custom_id)) is not None:
+                return view, item, params
+        return None
+
+    def _index(self, template: str, scope: _Scope) -> None:
+        head = _head(template)
+        self._heads.setdefault((head, scope), {})[template] = next(self._order)
+        self._head_lengths[len(head)] = self._head_lengths.get(len(head), 0) + 1
+
+    def _unindex(self, template: str, scope: _Scope) -> None:
+        head = _head(template)
+        bucket = self._heads[head, scope]
+        del bucket[template]
+        if not bucket:
+            del self._heads[head, scope]
+        remaining = self._head_lengths[len(head)] - 1
+        if remaining:
+            self._head_lengths[len(head)] = remaining
+        else:
+            del self._head_lengths[len(head)]
 
     async def dispatch(self, bot: B, interaction: Interaction) -> bool:
         """Runs the matching callback. Returns False when no view handles the interaction."""
@@ -385,6 +431,11 @@ class ViewStore[B: BotLike]:
 
     def _table(self, template: str) -> dict[tuple[str, int | None], _Entry[B]]:
         return self._templated if _PLACEHOLDER.search(template) else self._exact
+
+
+def _head(template: str) -> str:
+    found = _PLACEHOLDER.search(template)
+    return template[: found.start()] if found is not None else template
 
 
 def _identity(view: View[BotLike] | object) -> str:

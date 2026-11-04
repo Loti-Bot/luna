@@ -21,6 +21,8 @@ from luna._native import (
 
 __all__ = (
     "BadRequest",
+    "ClusterRequestError",
+    "ClusterTimeout",
     "DatabaseError",
     "DatabaseUnavailable",
     "DeadWebhook",
@@ -53,6 +55,23 @@ __all__ = (
 
 class LunaError(Exception):
     """Base class for errors raised by the Python layer."""
+
+
+class ClusterRequestError(LunaError):
+    """A request to another cluster failed: its handler raised, it was unreachable, or no
+    handler is registered for the topic there."""
+
+    cluster: int
+    text: str
+
+    def __init__(self, cluster: int, text: str) -> None:
+        super().__init__(f"cluster {cluster}: {text}")
+        self.cluster = cluster
+        self.text = text
+
+
+class ClusterTimeout(ClusterRequestError):
+    """The cluster did not answer in time. The handler may still be running there."""
 
 
 class _ErrorBody(msgspec.Struct):

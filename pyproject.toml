@@ -21,6 +21,7 @@ classifiers = [
 
 [project.scripts]
 luna-supervisor = "luna.cluster.__main__:main"
+luna-node = "luna.cluster.node:main"
 
 [dependency-groups]
 dev = ["basedpyright>=1.31", "pytest>=8.4", "ruff>=0.13"]

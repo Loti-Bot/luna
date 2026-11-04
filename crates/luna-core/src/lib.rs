@@ -7,6 +7,7 @@ pub mod cache;
 pub mod cluster;
 pub mod gateway;
 pub mod http;
+pub mod mesh;
 pub mod ratelimit;
 pub mod snapshot;
 #[cfg(feature = "voice")]

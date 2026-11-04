@@ -1,6 +1,6 @@
 [package]
 name = "luna-core"
-description = "Runtime for the Luna Discord library: REST rate limiting, gateway shards, cache and snapshots."
+description = "Runtime for the Luna Discord library: REST rate limiting, gateway shards, cache, snapshots and the cluster mesh."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -33,6 +33,7 @@ songbird = { workspace = true, optional = true }
 symphonia = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
 tokio-tungstenite.workspace = true
 tracing.workspace = true
 url.workspace = true

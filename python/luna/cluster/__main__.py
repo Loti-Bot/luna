@@ -6,6 +6,15 @@ triggers a rolling restart.
 
 ``--autoscale`` follows Discord's recommended shard count; with ``--shards-per-cluster`` the
 cluster count follows too. See :mod:`luna.cluster.autoscale`.
+
+Several servers: ``--listen 0.0.0.0:7400`` accepts ``luna-node`` agents (see
+:mod:`luna.cluster.node`), authenticated with ``LUNA_CLUSTER_SECRET``. ``--local-capacity``
+caps the clusters run on this host; it defaults to 0 when listening, so this host only
+coordinates. ``status`` lists nodes and where each cluster runs.
+
+As a service (systemd, containers) stdin is closed, which would mean ``stop``: pass
+``--control /run/luna/control`` to read commands from that FIFO instead, e.g.
+``echo restart > /run/luna/control``. SIGTERM still stops it cleanly.
 """
 
 from __future__ import annotations
@@ -16,12 +25,16 @@ import contextlib
 import logging
 import os
 import signal
+import ssl
 import threading
+from pathlib import Path
 
 import msgspec
 
 from luna._native import RestClient
 from luna.cluster.autoscale import AutoScalePolicy, AutoScaler
+from luna.cluster.mesh import MeshSettings
+from luna.cluster.node import cluster_secret
 from luna.cluster.supervisor import Supervisor
 from luna.cluster.worker import stdin_lines
 from luna.models import GatewayBot
@@ -42,6 +55,16 @@ class _Args(argparse.Namespace):
     min_shards: int = 1
     max_shards: int | None = None
     scale_down: bool = False
+    listen: str | None = None
+    local_capacity: int | None = None
+    advertise: str | None = None
+    mesh_host: str | None = None
+    mesh_ports: str = "0"
+    tls_cert: str | None = None
+    tls_key: str | None = None
+    tls_ca: str | None = None
+    node_grace: float = 15.0
+    control: str | None = None
     command: list[str]
 
     def __init__(self) -> None:
@@ -78,6 +101,30 @@ def _stdin_lines(loop: asyncio.AbstractEventLoop, queue: asyncio.Queue[str | Non
     _ = loop.call_soon_threadsafe(queue.put_nowait, None)
 
 
+def _control_lines(path: Path, loop: asyncio.AbstractEventLoop, queue: asyncio.Queue[str | None]) -> None:
+    """Reads commands from a FIFO, reopening it after each writer, so ``echo status > FIFO``
+    works any number of times and the supervisor never stops because input ended."""
+    while True:
+        fd = os.open(path, os.O_RDONLY)
+        buffer = bytearray()
+        while chunk := os.read(fd, 65536):
+            buffer += chunk
+        os.close(fd)
+        for line in bytes(buffer).splitlines():
+            _ = loop.call_soon_threadsafe(queue.put_nowait, line.decode(errors="replace").strip())
+
+
+def _open_control(path: Path) -> None:
+    mkfifo = getattr(os, "mkfifo", None)
+    if not callable(mkfifo):
+        msg = "--control needs a POSIX system"
+        raise SystemExit(msg)
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # Only the supervisor's user may send it commands.
+        _ = mkfifo(path, 0o600)
+
+
 async def _supervisor(args: _Args, command: list[str], client: RestClient | None) -> Supervisor:
     shards = args.shards
     max_concurrency = args.max_concurrency
@@ -94,7 +141,39 @@ async def _supervisor(args: _Args, command: list[str], client: RestClient | None
     clusters = args.clusters
     if clusters is None:
         clusters = -(-shards // args.shards_per_cluster) if args.shards_per_cluster else 1
-    return Supervisor(command, clusters=clusters, shard_count=shards, max_concurrency=max_concurrency)
+    listening = args.listen is not None
+    secret = cluster_secret() if listening or os.environ.get("LUNA_CLUSTER_SECRET") else None
+    low, _, high = args.mesh_ports.partition("-")
+    # The mesh needs all three files; a certificate alone only secures --listen.
+    mesh_tls = args.tls_cert is not None and args.tls_key is not None and args.tls_ca is not None
+    mesh = MeshSettings(
+        secret=b"",
+        # Remote clusters must reach this host's workers, so listen on every interface then.
+        host=args.mesh_host or ("0.0.0.0" if listening else "127.0.0.1"),  # noqa: S104
+        ports=(int(low), int(high or low)),
+        advertise=args.advertise,
+        tls_cert=Path(args.tls_cert) if mesh_tls and args.tls_cert else None,
+        tls_key=Path(args.tls_key) if mesh_tls and args.tls_key else None,
+        tls_ca=Path(args.tls_ca) if mesh_tls and args.tls_ca else None,
+    )
+    return Supervisor(
+        command,
+        clusters=clusters,
+        shard_count=shards,
+        max_concurrency=max_concurrency,
+        secret=secret,
+        local_capacity=args.local_capacity if args.local_capacity is not None else (0 if listening else None),
+        mesh=mesh,
+        node_grace=args.node_grace,
+    )
+
+
+def _server_tls(args: _Args) -> ssl.SSLContext | None:
+    if args.tls_cert is None or args.tls_key is None:
+        return None
+    context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+    context.load_cert_chain(args.tls_cert, args.tls_key)
+    return context
 
 
 async def _handle(line: str, supervisor: Supervisor, scaler: AutoScaler | None) -> bool:
@@ -112,8 +191,8 @@ async def _handle(line: str, supervisor: Supervisor, scaler: AutoScaler | None) 
             else:
                 print(decision.reason if decision else "no scaling needed")  # noqa: T201
         case ["status"]:
-            for cid, w in sorted(supervisor.workers.items()):
-                print(f"cluster {cid} gen {w.generation} pid {w.process.pid} shards {list(w.spec.shard_ids)}")  # noqa: T201
+            for text in supervisor.status():
+                print(text)  # noqa: T201
         case ["stop"]:
             return False
         case []:
@@ -130,6 +209,9 @@ async def _run(args: _Args, command: list[str]) -> None:
         msg = "--autoscale needs DISCORD_TOKEN to read the recommended shard count"
         raise SystemExit(msg)
     supervisor = await _supervisor(args, command, client)
+    if args.listen is not None:
+        host, _, port = args.listen.rpartition(":")
+        _ = await supervisor.listen(host.strip("[]") or "0.0.0.0", int(port), ssl=_server_tls(args))  # noqa: S104
     await supervisor.start()
     watcher = asyncio.create_task(supervisor.watch())
     scaler: AutoScaler | None = None
@@ -140,7 +222,12 @@ async def _run(args: _Args, command: list[str]) -> None:
 
     loop = asyncio.get_running_loop()
     queue: asyncio.Queue[str | None] = asyncio.Queue()
-    threading.Thread(target=_stdin_lines, args=(loop, queue), daemon=True).start()
+    if args.control is not None:
+        control = Path(args.control)
+        _open_control(control)
+        threading.Thread(target=_control_lines, args=(control, loop, queue), daemon=True).start()
+    else:
+        threading.Thread(target=_stdin_lines, args=(loop, queue), daemon=True).start()
     with contextlib.suppress(NotImplementedError, AttributeError):
         loop.add_signal_handler(signal.SIGHUP, lambda: queue.put_nowait("restart"))
     with contextlib.suppress(NotImplementedError):
@@ -169,6 +256,21 @@ def main() -> None:
     _ = scaling.add_argument("--min-shards", type=int, default=1)
     _ = scaling.add_argument("--max-shards", type=int, default=None)
     _ = scaling.add_argument("--scale-down", action="store_true", help="also shrink when the recommendation drops")
+    hosts = parser.add_argument_group("several servers (needs LUNA_CLUSTER_SECRET)")
+    _ = hosts.add_argument("--listen", default=None, help="accept luna-node agents on HOST:PORT")
+    _ = hosts.add_argument(
+        "--local-capacity", type=int, default=None, help="clusters run on this host (default: all, or 0 with --listen)"
+    )
+    _ = hosts.add_argument("--advertise", default=None, help="host remote clusters dial to reach this host's workers")
+    _ = hosts.add_argument("--mesh-host", default=None, help="address local mesh listeners bind")
+    _ = hosts.add_argument("--mesh-ports", default="0", help="port or LOW-HIGH range for local mesh listeners")
+    _ = hosts.add_argument("--node-grace", type=float, default=15.0, help="seconds before a lost node's clusters move")
+    _ = parser.add_argument(
+        "--control", default=None, help="read commands from this FIFO instead of stdin (for running as a service)"
+    )
+    _ = hosts.add_argument("--tls-cert", default=None, help="certificate for --listen and the mesh")
+    _ = hosts.add_argument("--tls-key", default=None)
+    _ = hosts.add_argument("--tls-ca", default=None, help="CA that signed every host's certificate (mesh TLS)")
     _ = parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args(namespace=_Args())
     command = [c for c in args.command if c != "--"]

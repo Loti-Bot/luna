@@ -110,11 +110,11 @@ impl Cache {
             guilds: Store::new(policy.guilds),
             channels: Store::new(policy.channels),
             roles: Store::new(policy.roles),
-            emojis: Store::new(policy.emojis),
+            emojis: Store::grouped(policy.emojis, |_, e| e.guild_id),
             users: Store::new(policy.users),
-            members: Store::new(policy.members),
+            members: Store::grouped(policy.members, |&(g, _), _| g),
             messages: Store::new(policy.messages),
-            voice_states: Store::new(policy.voice_states),
+            voice_states: Store::grouped(policy.voice_states, |&(g, _), _| g),
             policy: RwLock::new(policy),
             current_user: RwLock::new(None),
             self_id: AtomicU64::new(0),
@@ -268,9 +268,9 @@ impl Cache {
         for r in roles {
             self.roles.remove(&r);
         }
-        self.emojis.retain(|_, e| e.guild_id != guild_id);
-        self.members.retain(|(g, _), _| *g != guild_id);
-        self.voice_states.retain(|(g, _), _| *g != guild_id);
+        self.emojis.remove_group(guild_id);
+        self.members.remove_group(guild_id);
+        self.voice_states.remove_group(guild_id);
         self.messages.retain(|_, m| m.guild_id.map(Id::get) != Some(guild_id));
     }
 
@@ -362,7 +362,7 @@ impl Cache {
                     }
                 }
                 if let Some(emojis) = g.emojis.take() {
-                    self.emojis.retain(|_, e| e.guild_id != id);
+                    self.emojis.remove_group(id);
                     for e in emojis.into_iter().filter_map(|e| e.into_model(id)) {
                         self.emojis.insert(e.id, e, now);
                     }
@@ -411,7 +411,7 @@ impl Cache {
             "GUILD_EMOJIS_UPDATE" => {
                 if let Some(e) = decode::<wire::EmojisUpdate>(event, data) {
                     let g = e.guild_id.0;
-                    self.emojis.retain(|_, x| x.guild_id != g);
+                    self.emojis.remove_group(g);
                     for emoji in e.emojis.into_iter().filter_map(|x| x.into_model(g)) {
                         self.emojis.insert(emoji.id, emoji, now);
                     }

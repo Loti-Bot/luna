@@ -1,13 +1,13 @@
 //! A single gateway connection and its reconnect loop.
 
 use std::borrow::Cow;
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use tokio::net::TcpStream;
@@ -19,6 +19,8 @@ use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use super::close::{CloseAction, action_for, describe};
+use super::counts::EventCounts;
+use super::filter::EventFilter;
 use super::identify::{GateError, IdentifyGate};
 use super::inflate::{Compression, TransportInflater};
 use crate::cache::Cache;
@@ -169,46 +171,12 @@ impl ShardInfo {
     }
 }
 
-/// Which dispatches reach Python. Everything still updates the cache.
-#[derive(Debug)]
-pub struct EventFilter {
-    names: RwLock<Option<HashSet<Box<str>>>>,
-    dispatch: AtomicBool,
-}
-
-impl Default for EventFilter {
-    fn default() -> Self {
-        Self { names: RwLock::new(None), dispatch: AtomicBool::new(true) }
-    }
-}
-
-impl EventFilter {
-    pub fn set_names(&self, names: Option<HashSet<Box<str>>>) {
-        *self.names.write() = names;
-    }
-
-    /// While disabled, shards keep the cache current but deliver nothing. Used to warm up a
-    /// new generation of shards before it takes over from the old one.
-    pub fn set_dispatch(&self, enabled: bool) {
-        self.dispatch.store(enabled, Ordering::Release);
-    }
-
-    #[must_use]
-    pub fn dispatch_enabled(&self) -> bool {
-        self.dispatch.load(Ordering::Acquire)
-    }
-
-    #[must_use]
-    pub fn forwards(&self, name: &str) -> bool {
-        self.dispatch_enabled() && self.names.read().as_ref().is_none_or(|n| n.contains(name))
-    }
-}
-
 pub struct ShardContext {
     pub events: mpsc::Sender<ShardEvent>,
     pub commands: mpsc::UnboundedReceiver<ShardCommand>,
     pub cache: Option<Arc<Cache>>,
     pub filter: Arc<EventFilter>,
+    pub counts: Arc<EventCounts>,
     pub info: Arc<ShardInfo>,
     pub gate: Arc<dyn IdentifyGate>,
 }
@@ -323,6 +291,13 @@ struct Hello {
 struct Ready {
     session_id: String,
     resume_gateway_url: String,
+    #[serde(default)]
+    user: Option<ReadyUser>,
+}
+
+#[derive(Deserialize)]
+struct ReadyUser {
+    id: String,
 }
 
 #[derive(Debug, Default)]
@@ -651,6 +626,9 @@ async fn handle(
             match &*name {
                 "READY" => {
                     if let Ok(ready) = serde_json::from_str::<Ready>(data.get()) {
+                        if let Some(user_id) = ready.user.and_then(|u| u.id.parse().ok()) {
+                            ctx.filter.set_self_id(user_id);
+                        }
                         *session = Some(SessionState {
                             shard_id: id,
                             shard_count: conn.cfg.shard_count,
@@ -675,7 +653,9 @@ async fn handle(
             if let Some(cache) = &ctx.cache {
                 cache.apply(&name, data);
             }
-            if ctx.filter.forwards(&name) {
+            let forwarded = ctx.filter.forwards(&name, data);
+            ctx.counts.record(&name, forwarded);
+            if forwarded {
                 let event = ShardEvent::Dispatch { shard_id: id, name: name.into(), seq, data: data.to_owned() };
                 return Ok(Some((event, seq)));
             }

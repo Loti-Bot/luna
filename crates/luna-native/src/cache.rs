@@ -371,13 +371,12 @@ impl Cache {
         self.inner.guild_role_ids(guild_id).into_iter().filter_map(|id| self.inner.roles.get(&id, now)).map(|inner| Role { inner }).collect()
     }
 
-    /// Scans every cached member; prefer `member()` for single lookups.
     fn guild_members(&self, guild_id: u64) -> Vec<Member> {
-        self.inner.members.filter_values(|m| m.guild_id == guild_id).into_iter().map(|inner| Member { inner }).collect()
+        self.inner.members.group_values(guild_id).into_iter().map(|inner| Member { inner }).collect()
     }
 
     fn guild_emojis(&self, guild_id: u64) -> Vec<Emoji> {
-        self.inner.emojis.filter_values(|e| e.guild_id == guild_id).into_iter().map(|inner| Emoji { inner }).collect()
+        self.inner.emojis.group_values(guild_id).into_iter().map(|inner| Emoji { inner }).collect()
     }
 
     fn channel_voice_states(&self, channel_id: u64) -> Vec<VoiceState> {
