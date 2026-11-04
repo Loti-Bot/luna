@@ -4,6 +4,7 @@ mod cache;
 mod database;
 mod errors;
 mod gateway;
+mod mesh;
 mod redis;
 mod rest;
 mod snapshot;
@@ -46,6 +47,8 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<gateway::GatewayEvent>()?;
     m.add_class::<gateway::ShardInfo>()?;
     m.add_class::<gateway::ShardManager>()?;
+    m.add_class::<mesh::MeshNode>()?;
+    m.add_class::<mesh::MeshMessage>()?;
     m.add_class::<redis::RedisStore>()?;
     m.add_class::<snapshot::SnapshotInfo>()?;
     m.add_class::<voice::VoiceCall>()?;

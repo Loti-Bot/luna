@@ -10,7 +10,9 @@ use tokio::task::JoinHandle;
 
 use super::identify::IdentifyGate;
 use super::inflate::Compression;
-use super::shard::{self, EventFilter, SessionState, ShardCommand, ShardConfig, ShardContext, ShardEvent, ShardInfo, ShardStatus};
+use super::counts::{EventCount, EventCounts};
+use super::filter::{EventFilter, MessageRule};
+use super::shard::{self, SessionState, ShardCommand, ShardConfig, ShardContext, ShardEvent, ShardInfo, ShardStatus};
 use crate::cache::Cache;
 
 #[derive(Clone)]
@@ -71,6 +73,7 @@ pub struct ShardManager {
     gate: Arc<dyn IdentifyGate>,
     cache: Option<Arc<Cache>>,
     filter: Arc<EventFilter>,
+    counts: Arc<EventCounts>,
     shards: Mutex<HashMap<u32, Handle>>,
     sender: Mutex<Option<mpsc::Sender<ShardEvent>>>,
     receiver: AsyncMutex<mpsc::Receiver<ShardEvent>>,
@@ -88,6 +91,7 @@ impl ShardManager {
             gate,
             cache,
             filter: Arc::new(EventFilter::default()),
+            counts: Arc::new(EventCounts::default()),
             shards: Mutex::new(HashMap::new()),
             sender: Mutex::new(Some(tx)),
             receiver: AsyncMutex::new(rx),
@@ -136,6 +140,7 @@ impl ShardManager {
                 commands: cmd_rx,
                 cache: self.cache.clone(),
                 filter: Arc::clone(&self.filter),
+                counts: Arc::clone(&self.counts),
                 info: Arc::clone(&info),
                 gate: Arc::clone(&self.gate),
             };
@@ -229,6 +234,15 @@ impl ShardManager {
 
     pub fn set_event_names(&self, names: Option<HashSet<Box<str>>>) {
         self.filter.set_names(names);
+    }
+
+    pub fn set_message_rule(&self, rule: Option<MessageRule>) {
+        self.filter.set_message_rule(rule);
+    }
+
+    #[must_use]
+    pub fn event_counts(&self) -> Vec<EventCount> {
+        self.counts.snapshot()
     }
 }
 

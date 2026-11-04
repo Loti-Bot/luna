@@ -2,6 +2,7 @@
 .venv/
 __pycache__/
 *.pyd
+*.pdb
 *.so
 .luna/
 *.snap

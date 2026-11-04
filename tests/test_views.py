@@ -177,3 +177,53 @@ def test_bot_routes_component_interactions_to_views() -> None:
         assert panel.clicked == ["Panel.go"]
 
     asyncio.run(main())
+
+
+class Broad(View[FakeBot]):
+    @button("Any", custom_id="t:{rest}")
+    async def any(self, ctx: ComponentContext[FakeBot]) -> None:
+        del ctx
+
+
+class Narrow(View[FakeBot]):
+    @button("Close", custom_id="t:{id}:close")
+    async def close(self, ctx: ComponentContext[FakeBot]) -> None:
+        del ctx
+
+    @button("Bare", custom_id="{kind}-bare")
+    async def bare(self, ctx: ComponentContext[FakeBot]) -> None:
+        del ctx
+
+
+def test_overlapping_templates_match_in_registration_order() -> None:
+    store: ViewStore[FakeBot] = ViewStore()
+    narrow, broad = Narrow(), Broad()
+    store.add(narrow)
+    store.add(broad)
+    found = store.find("t:5:close", None)
+    assert found is not None
+    assert found[0] is narrow
+    assert found[2] == {"id": "5"}
+    found = store.find("x-bare", None)
+    assert found is not None
+    assert found[2] == {"kind": "x"}
+    store.remove(narrow)
+    found = store.find("t:5:close", None)
+    assert found is not None
+    assert found[0] is broad
+    assert found[2] == {"rest": "5:close"}
+    assert store.find("x-bare", None) is None
+    assert store.find("u:5", None) is None
+
+
+def test_message_scoped_templates() -> None:
+    store: ViewStore[FakeBot] = ViewStore()
+    here = Tickets()
+    store.add(here, message_id=99)
+    found = store.find("tickets:close:3", 99)
+    assert found is not None
+    assert found[0] is here
+    assert store.find("tickets:close:3", 98) is None
+    store.remove(here, message_id=99)
+    assert len(store) == 0
+    assert store.find("tickets:close:3", 99) is None

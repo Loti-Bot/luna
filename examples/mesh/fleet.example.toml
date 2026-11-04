@@ -1,0 +1,51 @@
+# A fleet spread over three clouds. Copy to fleet.toml, adjust, then:
+#   python examples/mesh/deploy.py up examples/mesh/fleet.toml --dry-run
+#
+# Clusters go to nodes by capacity, so the nodes below hold 2 + 2 + 2 = 6 clusters.
+# Cross-cloud mesh links cost latency (see !meshping); keep chatty clusters in one region.
+
+name = "mesh-demo"          # tags every resource as luna-mesh-demo; lowercase, digits, dashes
+clusters = 6
+
+# Prebuilt wheels boot in seconds; the git source is compiled on every server (several minutes).
+# luna = "https://example.com/luna-0.1.0-cp312-abi3-manylinux_2_34_x86_64.whl"
+
+control_port = 7400         # luna-node -> luna-supervisor
+mesh_ports = "7500-7599"    # cluster <-> cluster
+# ssh_cidr = "203.0.113.7/32"   # open SSH to your address (also set ssh_key per machine)
+
+# The database every cluster shares (XP and the blocklist in bot.py). "coordinator" runs Postgres
+# on the coordinator with TLS from the fleet CA. Or give a managed database every node can reach:
+# database = "postgres://luna:PASSWORD@db.example.com:5432/luna?sslmode=verify-full"
+# database = "scylla://10.0.0.5:9042/luna"
+# sqlite:// and json:// are refused: each server would get its own file.
+database = "coordinator"
+
+# Coordinates and, with database = "coordinator", hosts Postgres. Runs no clusters.
+[coordinator]
+provider = "digitalocean"
+region = "nyc3"
+size = "s-1vcpu-2gb"
+
+[[nodes]]
+provider = "aws"
+region = "us-east-1"
+size = "t3.medium"
+count = 1
+capacity = 2
+# ssh_key = "my-keypair"
+
+[[nodes]]
+provider = "gcp"
+region = "us-east4-a"       # a zone
+size = "e2-standard-2"
+project = "my-gcp-project"
+count = 1
+capacity = 2
+
+[[nodes]]
+provider = "digitalocean"
+region = "nyc3"
+size = "s-2vcpu-4gb"
+count = 1
+capacity = 2
