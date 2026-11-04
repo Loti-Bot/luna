@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import math
 import re
+from bisect import bisect_left
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
@@ -49,15 +50,25 @@ def _fmt_value(v: float) -> str:
 class _Histogram:
     buckets: tuple[float, ...]
     counts: list[int]
+    """Observations in each bucket alone; :meth:`cumulative` gives Prometheus' running totals."""
     total: float = 0.0
     count: int = 0
 
     def observe(self, value: float) -> None:
         self.total += value
         self.count += 1
-        for i, bound in enumerate(self.buckets):
-            if value <= bound:
-                self.counts[i] += 1
+        i = bisect_left(self.buckets, value)
+        # The comparison also keeps NaN out of every bucket.
+        if i < len(self.buckets) and value <= self.buckets[i]:
+            self.counts[i] += 1
+
+    def cumulative(self) -> list[int]:
+        out: list[int] = []
+        running = 0
+        for c in self.counts:
+            running += c
+            out.append(running)
+        return out
 
 
 @dataclass(slots=True)
@@ -68,7 +79,7 @@ class _Registry:
 
 
 class PrometheusSink:
-    __slots__: tuple[str, ...] = ("_buckets", "_registry", "_server", "host", "max_series", "port")
+    __slots__: tuple[str, ...] = ("_buckets", "_keys", "_registry", "_server", "host", "max_series", "port")
 
     host: str
     port: int
@@ -76,6 +87,8 @@ class PrometheusSink:
     _buckets: tuple[float, ...]
     _registry: _Registry
     _server: asyncio.Server | None
+    _keys: dict[tuple[str, tuple[tuple[str, str], ...]], _Key]
+    """Normalised series keys by name and labels as given, so hot paths skip the regex and sort."""
 
     def __init__(
         self,
@@ -91,23 +104,34 @@ class PrometheusSink:
         self._buckets = tuple(sorted(buckets))
         self._registry = _Registry()
         self._server = None
+        self._keys = {}
+
+    def _key(self, name: str, labels: Labels | None) -> _Key:
+        given = (name, tuple(labels.items()) if labels else ())
+        k = self._keys.get(given)
+        if k is None:
+            # Label order can differ between callers, so this can outgrow the series count.
+            if len(self._keys) >= self.max_series:
+                self._keys.clear()
+            k = self._keys[given] = _key(name, labels)
+        return k
 
     def _room(self) -> bool:
         r = self._registry
         return len(r.counters) + len(r.gauges) + len(r.histograms) < self.max_series
 
     def increment(self, name: str, value: float = 1.0, labels: Labels | None = None) -> None:
-        k = _key(name, labels)
+        k = self._key(name, labels)
         if k in self._registry.counters or self._room():
             self._registry.counters[k] = self._registry.counters.get(k, 0.0) + value
 
     def gauge(self, name: str, value: float, labels: Labels | None = None) -> None:
-        k = _key(name, labels)
+        k = self._key(name, labels)
         if k in self._registry.gauges or self._room():
             self._registry.gauges[k] = value
 
     def observe(self, name: str, value: float, labels: Labels | None = None) -> None:
-        k = _key(name, labels)
+        k = self._key(name, labels)
         h = self._registry.histograms.get(k)
         if h is None:
             if not self._room():
@@ -135,7 +159,7 @@ class PrometheusSink:
             lines.append(f"{name}{_fmt_labels(labels)} {_fmt_value(value)}")
         for (name, labels), h in sorted(self._registry.histograms.items(), key=lambda kv: kv[0]):
             header(name, "histogram")
-            for bound, count in zip(h.buckets, h.counts, strict=True):
+            for bound, count in zip(h.buckets, h.cumulative(), strict=True):
                 lines.append(f"{name}_bucket{_fmt_labels(labels, ('le', _fmt_value(bound)))} {count}")
             lines.append(f"{name}_bucket{_fmt_labels(labels, ('le', '+Inf'))} {h.count}")
             lines.append(f"{name}_sum{_fmt_labels(labels)} {_fmt_value(h.total)}")

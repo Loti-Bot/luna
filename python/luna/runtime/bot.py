@@ -32,6 +32,7 @@ from luna._native import (
 )
 from luna._native import RedisStore as NativeRedis
 from luna.cache import CachePolicy
+from luna.cluster.mesh import ClusterClient, MeshSettings
 from luna.cluster.worker import run_worker, supervised
 from luna.commands import (
     Check,
@@ -145,15 +146,18 @@ class Bot:
     snapshot_config: SnapshotConfig | None
     presence: Presence | None
     sync_on_start: bool
-    mention_prefix: bool
     owner_ids: frozenset[int]
     """Who :func:`luna.commands.is_owner` lets through. Assign a new set to change owners at runtime."""
     _owners_from_application: bool
     _prefix: str | Sequence[str] | PrefixResolver | None
+    _mention_prefix: bool
     _rest: HTTPClient
     _cache: Cache
     _cache_policy: CachePolicy
     _metrics: MetricsSink
+    _metered: bool
+    _prefix_key: object
+    _prefix_sorted: tuple[str, ...]
     _watchdog_config: WatchdogConfig | None
     _watchdog: LoopWatchdog | None
     _allowed_mentions: AllowedMentions
@@ -171,6 +175,7 @@ class Bot:
     _redis_url: str | None
     _redis_prefix: str
     _redis: NativeRedis | None
+    _cluster: ClusterClient
     _manager: ShardManager | None
     _application_id: int | None
     _shard_count: int
@@ -185,6 +190,7 @@ class Bot:
     _closing: bool
     _frozen: bool
     _rest_seen: _RestCounters
+    _events_seen: dict[str, tuple[int, int]]
     _session_start: tuple[int, int, float]
 
     def __init__(  # noqa: PLR0915 - one statement per attribute
@@ -213,13 +219,14 @@ class Bot:
         jishaku: bool | JishakuConfig = False,
     ) -> None:
         rest = rest or RestConfig()
-        # The global limit is per token and the invalid request ban is per IP, so workers of
-        # one supervisor (same host, same token) split both budgets between them.
+        # The global limit is per token, so every worker of a supervisor splits it; the invalid
+        # request ban is per IP, so only the workers on this host split that one.
         workers = max(1, int(os.environ.get("LUNA_CLUSTER_COUNT", "1")))
+        host_workers = max(1, int(os.environ.get("LUNA_HOST_CLUSTER_COUNT", str(workers))))
         self.token = token
         self.intents = intents if intents is not None else Intents.default()
         self._prefix = prefix
-        self.mention_prefix = mention_prefix
+        self._mention_prefix = mention_prefix
         # Without explicit owners, prepare() reads them from the application.
         self.owner_ids = frozenset(owner_ids or ())
         self._owners_from_application = owner_ids is None
@@ -230,7 +237,7 @@ class Bot:
                 token,
                 base_url=rest.base_url,
                 global_per_second=max(1, rest.global_per_second // workers),
-                invalid_limit=max(1, 10_000 // workers),
+                invalid_limit=max(1, 10_000 // host_workers),
                 invalid_warn_ratio=rest.invalid_warn_ratio,
                 invalid_halt_ratio=rest.invalid_halt_ratio,
                 max_retries=rest.max_retries,
@@ -243,6 +250,10 @@ class Bot:
             self._metrics = MultiSink(metrics)
         else:
             self._metrics = metrics
+        # Handlers and commands skip timing and label building when nothing would receive them.
+        self._metered = not isinstance(self._metrics, NullSink)
+        self._prefix_key = None
+        self._prefix_sorted = ()
         self._watchdog_config = watchdog if watchdog is not None else WatchdogConfig()
         self._watchdog = None
         self.shard_config = shards or ShardConfig()
@@ -273,6 +284,7 @@ class Bot:
         self._redis_url = redis_url
         self._redis_prefix = redis_prefix
         self._redis = None
+        self._cluster = ClusterClient(lambda: (self._shard_ids, self._shard_count), settings=MeshSettings.from_env())
         self._manager = None
         self._application_id = None
         self._shard_count = 0
@@ -287,7 +299,18 @@ class Bot:
         self._closing = False
         self._frozen = False
         self._rest_seen = _RestCounters()
+        self._events_seen = {}
         self._session_start = (1000, 1000, 0.0)
+
+    @property
+    def mention_prefix(self) -> bool:
+        """Whether ``@bot command`` works as a prefix. Can be changed at runtime."""
+        return self._mention_prefix
+
+    @mention_prefix.setter
+    def mention_prefix(self, enabled: bool) -> None:
+        self._mention_prefix = enabled
+        self._update_event_filter()
 
     @property
     def rest(self) -> HTTPClient:
@@ -325,6 +348,11 @@ class Bot:
         if self._voice is None:
             self._voice = VoiceManager(self)
         return self._voice
+
+    @property
+    def cluster(self) -> ClusterClient:
+        """Requests and messages to the bot's other clusters. See :mod:`luna.cluster.mesh`."""
+        return self._cluster
 
     @property
     def scheduler(self) -> Scheduler:
@@ -368,8 +396,29 @@ class Bot:
         return sorted(names)
 
     def _update_event_filter(self) -> None:
-        if self._manager is not None:
-            self._manager.set_event_names(self._wanted_events())
+        if self._manager is None:
+            return
+        self._manager.set_event_names(self._wanted_events())
+        if self._listeners.get(MessageCreate.__event_name__) or type(self).process_message is not Bot.process_message:
+            # Listeners and a custom process_message see every message, so none can be dropped.
+            self._manager.clear_message_filter()
+        else:
+            self._manager.set_message_filter(self._static_prefixes(), mention=self.mention_prefix)
+
+    def _static_prefixes(self) -> list[str] | None:
+        """The prefixes Rust can match without asking Python, or None when they are resolved
+        per message: by a resolver function or an overridden :meth:`get_prefixes`."""
+        if type(self).get_prefixes is not Bot.get_prefixes:
+            return None
+        match self._prefix:
+            case None:
+                return []
+            case str() as p:
+                return [p]
+            case Sequence() as many:
+                return list(many)
+            case _:
+                return None
 
     async def dispatch(self, event: Event) -> None:
         """Runs every listener for ``event``. Built-in and custom event types work the same way."""
@@ -603,6 +652,7 @@ class Bot:
             if isinstance(self._scheduler.store, RedisStore):
                 self._scheduler.store.attach(self._redis)
         await self._metrics.start()
+        await self._cluster.start()
         match self._jishaku_option:
             case False:
                 pass
@@ -693,7 +743,8 @@ class Bot:
             cache=self._cache,
             redis=self._redis,
         )
-        self._manager.set_event_names(self._wanted_events())
+        self._events_seen = {}
+        self._update_event_filter()
         self._manager.set_dispatch(dispatch)
         self._manager.start(list(sessions))
         self._start_watchdog()
@@ -878,6 +929,8 @@ class Bot:
                     await task
             if self._watchdog is not None:
                 self._watchdog.stop()
+            # Last, so a frozen worker keeps answering other clusters until it exits.
+            await self._cluster.close()
             await self._metrics.close()
         finally:
             self._closed.set()
@@ -903,14 +956,15 @@ class Bot:
         self._slots.release()
 
     async def _guard(self, coro: Coroutine[None, None, None], label: str) -> None:
-        started = time.perf_counter()
+        started = time.perf_counter() if self._metered else 0.0
         try:
             await coro
         except Exception:  # noqa: BLE001 - a failing listener is logged and counted, never fatal
             self._metrics.increment("luna_handler_errors_total", labels={"event": label})
             _log.exception("handler for %s raised", label)
         finally:
-            self._metrics.observe("luna_handler_duration_seconds", time.perf_counter() - started, {"event": label})
+            if self._metered:
+                self._metrics.observe("luna_handler_duration_seconds", time.perf_counter() - started, {"event": label})
 
     def _decoder(self, name: str) -> msgspec.json.Decoder[GatewayDispatch] | None:
         decoder = self._decoders.get(name)
@@ -946,7 +1000,6 @@ class Bot:
     async def _on_dispatch(self, ev: GatewayEvent) -> None:
         name = ev.name
         data = ev.data
-        self._metrics.increment("luna_gateway_events_total", labels={"event": name})
         decoder = self._decoder(name)
         if decoder is None or data is None:
             return
@@ -967,10 +1020,7 @@ class Bot:
         if message.author.bot or message.webhook_id is not None or not message.content:
             return
         content = message.content
-        prefix = next(
-            (p for p in sorted(await self.get_prefixes(message), key=len, reverse=True) if p and content.startswith(p)),
-            None,
-        )
+        prefix = next((p for p in await self._sorted_prefixes(message) if content.startswith(p)), None)
         if prefix is None:
             return
         view = StringView(content[len(prefix) :])
@@ -991,6 +1041,18 @@ class Bot:
             invoked_with=invoked,
         )
         await self._invoke(cmd, ctx, lambda: cmd.parse_text(ctx, view))
+
+    async def _sorted_prefixes(self, message: MessageCreate) -> tuple[str, ...]:
+        """Prefixes longest first. Static ones are sorted once, not on every message."""
+        static = self._prefix is None or isinstance(self._prefix, Sequence)
+        if not static or type(self).get_prefixes is not Bot.get_prefixes:
+            return tuple(p for p in sorted(await self.get_prefixes(message), key=len, reverse=True) if p)
+        me = self._cache.current_user() if self.mention_prefix and self._application_id is not None else None
+        key = (self._prefix, self.mention_prefix, me.id if me is not None else None)
+        if key != self._prefix_key:
+            self._prefix_sorted = tuple(p for p in sorted(await self.get_prefixes(message), key=len, reverse=True) if p)
+            self._prefix_key = key
+        return self._prefix_sorted
 
     async def process_interaction(self, interaction: Interaction) -> None:
         data = interaction.data
@@ -1051,9 +1113,11 @@ class Bot:
         ctx: Context[Self],
         parse: Callable[[], Awaitable[tuple[list[object], dict[str, object]]]],
     ) -> None:
-        labels = {"command": cmd.qualified_name, "kind": ctx.kind}
-        started = time.perf_counter()
-        self._metrics.increment("luna_command_invocations_total", labels=labels)
+        metered = self._metered
+        labels = {"command": cmd.qualified_name, "kind": ctx.kind} if metered else {}
+        started = time.perf_counter() if metered else 0.0
+        if metered:
+            self._metrics.increment("luna_command_invocations_total", labels=labels)
         try:
             await self._run_global_checks(ctx)
             await cmd.run_checks(ctx)
@@ -1066,12 +1130,14 @@ class Bot:
             wrapped.__cause__ = e
             await self._command_error(cmd, ctx, wrapped)
         finally:
-            self._metrics.observe("luna_command_duration_seconds", time.perf_counter() - started, labels)
-        self._metrics.event(
-            "command_used",
-            {"command": cmd.qualified_name, "kind": ctx.kind, "guild_id": str(ctx.guild_id or "")},
-            distinct_id=str(ctx.author.id),
-        )
+            if metered:
+                self._metrics.observe("luna_command_duration_seconds", time.perf_counter() - started, labels)
+        if metered:
+            self._metrics.event(
+                "command_used",
+                {"command": cmd.qualified_name, "kind": ctx.kind, "guild_id": str(ctx.guild_id or "")},
+                distinct_id=str(ctx.author.id),
+            )
 
     async def _command_error(self, cmd: Command, ctx: Context[Self], error: CommandError) -> None:
         self._metrics.increment(
@@ -1177,6 +1243,7 @@ class Bot:
         if s.invalid_total >= s.invalid_limit // 2:
             _log.warning("%d of %d invalid requests used in the last 10 minutes", s.invalid_total, s.invalid_limit)
         if self._manager is not None:
+            self._collect_event_counts(self._manager)
             for info in self._manager.shards():
                 labels = {"shard": str(info.shard_id)}
                 if info.latency is not None:
@@ -1187,6 +1254,17 @@ class Bot:
             m.gauge("luna_cache_entries", st.len, labels)
             m.gauge("luna_cache_evictions", st.evictions, labels)
         m.gauge("luna_handlers_in_flight", len(self._tasks))
+
+    def _collect_event_counts(self, manager: ShardManager) -> None:
+        """Counted in Rust, so events dropped before reaching Python still show up."""
+        m = self._metrics
+        seen = self._events_seen
+        for name, received, forwarded in manager.event_counts():
+            labels = {"event": name}
+            last_received, last_forwarded = seen.get(name, (0, 0))
+            m.increment("luna_gateway_events_total", received - last_received, labels)
+            m.increment("luna_gateway_events_forwarded_total", forwarded - last_forwarded, labels)
+            seen[name] = (received, forwarded)
 
     async def _stats_loop(self) -> None:
         while True:

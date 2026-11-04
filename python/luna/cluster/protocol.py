@@ -13,6 +13,8 @@ __all__ = (
     "Command",
     "Freeze",
     "Frozen",
+    "Peer",
+    "Peers",
     "Ready",
     "Reply",
     "SetDispatch",
@@ -32,6 +34,8 @@ class Booted(msgspec.Struct, tag="booted", tag_field="type"):
     """The worker imported its code and ran ``setup_hook``; it has not connected yet."""
 
     pid: int
+    mesh: str | None = None
+    """``host:port`` where other clusters reach this worker's mesh node, if it runs one."""
 
 
 class Started(msgspec.Struct, tag="started", tag_field="type"):
@@ -87,12 +91,26 @@ class Command(msgspec.Struct, tag="command", tag_field="type"):
     args: list[str] = msgspec.field(default_factory=list[str])
 
 
+class Peer(msgspec.Struct, frozen=True):
+    cluster_id: int
+    address: str
+    """``host:port`` of the cluster's mesh node."""
+    shard_ids: list[int]
+
+
+class Peers(msgspec.Struct, tag="peers", tag_field="type"):
+    """The clusters this worker can reach over the mesh. Sent again whenever one moves."""
+
+    shard_count: int
+    peers: list[Peer]
+
+
 type WorkerMessage = Booted | Started | Ready | Frozen | Stopped | Reply
-type SupervisorMessage = Start | Freeze | SetDispatch | Shutdown | Command
+type SupervisorMessage = Start | Freeze | SetDispatch | Shutdown | Command | Peers
 
 _worker: msgspec.json.Decoder[WorkerMessage] = msgspec.json.Decoder(Booted | Started | Ready | Frozen | Stopped | Reply)
 _supervisor: msgspec.json.Decoder[SupervisorMessage] = msgspec.json.Decoder(
-    Start | Freeze | SetDispatch | Shutdown | Command
+    Start | Freeze | SetDispatch | Shutdown | Command | Peers
 )
 _encoder = msgspec.json.Encoder()
 
