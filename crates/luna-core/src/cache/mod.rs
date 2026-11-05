@@ -229,12 +229,36 @@ impl Cache {
         if let Some(user) = user {
             self.put_user(user, now);
         }
+        self.put_member_model(member, now);
+    }
+
+    fn put_member_model(&self, member: Member, now: u32) {
         let key = (member.guild_id, member.user_id);
         if member.user_id == self.self_id.load(Ordering::Relaxed) {
             self.members.insert_pinned(key, member, now);
         } else if self.member_allowed(member.guild_id) {
             self.members.insert(key, member, now);
         }
+    }
+
+    /// [`Cache::put_member`] for a whole member list, batching the store writes.
+    fn put_members(&self, members: Vec<wire::WireMember>, guild_id: u64, now: u32) {
+        let self_id = self.self_id.load(Ordering::Relaxed);
+        let allowed = self.member_allowed(guild_id);
+        let mut users = Vec::with_capacity(members.len());
+        let mut kept = Vec::with_capacity(if allowed { members.len() } else { 0 });
+        for wire in members {
+            let Some((member, user)) = wire.into_model(guild_id, None) else { continue };
+            users.extend(user.map(|u| (u.id, u)));
+            if member.user_id == self_id || member.guild_id != guild_id {
+                // Rare cases keep the per-member path: the pin, and a member naming another guild.
+                self.put_member_model(member, now);
+            } else if allowed {
+                kept.push(((member.guild_id, member.user_id), member));
+            }
+        }
+        self.users.insert_many(users, now, |old, new| old == new);
+        self.members.insert_many(kept, now, |_, _| false);
     }
 
     fn put_message(&self, msg: Message, now: u32) {
@@ -373,8 +397,8 @@ impl Cache {
                         self.voice_states.insert((id, state.user_id), state, now);
                     }
                 }
-                for m in g.members.take().into_iter().flatten() {
-                    self.put_member(m, id, None, now);
+                if let Some(members) = g.members.take() {
+                    self.put_members(members, id, now);
                 }
             }
             "GUILD_DELETE" => {
@@ -434,9 +458,7 @@ impl Cache {
             }
             "GUILD_MEMBERS_CHUNK" => {
                 if let Some(c) = decode::<wire::MembersChunk>(event, data) {
-                    for m in c.members {
-                        self.put_member(m, c.guild_id.0, None, now);
-                    }
+                    self.put_members(c.members, c.guild_id.0, now);
                 }
             }
             "MESSAGE_CREATE" | "MESSAGE_UPDATE" => {
@@ -774,6 +796,58 @@ mod tests {
         let restored = Cache::new(CachePolicy { members: ResourcePolicy::bounded(1), ..CachePolicy::default() });
         restored.restore(cache.dump());
         assert!(restored.members.peek(&(100, 1)).is_some(), "still pinned after a snapshot restore");
+    }
+
+    fn member_json(guild: Option<u64>, id: u64) -> String {
+        let guild = guild.map(|g| format!(r#""guild_id":"{g}","#)).unwrap_or_default();
+        format!(r#"{{{guild}"user":{{"id":"{id}","username":"u{id}"}},"roles":["{}"],"nick":"n{id}"}}"#, id % 3 + 1)
+    }
+
+    fn sorted_dump(cache: &Cache) -> (Vec<Member>, Vec<User>) {
+        let dump = cache.dump();
+        let mut members: Vec<Member> = dump.members.into_iter().map(|(m, _)| m).collect();
+        let mut users: Vec<User> = dump.users.into_iter().map(|(u, _)| u).collect();
+        members.sort_unstable_by_key(|m| (m.guild_id, m.user_id));
+        users.sort_unstable_by_key(|u| u.id);
+        (members, users)
+    }
+
+    #[test]
+    fn batched_members_match_one_at_a_time() {
+        for member_guilds in [None, Some(HashSet::from([7])), Some(HashSet::from([100]))] {
+            let policy = CachePolicy { member_guilds, ..CachePolicy::default() };
+            let ids = (1..=300).chain([5]);
+            let list: Vec<String> = ids.clone().map(|id| member_json(None, id)).collect();
+            let batched = Cache::new(policy.clone());
+            let single = Cache::new(policy);
+            for c in [&batched, &single] {
+                c.apply("READY", &raw(r#"{"user":{"id":"2","username":"bot"}}"#));
+            }
+            batched.apply("GUILD_MEMBERS_CHUNK", &raw(&format!(r#"{{"guild_id":"100","members":[{}]}}"#, list.join(","))));
+            for id in ids {
+                single.apply("GUILD_MEMBER_ADD", &raw(&member_json(Some(100), id)));
+            }
+            assert_eq!(sorted_dump(&batched), sorted_dump(&single));
+            assert!(batched.members.peek(&(100, 2)).is_some(), "own member is kept and pinned");
+        }
+    }
+
+    #[test]
+    fn batched_members_keep_unchanged_users_and_respect_caps() {
+        let policy = CachePolicy { users: ResourcePolicy::bounded(64), members: ResourcePolicy::bounded(64), ..CachePolicy::default() };
+        let cache = Cache::new(policy);
+        let list: Vec<String> = (1..=40).map(|id| member_json(None, id)).collect();
+        let chunk = raw(&format!(r#"{{"guild_id":"100","members":[{}]}}"#, list.join(",")));
+        cache.apply("GUILD_MEMBERS_CHUNK", &chunk);
+        let before = cache.users.peek(&1).unwrap();
+        cache.apply("GUILD_MEMBERS_CHUNK", &chunk);
+        assert!(Arc::ptr_eq(&before, &cache.users.peek(&1).unwrap()), "an identical user is not replaced");
+
+        let list: Vec<String> = (1..=5000).map(|id| member_json(None, id)).collect();
+        cache.apply("GUILD_MEMBERS_CHUNK", &raw(&format!(r#"{{"guild_id":"100","members":[{}]}}"#, list.join(","))));
+        assert!(cache.members.len() <= 64 && cache.users.len() <= 64);
+        assert!(cache.members.stats().evictions > 0);
+        assert_eq!(cache.members.group_values(100).len(), cache.members.len(), "group index matches after eviction");
     }
 
     #[test]
