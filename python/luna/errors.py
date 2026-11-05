@@ -11,6 +11,7 @@ from luna._native import (
     GatewayError,
     InvalidRoute,
     LunaNativeError,
+    MeshError,
     RedisError,
     RequestsHalted,
     SnapshotError,
@@ -33,6 +34,7 @@ __all__ = (
     "InvalidRoute",
     "LunaError",
     "LunaNativeError",
+    "MeshError",
     "NotFound",
     "QueryError",
     "RateLimited",
@@ -81,15 +83,25 @@ class _ErrorBody(msgspec.Struct):
 
 
 class HTTPException(LunaError):
-    """Discord answered with a non-2xx status."""
+    """Discord answered with a non-2xx status.
+
+    ``code`` is Discord's JSON error code (0 when the body had none), ``text`` its message and
+    ``errors`` the per-field ``errors`` object as JSON. ``route`` is ``"METHOD /template"``, with
+    no IDs or tokens, so it is safe to log and use as a metric label. ``request_id`` identifies
+    the request to Discord support (``x-request-id``, or Cloudflare's ``cf-ray``).
+    """
 
     status: int
     code: int
     text: str
     errors: str | None
+    route: str | None
+    request_id: str | None
 
-    def __init__(self, status: int, body: bytes) -> None:
+    def __init__(self, status: int, body: bytes, *, route: str | None = None, request_id: str | None = None) -> None:
         self.status = status
+        self.route = route
+        self.request_id = request_id
         try:
             parsed = msgspec.json.decode(body, type=_ErrorBody)
         except msgspec.DecodeError:
@@ -97,7 +109,12 @@ class HTTPException(LunaError):
         self.code = parsed.code
         self.text = parsed.message
         self.errors = msgspec.json.encode(parsed.errors).decode() if parsed.errors is not None else None
-        super().__init__(f"{status} (code {self.code}): {self.text}")
+        message = f"{status} (code {self.code}): {self.text}"
+        if route is not None:
+            message = f"{route}: {message}"
+        if request_id is not None:
+            message = f"{message} [request {request_id}]"
+        super().__init__(message)
 
 
 class BadRequest(HTTPException): ...
@@ -112,14 +129,32 @@ class Forbidden(HTTPException): ...
 class NotFound(HTTPException): ...
 
 
+class _RateLimitBody(msgspec.Struct):
+    global_: bool = msgspec.field(default=False, name="global")
+
+
 class RateLimited(HTTPException):
-    """Retries were exhausted. ``retry_after`` is how long Discord asked to wait."""
+    """Retries were exhausted. ``retry_after`` is how long Discord asked to wait, and
+    ``is_global`` whether the limit was the bot-wide one rather than this route's bucket."""
 
     retry_after: float
+    is_global: bool
 
-    def __init__(self, status: int, body: bytes, retry_after: float) -> None:
-        super().__init__(status, body)
+    def __init__(
+        self,
+        status: int,
+        body: bytes,
+        retry_after: float,
+        *,
+        route: str | None = None,
+        request_id: str | None = None,
+    ) -> None:
+        super().__init__(status, body, route=route, request_id=request_id)
         self.retry_after = retry_after
+        try:
+            self.is_global = msgspec.json.decode(body, type=_RateLimitBody).global_
+        except msgspec.DecodeError:
+            self.is_global = False
 
 
 class DiscordServerError(HTTPException): ...
@@ -151,11 +186,18 @@ _TOO_MANY_REQUESTS = 429
 _SERVER_ERROR = 500
 
 
-def http_error(status: int, body: bytes, retry_after: float | None) -> HTTPException:
+def http_error(
+    status: int,
+    body: bytes,
+    retry_after: float | None,
+    *,
+    route: str | None = None,
+    request_id: str | None = None,
+) -> HTTPException:
     if status == _TOO_MANY_REQUESTS:
-        return RateLimited(status, body, retry_after or 0.0)
+        return RateLimited(status, body, retry_after or 0.0, route=route, request_id=request_id)
     cls = _BY_STATUS.get(status) or (DiscordServerError if status >= _SERVER_ERROR else HTTPException)
-    return cls(status, body)
+    return cls(status, body, route=route, request_id=request_id)
 
 
 class DatabaseError(LunaError):
