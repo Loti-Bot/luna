@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Instant;
 
 use parking_lot::RwLock;
@@ -50,8 +50,12 @@ impl<V> Slot<V> {
     }
 
     fn touch(&self, now: u32) {
-        if !self.pinned() {
-            self.touched.store(now.min(PINNED - 1), Ordering::Relaxed);
+        let now = now.min(PINNED - 1);
+        // Reads of a hot entry would otherwise all write the same cache line; the clock only
+        // ticks once a second, so most reads find the value already current and skip the store.
+        let touched = self.touched.load(Ordering::Relaxed);
+        if touched != PINNED && touched != now {
+            self.touched.store(now, Ordering::Relaxed);
         }
     }
 
@@ -76,13 +80,16 @@ struct Inner<K, V> {
     slots: FastMap<K, Slot<V>>,
     /// Only filled when the store has a `GroupOf`; changes with every change to `slots`.
     groups: FastMap<u64, FastSet<K>>,
+    /// Kept under the map's lock so a read or write takes one lock, not two.
+    policy: ResourcePolicy,
 }
 
 #[derive(Debug)]
 pub struct Store<K, V> {
     map: RwLock<Inner<K, V>>,
     group: Option<GroupOf<K, V>>,
-    policy: RwLock<ResourcePolicy>,
+    /// Mirrors `policy.enabled` for the checks the cache makes before decoding anything.
+    enabled: AtomicBool,
     hits: AtomicU64,
     misses: AtomicU64,
     evictions: AtomicU64,
@@ -159,9 +166,9 @@ impl<K: Eq + Hash + Copy, V> Store<K, V> {
 
     fn build(policy: ResourcePolicy, group: Option<GroupOf<K, V>>) -> Self {
         Self {
-            map: RwLock::new(Inner { slots: FastMap::default(), groups: FastMap::default() }),
+            map: RwLock::new(Inner { slots: FastMap::default(), groups: FastMap::default(), policy }),
             group,
-            policy: RwLock::new(policy),
+            enabled: AtomicBool::new(policy.enabled),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
@@ -169,18 +176,22 @@ impl<K: Eq + Hash + Copy, V> Store<K, V> {
     }
 
     pub fn set_policy(&self, policy: ResourcePolicy, now: u32) {
-        *self.policy.write() = policy;
+        let mut map = self.map.write();
+        map.policy = policy;
+        self.enabled.store(policy.enabled, Ordering::Relaxed);
         if policy.enabled {
-            self.sweep(now);
-            self.enforce_capacity();
+            Self::sweep_locked(&mut map, self.group, now);
+            self.enforce_capacity(&mut map);
         } else {
-            self.clear();
+            map.slots.clear();
+            map.groups.clear();
+            map.shrink();
         }
     }
 
     #[must_use]
     pub fn enabled(&self) -> bool {
-        self.policy.read().enabled
+        self.enabled.load(Ordering::Relaxed)
     }
 
     fn expired(policy: &ResourcePolicy, written: u32, now: u32) -> bool {
@@ -189,10 +200,9 @@ impl<K: Eq + Hash + Copy, V> Store<K, V> {
 
     #[must_use]
     pub fn get(&self, key: &K, now: u32) -> Option<Arc<V>> {
-        let policy = *self.policy.read();
         let map = self.map.read();
         match map.slots.get(key) {
-            Some(slot) if !slot.expired(&policy, now) => {
+            Some(slot) if !slot.expired(&map.policy, now) => {
                 slot.touch(now);
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 Some(Arc::clone(&slot.value))
@@ -225,18 +235,12 @@ impl<K: Eq + Hash + Copy, V> Store<K, V> {
     }
 
     fn put(&self, key: K, value: Arc<V>, now: u32, touched: u32) {
-        let policy = *self.policy.read();
-        if !policy.enabled {
+        let mut map = self.map.write();
+        if !map.policy.enabled {
             return;
         }
-        let len = {
-            let mut map = self.map.write();
-            map.insert(self.group, key, Slot { value, touched: AtomicU32::new(touched), written: now });
-            map.slots.len()
-        };
-        if policy.max_entries.is_some_and(|max| len > max) {
-            self.enforce_capacity();
-        }
+        map.insert(self.group, key, Slot { value, touched: AtomicU32::new(touched), written: now });
+        self.enforce_capacity(&mut map);
     }
 
     /// Replaces an existing entry with `f(old)`. Missing entries are left missing.
@@ -290,18 +294,20 @@ impl<K: Eq + Hash + Copy, V> Store<K, V> {
 
     /// Removes expired entries and gives unused capacity back to the allocator.
     pub fn sweep(&self, now: u32) -> usize {
-        let policy = *self.policy.read();
-        let mut map = self.map.write();
-        let removed = if policy.ttl.is_some() { map.retain(self.group, |_, s| !s.expired(&policy, now)) } else { 0 };
+        Self::sweep_locked(&mut self.map.write(), self.group, now)
+    }
+
+    fn sweep_locked(map: &mut Inner<K, V>, group: Option<GroupOf<K, V>>, now: u32) -> usize {
+        let policy = map.policy;
+        let removed = if policy.ttl.is_some() { map.retain(group, |_, s| !s.expired(&policy, now)) } else { 0 };
         if map.slots.capacity() > map.slots.len().saturating_mul(2).max(64) {
             map.shrink();
         }
         removed
     }
 
-    fn enforce_capacity(&self) {
-        let Some(max) = self.policy.read().max_entries else { return };
-        let mut map = self.map.write();
+    fn enforce_capacity(&self, map: &mut Inner<K, V>) {
+        let Some(max) = map.policy.max_entries else { return };
         if map.slots.len() <= max {
             return;
         }
@@ -367,16 +373,16 @@ impl<K: Eq + Hash + Copy, V> Store<K, V> {
     }
 
     pub(crate) fn insert_aged(&self, key: K, value: V, now: u32, age: u32) {
-        let policy = *self.policy.read();
+        let mut map = self.map.write();
         let written = now.saturating_sub(age);
-        if !policy.enabled || Self::expired(&policy, written, now) {
+        if !map.policy.enabled || Self::expired(&map.policy, written, now) {
             return;
         }
-        self.map.write().insert(self.group, key, Slot { value: Arc::new(value), touched: AtomicU32::new(now), written });
+        map.insert(self.group, key, Slot { value: Arc::new(value), touched: AtomicU32::new(now), written });
     }
 
     pub(crate) fn finish_import(&self) {
-        self.enforce_capacity();
+        self.enforce_capacity(&mut self.map.write());
     }
 }
 
@@ -484,6 +490,36 @@ mod tests {
         let store: Store<u64, u64> = Store::new(ResourcePolicy::DISABLED);
         store.insert(1, 1, 0);
         assert!(store.is_empty());
+    }
+
+    #[test]
+    fn policy_changes_reach_reads_and_writes() {
+        let store: Store<u64, u64> = Store::new(ResourcePolicy::UNBOUNDED);
+        store.insert(1, 1, 0);
+        store.set_policy(ResourcePolicy::DISABLED, 0);
+        assert!(!store.enabled());
+        assert!(store.is_empty(), "disabling clears");
+        store.insert(2, 2, 0);
+        assert!(store.is_empty(), "disabled store ignores writes");
+        let ttl = ResourcePolicy { enabled: true, max_entries: None, ttl: Some(Duration::from_secs(5)) };
+        store.set_policy(ttl, 0);
+        assert!(store.enabled());
+        store.insert(3, 3, 0);
+        assert!(store.get(&3, 4).is_some());
+        assert!(store.get(&3, 5).is_none(), "the new TTL applies to reads");
+    }
+
+    #[test]
+    fn repeated_reads_keep_recency_without_unpinning() {
+        let store: Store<u64, u64> = Store::new(ResourcePolicy::bounded(16));
+        store.insert_pinned(0, 0, 0);
+        for _ in 0..3 {
+            assert!(store.get(&0, 7).is_some());
+        }
+        for i in 1..100 {
+            store.insert(i, i, 10);
+        }
+        assert!(store.peek(&0).is_some(), "a read never turns a pin into a timestamp");
     }
 
     #[test]
