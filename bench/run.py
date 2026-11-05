@@ -55,7 +55,9 @@ def import_times(reps: int = 15) -> dict[str, dict[str, float]]:
             _ = subprocess.run([PY[lib], "-c", stmt], check=True)
             full.append(time.perf_counter() - t)
         out[lib] = {"process_s": statistics.median(full), "interpreter_s": statistics.median(base)}
-        print(f"  import {lib:11} {out[lib]['process_s'] * 1000:7.1f} ms (bare interpreter {out[lib]['interpreter_s'] * 1000:.1f} ms)", flush=True)
+        full_ms = out[lib]["process_s"] * 1000
+        bare_ms = out[lib]["interpreter_s"] * 1000
+        print(f"  import {lib:11} {full_ms:7.1f} ms (bare interpreter {bare_ms:.1f} ms)", flush=True)
     return out
 
 
@@ -90,7 +92,9 @@ def main() -> None:
     results["machine"] = {
         "cpu": platform.processor(),
         "os": platform.platform(),
-        "python": subprocess.check_output([PY["luna"], "-c", "import sys;print(sys.version.split()[0])"], text=True).strip(),
+        "python": subprocess.check_output(
+            [PY["luna"], "-c", "import sys;print(sys.version.split()[0])"], text=True
+        ).strip(),
         "versions": {
             lib: subprocess.check_output(
                 [PY[lib], "-c", f"import importlib.metadata as m;print(m.version({dist!r}))"], text=True
