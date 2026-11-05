@@ -8,6 +8,12 @@ same no-gap guarantee as a manual ``reshard``.
 
 A reshard identifies every shard again, so it is skipped while the daily session-start budget
 could not cover it with ``identify_reserve`` left over; the next check tries again.
+
+Every reshard costs a full re-identify, so the scaler resists a recommendation that wobbles
+around a boundary. It grows only once Discord recommends more shards than are running (the
+``headroom`` is spare room that gets used up first, not a target to chase), shrinks only when
+the count would drop by at least ``scale_down_margin``, and only after ``confirm_down``
+checks in a row agree. ``cooldown`` then spaces out whatever reshards remain.
 """
 
 from __future__ import annotations
@@ -44,11 +50,16 @@ class AutoScalePolicy:
     shards_per_cluster: int | None = None
     """Cluster count becomes ``ceil(shards / shards_per_cluster)``; ``None`` keeps the current count."""
     headroom: float = 0.0
-    """Fraction to run above Discord's recommendation, e.g. ``0.25`` for 25% spare shards."""
+    """Fraction to run above Discord's recommendation when resharding, e.g. ``0.25`` for 25%
+    spare shards. The next reshard up waits until the recommendation outgrows that spare room."""
     min_shards: int = 1
     max_shards: int | None = None
     scale_down: bool = False
     """Shrinking costs a full re-identify for little gain, so it is opt-in."""
+    scale_down_margin: float = 0.25
+    """Shrink only when the new count is at least this fraction below the current one."""
+    confirm_down: int = 3
+    """Consecutive checks that must all call for shrinking before it happens."""
     cooldown: float = 3600.0
     """Minimum seconds between two scaling reshards."""
     identify_reserve: int = 10
@@ -72,10 +83,18 @@ def decide(policy: AutoScalePolicy, shard_count: int, clusters: int, gateway: Ga
     concurrency = gateway.session_start_limit.max_concurrency
     wanted = math.ceil(gateway.shards * (1 + policy.headroom))
     # Large bot sharding requires a multiple of max_concurrency; elsewhere it keeps identify buckets whole.
+    needed = _round_up(max(gateway.shards, policy.min_shards, 1), concurrency)
     target = _round_up(max(wanted, policy.min_shards, 1), concurrency)
     if policy.max_shards is not None:
+        needed = min(needed, policy.max_shards)
         target = min(target, policy.max_shards)
-    if target == shard_count or (target < shard_count and not policy.scale_down):
+    grow = needed > shard_count
+    shrink = (
+        policy.scale_down
+        and target < shard_count
+        and target <= shard_count * (1 - max(0.0, min(policy.scale_down_margin, 1.0)))
+    )
+    if not (grow or shrink):
         return None
     if gateway.session_start_limit.remaining - target < policy.identify_reserve:
         _log.warning(
@@ -95,6 +114,7 @@ class AutoScaler:
     policy: AutoScalePolicy
     _fetch: Callable[[], Awaitable[GatewayBot]]
     _last_scaled: float | None
+    _down_votes: int
 
     def __init__(
         self,
@@ -106,10 +126,11 @@ class AutoScaler:
         self.policy = policy or AutoScalePolicy()
         self._fetch = fetch
         self._last_scaled = None
+        self._down_votes = 0
 
     async def check(self, *, force: bool = False) -> ScaleDecision | None:
-        """Fetches the recommendation and reshards if needed; ``force`` ignores the cooldown.
-        Returns the decision that was carried out, or ``None``."""
+        """Fetches the recommendation and reshards if needed; ``force`` ignores the cooldown
+        and ``confirm_down``. Returns the decision that was carried out, or ``None``."""
         last = self._last_scaled
         if not force and last is not None and time.monotonic() - last < self.policy.cooldown:
             return None
@@ -117,6 +138,17 @@ class AutoScaler:
         sup = self.supervisor
         sup.max_concurrency = gateway.session_start_limit.max_concurrency
         decision = decide(self.policy, sup.shard_count, sup.clusters, gateway)
+        if decision is None or decision.shard_count > sup.shard_count:
+            self._down_votes = 0
+        else:
+            self._down_votes += 1
+            if not force and self._down_votes < self.policy.confirm_down:
+                _log.info(
+                    "autoscale would shrink to %d shards; waiting for %d more checks to agree",
+                    decision.shard_count,
+                    self.policy.confirm_down - self._down_votes,
+                )
+                return None
         if decision is None:
             return None
         _log.info(
@@ -124,6 +156,7 @@ class AutoScaler:
         )
         if not await sup.reshard(decision.shard_count, decision.clusters):
             return None
+        self._down_votes = 0
         self._last_scaled = time.monotonic()
         return decision
 
