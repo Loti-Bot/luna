@@ -177,7 +177,9 @@ def render_coverage(
     for source, source_endpoints in sorted(groups.items()):
         relative = source.relative_to(source_root).as_posix()
         discord_path = f"developers/{relative.removesuffix('.mdx')}"
-        mirrored_path = f"/_static/developers/{relative}"
+        # Relative to coverage.md at the docs root: Read the Docs serves pages under /en/<version>/,
+        # so an absolute /_static/ path would point outside the build.
+        mirrored_path = f"_static/developers/{relative}"
         lines.extend(
             [
                 f"## [{source.stem.replace('-', ' ').title()}](https://docs.discord.com/{discord_path})",
