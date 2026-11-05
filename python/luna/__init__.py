@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from luna import commands, database, events, metrics, models, views
+from luna import commands, database, events, log, metrics, models, views
 from luna._native import __version__ as native_version
 from luna.cache import CachePolicy, Limit
 from luna.commands import Cog, Context
@@ -16,6 +16,9 @@ from luna.runtime.intents import Intents
 from luna.views import View
 
 __version__ = "0.1.0"
+
+# Core diagnostics reach `logging` without any setup; see luna.log to tune or stop it.
+log.install()
 
 __all__ = (
     "Activity",
@@ -45,6 +48,7 @@ __all__ = (
     "commands",
     "database",
     "events",
+    "log",
     "metrics",
     "models",
     "native_version",
