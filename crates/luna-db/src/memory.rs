@@ -444,7 +444,16 @@ fn read_file(path: &Path, schema: &Schema) -> Result<State> {
         };
         let rows = rows.iter().map(|r| load_row(model, r)).collect::<Result<Vec<_>>>()?;
         let mut table = Table::new(model);
-        table.insert(model, rows, false).map_err(|e| bad(format!("table {}: {e}", model.table)))?;
+        table.insert(model, rows, false).map_err(|e| match e {
+            // A unique key added to the model after the rows were written; the SQL backends
+            // refuse the same change in push().
+            DbError::UniqueViolation { fields, .. } => DbError::schema(format!(
+                "{}: existing rows already break the unique constraint on ({})",
+                model.table,
+                fields.join(", ")
+            )),
+            other => bad(format!("table {}: {other}", model.table)),
+        })?;
         table.next_id = table.next_id.max(next_id);
         state.tables.insert(model.name.clone(), Arc::new(table));
     }

@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use chrono::{DateTime, NaiveDateTime, SecondsFormat, Utc};
+use chrono::{DateTime, NaiveDateTime, SecondsFormat, Timelike as _, Utc};
 use uuid::Uuid;
 
 use crate::error::{DbError, Result};
@@ -40,11 +40,15 @@ impl Value {
             (Kind::Int, J::Number(n)) => Self::Int(n.as_i64().ok_or_else(|| {
                 DbError::query(format!("{} must be a whole number between -2**63 and 2**63-1, got {n}", field.name))
             })?),
-            (Kind::Float, J::Number(n)) => Self::Float(n.as_f64().ok_or_else(bad)?),
+            // SQLite stores -0.0 as 0, so no backend keeps the sign; adding 0.0 clears it.
+            (Kind::Float, J::Number(n)) => Self::Float(n.as_f64().ok_or_else(bad)? + 0.0),
             (Kind::Bool, J::Bool(b)) => Self::Bool(*b),
-            (Kind::Text, J::String(s)) => Self::Text(s.clone()),
+            (Kind::Text, J::String(s)) => Self::Text(check_text(field, s)?.to_owned()),
             (Kind::Bytes, J::String(s)) => Self::Bytes(STANDARD.decode(s).map_err(|_| bad())?),
-            (Kind::Json, other) => Self::Json(other.clone()),
+            (Kind::Json, other) => {
+                check_json(field, other)?;
+                Self::Json(other.clone())
+            }
             (Kind::Timestamp, J::String(s)) => Self::Timestamp(parse_timestamp(s).ok_or_else(bad)?),
             (Kind::Uuid, J::String(s)) => Self::Uuid(Uuid::parse_str(s).map_err(|_| bad())?),
             _ => return Err(bad()),
@@ -99,17 +103,41 @@ impl Value {
     }
 }
 
+/// Postgres cannot store U+0000 in `text` or `jsonb`, so no backend accepts it.
+pub(crate) fn check_text<'s>(field: &Field, s: &'s str) -> Result<&'s str> {
+    if s.contains('\0') {
+        return Err(DbError::query(format!("{}: text cannot contain the NUL character (\\u0000)", field.name)));
+    }
+    Ok(s)
+}
+
+fn check_json(field: &Field, json: &serde_json::Value) -> Result<()> {
+    use serde_json::Value as J;
+    match json {
+        J::String(s) => check_text(field, s).map(drop),
+        J::Array(items) => items.iter().try_for_each(|i| check_json(field, i)),
+        J::Object(map) => map.iter().try_for_each(|(k, v)| {
+            check_text(field, k)?;
+            check_json(field, v)
+        }),
+        J::Null | J::Bool(_) | J::Number(_) => Ok(()),
+    }
+}
+
 /// A fixed-width UTC format, so SQLite and Scylla text comparisons order the same way time does.
 pub(crate) fn format_timestamp(t: &DateTime<Utc>) -> String {
     t.to_rfc3339_opts(SecondsFormat::Micros, true)
 }
 
-/// Naive datetimes are read as UTC, as Luna's task schedules are.
+/// Naive datetimes are read as UTC, as Luna's task schedules are. Precision stops at
+/// microseconds, Postgres's limit, so a nanosecond timestamp compares the same everywhere.
 pub(crate) fn parse_timestamp(s: &str) -> Option<DateTime<Utc>> {
-    if let Ok(t) = DateTime::parse_from_rfc3339(s) {
-        return Some(t.with_timezone(&Utc));
-    }
-    NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f").ok().map(|n| n.and_utc())
+    let t = match DateTime::parse_from_rfc3339(s) {
+        Ok(t) => t.with_timezone(&Utc),
+        Err(_) => NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f").ok()?.and_utc(),
+    };
+    // Not `duration_trunc`: it counts in i64 nanoseconds and fails beyond 1677 to 2262.
+    t.with_nanosecond(t.nanosecond() / 1_000 * 1_000)
 }
 
 /// A primary or unique key, usable as a map key. Key fields are never floats or JSON.
@@ -159,6 +187,21 @@ mod tests {
         assert_eq!(naive.to_json(), serde_json::json!("2026-01-02T03:04:05.000000Z"));
         let b = Value::from_json(&field(Kind::Bytes, false), &serde_json::json!("aGk=")).unwrap();
         assert_eq!(b, Value::Bytes(b"hi".to_vec()));
+        let nanos = Value::from_json(&ts, &serde_json::json!("2026-01-02T03:04:05.123456789Z")).unwrap();
+        let micros = Value::from_json(&ts, &serde_json::json!("2026-01-02T03:04:05.123456Z")).unwrap();
+        assert_eq!(nanos, micros, "truncated to microseconds, never rounded up");
+        let ancient = Value::from_json(&ts, &serde_json::json!("0001-01-01T00:00:00.9999999Z")).unwrap();
+        assert_eq!(ancient.to_json(), serde_json::json!("0001-01-01T00:00:00.999999Z"));
+        let zero = Value::from_json(&field(Kind::Float, false), &serde_json::json!(-0.0)).unwrap();
+        assert!(matches!(zero, Value::Float(z) if z.is_sign_positive()));
+    }
+
+    #[test]
+    fn rejects_nul_in_text_and_json() {
+        assert!(Value::from_json(&field(Kind::Text, false), &serde_json::json!("a\u{0}b")).is_err());
+        assert!(Value::from_json(&field(Kind::Json, false), &serde_json::json!({"k": ["\u{0}"]})).is_err());
+        assert!(Value::from_json(&field(Kind::Json, false), &serde_json::json!({"\u{0}": 1})).is_err());
+        assert!(Value::from_json(&field(Kind::Bytes, false), &serde_json::json!("AA==")).is_ok(), "bytes may hold zeros");
     }
 
     #[test]

@@ -201,7 +201,7 @@ fn parse_operators(model: &Model, field: usize, ops: &Map<String, Json>) -> Resu
                     "starts_with" => TextOp::StartsWith,
                     _ => TextOp::EndsWith,
                 };
-                Filter::Text { field, op, value: s.clone(), insensitive }
+                Filter::Text { field, op, value: crate::value::check_text(f, s)?.to_owned(), insensitive }
             }
             other => return Err(DbError::query(format!("{}: unknown operator {other:?} (operators: {OPERATORS})", f.name))),
         };

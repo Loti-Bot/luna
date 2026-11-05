@@ -3,6 +3,7 @@
 
 use std::cmp::Ordering;
 
+use crate::casefold;
 use crate::error::{DbError, Result};
 use crate::query::{Arith, Change, CmpOp, Direction, Filter, Find, TextOp};
 use crate::schema::Model;
@@ -58,7 +59,7 @@ pub fn eval(filter: &Filter, row: &Row) -> Option<bool> {
         Filter::Text { field, op, value, insensitive } => {
             let Value::Text(cell) = &row[*field] else { return None };
             let (cell, value) = if *insensitive {
-                (cell.to_lowercase(), value.to_lowercase())
+                (casefold::fold_str(cell), casefold::fold_str(value))
             } else {
                 (cell.clone(), value.clone())
             };
@@ -128,12 +129,18 @@ fn arith(name: &str, current: &Value, op: Arith, operand: &Value) -> Result<Valu
                 Value::Int(b) => *b as f64,
                 _ => return Err(DbError::query(format!("{name}: arithmetic needs a number"))),
             };
-            Value::Float(match op {
+            let result = match op {
                 Arith::Increment => a + b,
                 Arith::Decrement => a - b,
                 Arith::Multiply => a * b,
                 Arith::Divide => a / b,
-            })
+            };
+            // Postgres refuses an infinite float, and JSON cannot carry one back.
+            if !result.is_finite() {
+                return Err(DbError::query(format!("{name}: the result does not fit in a 64-bit float")));
+            }
+            // No negative zero, as in `Value::from_json`.
+            Value::Float(result + 0.0)
         }
         _ => return Err(DbError::query(format!("{name}: arithmetic needs a number"))),
     })
