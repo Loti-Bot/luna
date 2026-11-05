@@ -4,22 +4,17 @@
 queries are the same on every backend; the Rust engine runs them and fills in what a backend
 lacks with the same meaning, or refuses.
 
-```python
-from luna.database import Database, Model, PrimaryKey, Table, desc
+```{literalinclude} snippets/database_intro.py
+:language: python
+:start-after: "# [docs:intro]"
+:end-before: "# [/docs:intro]"
+```
 
-class Guild(Model):
-    id: PrimaryKey[int]
-    prefix: str = "!"
-    xp: int = 0
-
-class Db(Database):
-    guilds = Table(Guild)
-
-db = await Db("sqlite://bot.db").connect(push=True)
-
-guild = await db.guilds.get_or_create(guild_id)
-await db.guilds.update(guild_id, prefix="?", xp=Guild.xp + 5)
-top = await db.guilds.where(Guild.xp >= 100).order_by(desc(Guild.xp)).limit(10)
+```{literalinclude} snippets/database_intro.py
+:language: python
+:start-after: "# [docs:intro-use]"
+:end-before: "# [/docs:intro-use]"
+:dedent:
 ```
 
 ## Connecting
@@ -41,17 +36,10 @@ Field types map to columns: `int`, `float`, `bool`, `str`, `bytes`, `datetime`, 
 str enums and `Literal`s. Lists, dicts and nested structs are stored as JSON. `X | None` makes a
 column optional.
 
-```python
-class Note(Model, unique=[("guild_id", "slug")]):
-    id: AutoId = 0              # assigned on create
-    guild_id: Indexed[int]
-    slug: str
-    body: str = ""
-
-class Member(Model, primary_key=("guild_id", "user_id")):
-    guild_id: int
-    user_id: int
-    name: Unique[str]
+```{literalinclude} snippets/database_models.py
+:language: python
+:start-after: "# [docs:models]"
+:end-before: "# [/docs:models]"
 ```
 
 The table name defaults to the class name in snake case; pass `table=` to choose it.
@@ -61,13 +49,11 @@ The table name defaults to the class name in snake case; pass `table=` to choose
 On the class, a field is a column. Compare it to build a condition and combine conditions with
 `&` and `|`:
 
-```python
-await db.members.where(Member.guild_id == g, (Member.xp > 100) | (Member.name == "ann"))
-await db.members.where(guild_id=g, name="ann")          # plain equality
-await db.members.where(is_in(Member.user_id, ids))
-await db.members.where(contains(Member.name, "mod", ignore_case=True))
-await db.members.where(Member.name.startswith("a"))
-await db.members.where(not_(is_none(Member.nick)))
+```{literalinclude} snippets/database_queries.py
+:language: python
+:start-after: "# [docs:reading]"
+:end-before: "# [/docs:reading]"
+:dedent:
 ```
 
 A query runs when awaited. It also has `.all()`, `.first()`, `.count()` and `.exists()`;
@@ -83,14 +69,11 @@ member whose `nick` is `None`. Ask for those with `is_none(Member.nick)`.
 
 ## Writing
 
-```python
-await db.members.create(Member(guild_id=g, user_id=u, name="ann"))   # UniqueViolation if taken
-await db.members.update((g, u), xp=Member.xp + 10)                    # RecordNotFound if missing
-await db.members.where(Member.guild_id == g).update(xp=0)             # returns the count
-await db.members.upsert(Member(guild_id=g, user_id=u, name="ann"), xp=Member.xp + 1)
-member.nick = "a"; await db.save(member)                              # writes every field
-await db.members.delete((g, u))                                       # True if it existed
-await db.members.where(Member.xp < 5).delete()
+```{literalinclude} snippets/database_queries.py
+:language: python
+:start-after: "# [docs:writing]"
+:end-before: "# [/docs:writing]"
+:dedent:
 ```
 
 `Member.xp + 5`, `- 5`, `* 2` and `/ 2` change the value in the database without reading it
@@ -98,17 +81,10 @@ first, so two updates at once both count.
 
 ## Relations
 
-```python
-class Guild(Model):
-    id: PrimaryKey[int]
-    members: list[Member] = has_many("guild_id")
-    settings: Settings | None = has_one("guild_id")
-
-class Member(Model, primary_key=("guild_id", "user_id")):
-    guild_id: int
-    user_id: int
-    guild: Guild | None = belongs_to("guild_id")
-    strikes: list[Strike] = has_many(("guild_id", "user_id"))
+```{literalinclude} snippets/database_queries.py
+:language: python
+:start-after: "# [docs:relations]"
+:end-before: "# [/docs:relations]"
 ```
 
 `has_many` and `has_one` name the other model's fields that hold this model's key. `belongs_to`
@@ -118,13 +94,11 @@ every model it links to.
 
 Load them with `include`:
 
-```python
-guilds = await db.guilds.include(Guild.settings, Guild.members)
-member = await db.members.where(guild_id=g, user_id=u).include(Member.guild).first()
-
-await db.guilds.include(
-    related(Guild.members, Member.xp >= 10, order_by=desc(Member.xp), limit=5, include=[Member.strikes])
-)
+```{literalinclude} snippets/database_queries.py
+:language: python
+:start-after: "# [docs:include]"
+:end-before: "# [/docs:include]"
+:dedent:
 ```
 
 Each included relation is one more query, however many records were loaded: the engine collects
@@ -134,10 +108,11 @@ their keys and reads the related records with `IN` in batches of 500. `limit` an
 
 ## Transactions
 
-```python
-async with db.transaction() as tx:
-    await tx.members.update((g, u), xp=Member.xp - 10)
-    await tx.members.update((g, other), xp=Member.xp + 10)
+```{literalinclude} snippets/database_queries.py
+:language: python
+:start-after: "# [docs:transaction]"
+:end-before: "# [/docs:transaction]"
+:dedent:
 ```
 
 The block commits when it ends and rolls back if it raises. On SQLite and Postgres this is a
