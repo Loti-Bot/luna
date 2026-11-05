@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import re
 import socket
 from typing import override
 
@@ -278,3 +279,21 @@ def test_posthog_flushes_periodically_and_on_close() -> None:
 
     asyncio.run(main())
     assert [e for batch in _batches(sink) for e, _ in batch] == ["periodic", "final"]
+
+
+@pytest.mark.xfail(
+    strict=True, reason="bug: names starting with a digit are emitted as-is, which breaks the whole scrape"
+)
+def test_prometheus_names_are_valid_even_when_they_start_with_a_digit() -> None:
+    sink = PrometheusSink()
+    sink.increment("5xx_errors", labels={"2nd": "x"})
+    valid_name = re.compile(r"[a-zA-Z_:][a-zA-Z0-9_:]*")
+    valid_label = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]*")
+    for line in sink.render().splitlines():
+        if line.startswith("#"):
+            continue
+        name, _, rest = line.partition(" ")[0].partition("{")
+        assert valid_name.fullmatch(name), name
+        for found in re.finditer(r'([^,{}=]+)="', rest):
+            label = found.group(1)
+            assert valid_label.fullmatch(label), label
