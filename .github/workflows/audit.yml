@@ -1,0 +1,64 @@
+name: Supply chain audit
+
+on:
+  push:
+    branches: [main]
+    paths: &dependency-paths
+      - ".github/workflows/audit.yml"
+      - "deny.toml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/*/Cargo.toml"
+      - "pyproject.toml"
+      - "uv.lock"
+  pull_request:
+    paths: *dependency-paths
+  # Advisories are published against versions already in the lockfiles, so check weekly even
+  # when nothing here changed.
+  schedule:
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  cargo-deny:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        # Advisories run on their own so a newly published one does not hide a license or source
+        # regression in the same run.
+        checks:
+          - advisories
+          - bans licenses sources
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The action's image bundles a fixed cargo-deny release, so pinning the action pins the
+      # tool too; a cargo-deny upgrade arrives as a Dependabot PR for this line.
+      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
+        with:
+          command: check ${{ matrix.checks }}
+
+  pip-audit:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.13.7"
+          enable-cache: false
+      # Audit the exact pins in uv.lock (every group, so dev tools count too) instead of a fresh
+      # resolve. The project itself is a local build and has no PyPI advisories to look up.
+      - name: Export locked requirements
+        run: uv export --frozen --all-groups --no-emit-project --format requirements.txt -o "$RUNNER_TEMP/requirements.txt"
+      - name: Audit
+        run: uvx pip-audit@2.10.1 --requirement "$RUNNER_TEMP/requirements.txt" --require-hashes --disable-pip --progress-spinner off
