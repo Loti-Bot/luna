@@ -87,9 +87,11 @@ def _include(model: type[Model], item: object) -> dict[str, object]:
 
 @final
 class Query[M: Model]:
-    """A lazy selection of records. Each method returns a new query; awaiting it runs it::
+    """A lazy selection of records. Each method returns a new query; awaiting it runs it.
 
-    top = await db.members.where(Member.guild_id == guild_id).order_by(desc(Member.xp)).limit(10)
+    ::
+
+        top = await db.members.where(Member.guild_id == guild_id).order_by(desc(Member.xp)).limit(10)
     """
 
     __slots__: tuple[str, ...] = ("_include", "_order", "_skip", "_table", "_take", "_where")
