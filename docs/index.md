@@ -18,6 +18,7 @@ limiting, cache, and snapshots run in Rust.
 quickstart
 database
 jishaku
+testing
 coverage
 ```
 
