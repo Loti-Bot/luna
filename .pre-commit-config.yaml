@@ -1,0 +1,29 @@
+# Fast checks on staged files. `just check` is still the full gate (types, tests, clippy).
+# Install once with `uvx pre-commit install`.
+exclude: ^docs/_discord-api-docs/   # mirrored verbatim from discord/discord-api-docs
+
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: check-merge-conflict
+      - id: check-toml
+      - id: check-yaml
+      - id: check-added-large-files
+      - id: end-of-file-fixer
+      - id: trailing-whitespace
+
+  # Local hooks use the ruff pinned in uv.lock, so pre-commit and `just lint` never disagree.
+  # --no-sync keeps a commit from rebuilding the native extension.
+  - repo: local
+    hooks:
+      - id: ruff-check
+        name: ruff check
+        entry: uv run --no-sync ruff check --fix --force-exclude
+        language: system
+        types_or: [python, pyi]
+      - id: ruff-format
+        name: ruff format
+        entry: uv run --no-sync ruff format --force-exclude
+        language: system
+        types_or: [python, pyi]
