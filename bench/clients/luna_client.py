@@ -6,9 +6,9 @@ import asyncio  # noqa: E402
 import sys  # noqa: E402
 from pathlib import Path  # noqa: E402
 
+import luna.runtime.bot as luna_bot  # noqa: E402
 from luna import Bot, CachePolicy, Context, Intents, Limit, RestConfig, ShardConfig  # noqa: E402
 from luna.events import MessageCreate, Ready  # noqa: E402
-import luna.runtime.bot as luna_bot  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).parent))
 from common import Run, args, rest_test, watchdog  # noqa: E402
@@ -86,7 +86,7 @@ def counts() -> dict[str, int]:
 
 async def main() -> None:
     run.done = asyncio.Event()
-    _ = asyncio.create_task(watchdog(run))
+    run.spawn(watchdog(run))
     await bot.prepare()
     await bot.connect()
     _ = await run.done.wait()
