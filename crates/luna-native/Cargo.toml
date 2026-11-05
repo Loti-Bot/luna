@@ -16,7 +16,7 @@ luna-core = { path = "../luna-core" }
 luna-db = { path = "../luna-db" }
 bytes.workspace = true
 parking_lot.workspace = true
-pyo3 = { version = "0.30", features = ["abi3-py312"] }
+pyo3 = { version = "0.30", features = ["abi3-py313"] }
 pyo3-async-runtimes = { version = "0.30", features = ["tokio-runtime"] }
 serde_json.workspace = true
 tokio.workspace = true
