@@ -20,6 +20,7 @@ classifiers = [
 ]
 
 [project.scripts]
+luna = "luna.cli:run"
 luna-supervisor = "luna.cluster.__main__:main"
 luna-node = "luna.cluster.node:main"
 

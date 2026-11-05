@@ -1,0 +1,45 @@
+"""$name: run with `uv run --env-file .env python bot.py`."""
+
+from __future__ import annotations
+
+import logging
+import os
+from typing import override
+
+from luna import Bot, Cog, Context, Intents
+from luna.commands import hybrid_command
+
+
+class General(Cog[Bot]):
+    def __init__(self, bot: Bot) -> None:
+        self.bot: Bot = bot
+
+    @hybrid_command(description="Check that the bot is alive")
+    async def ping(self, ctx: Context[Bot]) -> None:
+        _ = await ctx.send("Pong!")
+
+
+class $class_name(Bot):
+    @override
+    async def setup_hook(self) -> None:
+        await self.add_cog(General(self))
+
+
+def create_bot() -> Bot:
+    """Builds the bot without connecting. `luna commands diff` and `luna doctor --bot` call this."""
+    return $class_name(
+        os.environ["DISCORD_TOKEN"],
+        # Prefix commands read message text, which needs the privileged MESSAGE_CONTENT intent.
+        # Enable it in the Developer Portal (Bot > Privileged Gateway Intents) or drop it and the prefix.
+        intents=Intents.default() | Intents.MESSAGE_CONTENT,
+        prefix="!",
+    )
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO)
+    create_bot().run()
+
+
+if __name__ == "__main__":
+    main()
