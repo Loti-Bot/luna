@@ -108,3 +108,74 @@ def test_failed_reshard_does_not_start_cooldown() -> None:
         assert sup.calls == [(8, 1), (8, 1)]
 
     asyncio.run(main())
+
+
+def test_headroom_is_used_up_before_growing_again() -> None:
+    # 20 recommended with 25% headroom runs 25; small growth stays inside that room.
+    policy = AutoScalePolicy(headroom=0.25)
+    assert decide(policy, 25, 1, gateway(21)) is None
+    assert decide(policy, 25, 1, gateway(25)) is None
+    decision = decide(policy, 25, 1, gateway(26))
+    assert decision is not None
+    assert decision.shard_count == 33  # ceil(26 * 1.25)
+
+
+def test_small_drops_do_not_shrink() -> None:
+    policy = AutoScalePolicy(scale_down=True, scale_down_margin=0.25)
+    assert decide(policy, 10, 1, gateway(9)) is None
+    assert decide(policy, 10, 1, gateway(8)) is None  # exactly 20% down: under the margin
+    decision = decide(policy, 10, 1, gateway(7))
+    assert decision is not None
+    assert decision.shard_count == 7
+
+
+def flapping_scaler(
+    start: int, recommendations: list[int], policy: AutoScalePolicy
+) -> tuple[FakeSupervisor, AutoScaler]:
+    sup = FakeSupervisor(start, 1)
+    feed = iter(recommendations)
+
+    async def fetch() -> GatewayBot:
+        return gateway(next(feed))
+
+    return sup, AutoScaler(sup, fetch, policy)
+
+
+def test_flapping_recommendation_does_not_thrash() -> None:
+    async def main() -> None:
+        # Discord's number wobbles by a shard every check, as it does near a 1,000 guild line.
+        wobble = [10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10]
+        sup, scaler = flapping_scaler(10, wobble, AutoScalePolicy(headroom=0.2, scale_down=True, cooldown=0))
+        for _ in wobble:
+            _ = await scaler.check()
+        # One reshard up to 11 * 1.2 = 14, then the wobble stays inside the headroom.
+        assert sup.calls == [(14, 1)]
+
+    asyncio.run(main())
+
+
+def test_shrinking_needs_consecutive_agreement() -> None:
+    async def main() -> None:
+        policy = AutoScalePolicy(scale_down=True, cooldown=0, confirm_down=3)
+        # A dip that recovers before three checks agree never shrinks.
+        sup, scaler = flapping_scaler(16, [16, 8, 8, 16, 8, 8, 16], policy)
+        for _ in range(7):
+            _ = await scaler.check()
+        assert sup.calls == []
+
+        # A drop that holds shrinks once, on the third check in a row that calls for it.
+        sup, scaler = flapping_scaler(16, [16, 8, 8, 8, 8, 8], policy)
+        results = [await scaler.check() for _ in range(5)]
+        assert [r is not None for r in results] == [False, False, False, True, False]
+        assert sup.calls == [(8, 1)]
+
+    asyncio.run(main())
+
+
+def test_forced_check_skips_confirmation() -> None:
+    async def main() -> None:
+        sup, scaler = flapping_scaler(16, [8], AutoScalePolicy(scale_down=True, confirm_down=3))
+        assert await scaler.check(force=True) is not None
+        assert sup.calls == [(8, 1)]
+
+    asyncio.run(main())
