@@ -25,7 +25,7 @@ luna-supervisor = "luna.cluster.__main__:main"
 luna-node = "luna.cluster.node:main"
 
 [dependency-groups]
-dev = ["basedpyright>=1.31", "pytest>=8.4", "ruff>=0.13"]
+dev = ["basedpyright>=1.31", "pytest>=8.4", "pytest-cov>=6", "ruff>=0.13"]
 
 [tool.maturin]
 manifest-path = "crates/luna-native/Cargo.toml"
@@ -89,3 +89,17 @@ ignore = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+# `uv run pytest --cov` measures and enforces the floor. Plain `pytest` is left without
+# coverage so running a single file stays fast and does not trip the floor.
+[tool.coverage.run]
+source_pkgs = ["luna"]
+branch = true
+# Cluster tests run real worker processes; without this their code shows as unexecuted.
+patch = ["subprocess"]
+
+[tool.coverage.report]
+fail_under = 0
+show_missing = true
+skip_empty = true
+exclude_also = ["if TYPE_CHECKING:", "raise NotImplementedError"]
