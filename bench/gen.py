@@ -212,7 +212,7 @@ _msg_counter = 0
 
 
 def message(guild: Guild, content: str, rng: random.Random) -> dict[str, object]:
-    global _msg_counter
+    global _msg_counter  # noqa: PLW0603 - see build()
     _msg_counter += 1
     k = rng.randrange(len(guild.member_ids))
     uid = guild.member_ids[k]
@@ -257,14 +257,22 @@ def noise(guild: Guild, i: int, rng: random.Random) -> tuple[str, dict[str, obje
     ch = str(guild.channel_ids[rng.randrange(len(guild.channel_ids))])
     match i % 10:
         case 0 | 1 | 2 | 3:
-            return "TYPING_START", {"user_id": str(uid), "timestamp": 1762257600 + i, "channel_id": ch, "guild_id": str(guild.id), "member": member(uid, i, [])}
+            return "TYPING_START", {
+                "user_id": str(uid),
+                "timestamp": 1762257600 + i,
+                "channel_id": ch,
+                "guild_id": str(guild.id),
+                "member": member(uid, i, []),
+            }
         case 4 | 5 | 6:
             return "PRESENCE_UPDATE", {
                 "user": {"id": str(uid)},
                 "status": ("online", "idle", "dnd")[i % 3],
                 "guild_id": str(guild.id),
                 "client_status": {"desktop": "online"},
-                "activities": [{"name": "Some Game", "type": 0, "id": "ec0b28a579ecb4bd", "created_at": 1762257600000 + i}],
+                "activities": [
+                    {"name": "Some Game", "type": 0, "id": "ec0b28a579ecb4bd", "created_at": 1762257600000 + i}
+                ],
             }
         case _:
             return "MESSAGE_REACTION_ADD", {
@@ -283,7 +291,14 @@ def noise(guild: Guild, i: int, rng: random.Random) -> tuple[str, dict[str, obje
 def ready(shard: int, count: int, guilds: list[Guild]) -> dict[str, object]:
     return {
         "v": 10,
-        "user": {**user(BOT_ID, 0), "username": "bench", "bot": True, "verified": True, "mfa_enabled": False, "email": None},
+        "user": {
+            **user(BOT_ID, 0),
+            "username": "bench",
+            "bot": True,
+            "verified": True,
+            "mfa_enabled": False,
+            "email": None,
+        },
         "guilds": [{"id": str(g.id), "unavailable": True} for g in guilds],
         "session_id": f"benchsession{shard}",
         "resume_gateway_url": f"ws://127.0.0.1:{PORT}",
@@ -308,12 +323,21 @@ SCENARIOS: dict[str, dict[str, object]] = {
     "shards-16": {"shards": 16, "guilds": 3200, "members": 25, "channels": 10, "roles": 8, "stream": None},
     "messages": {"shards": 1, "guilds": 20, "members": 200, "channels": 10, "roles": 8, "stream": ("chat", 200_000)},
     "noise": {"shards": 1, "guilds": 20, "members": 200, "channels": 10, "roles": 8, "stream": ("noise", 200_000)},
-    "commands": {"shards": 1, "guilds": 20, "members": 200, "channels": 10, "roles": 8, "stream": ("commands", 100_000)},
+    "commands": {
+        "shards": 1, "guilds": 20, "members": 200, "channels": 10, "roles": 8, "stream": ("commands", 100_000)
+    },
     "mixed": {"shards": 1, "guilds": 20, "members": 200, "channels": 10, "roles": 8, "stream": ("mixed", 200_000)},
+    # run.py --quick: small enough that base and head both fit in one CI job, varied enough that a
+    # slowdown in message decoding, prefix commands or ignored events all move the numbers.
+    "quick": {"shards": 1, "guilds": 50, "members": 100, "channels": 10, "roles": 8, "stream": ("quick", 60_000)},
 }
 
 
 def build(name: str) -> None:
+    global _msg_counter  # noqa: PLW0603
+    # Message ids come from this counter; resetting it makes each scenario byte-identical no matter
+    # which scenarios were built before it in the same process.
+    _msg_counter = 0
     spec = SCENARIOS[name]
     shards = int(spec["shards"])  # pyright: ignore[reportArgumentType]
     guilds = [
@@ -342,6 +366,8 @@ def build(name: str) -> None:
                     s.dispatch("MESSAGE_CREATE", message(g, "!ping", rng))
                 elif kind == "mixed":
                     s.dispatch("MESSAGE_CREATE", message(g, "!ping" if i % 100 == 0 else CHAT[i % len(CHAT)], rng))
+                elif kind == "quick" and i % 4 != 0:
+                    s.dispatch("MESSAGE_CREATE", message(g, "!ping" if i % 50 == 1 else CHAT[i % len(CHAT)], rng))
                 else:
                     t, d = noise(g, i, rng)
                     s.dispatch(t, d)
@@ -356,6 +382,7 @@ def build(name: str) -> None:
         "channels": sum(len(g.channel_ids) for g in guilds),
         "roles": sum(len(g.role_ids) + 1 for g in guilds),
         "stream": spec["stream"],
+        "events": spec["stream"][1] if spec["stream"] else 0,  # pyright: ignore[reportIndexIssue]
         "bytes": sum((out / f"{i}.text.bin").stat().st_size for i in range(shards)),
         "zlib_bytes": sum((out / f"{i}.zlib.bin").stat().st_size for i in range(shards)),
         "channel_id": guilds[0].channel_ids[0],
