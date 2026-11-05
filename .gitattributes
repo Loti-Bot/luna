@@ -1,2 +1,5 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# Vendored upstream mirror of the Discord API docs, synced nightly by docs.yml.
+docs/_discord-api-docs/** linguist-vendored
