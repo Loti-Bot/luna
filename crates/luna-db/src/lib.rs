@@ -6,6 +6,7 @@
 //! do something natively, it either emulates it with the same semantics or refuses with
 //! [`DbError::Unsupported`]; it never silently does something different.
 
+mod casefold;
 mod client;
 mod error;
 mod eval;

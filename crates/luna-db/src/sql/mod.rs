@@ -11,6 +11,7 @@ use std::marker::PhantomData;
 
 use async_trait::async_trait;
 
+use crate::casefold;
 use crate::error::{DbError, Result};
 use crate::query::{Arith, Change, CmpOp, Direction, Filter, Find, TextOp};
 use crate::schema::{Kind, Model, Schema};
@@ -106,6 +107,9 @@ impl<'m> Builder<'m> {
             }
             Filter::Compare { field, op, value } => {
                 self.column(*field);
+                if !matches!(op, CmpOp::Eq | CmpOp::Ne) {
+                    self.collate(*field);
+                }
                 self.push(match op {
                     CmpOp::Eq => " = ",
                     CmpOp::Ne => " <> ",
@@ -142,45 +146,44 @@ impl<'m> Builder<'m> {
         }
     }
 
-    /// Postgres uses LIKE and ILIKE. SQLite's LIKE ignores ASCII case, so case-sensitive
-    /// matching uses GLOB there.
+    /// Case-sensitive matching is LIKE on Postgres and GLOB on SQLite, whose LIKE ignores ASCII
+    /// case. Ignoring case never relies on the server's case rules, which differ by backend and
+    /// locale: every character of the pattern becomes a class of its case variants (see
+    /// `casefold`), as a regular expression on Postgres and a GLOB on SQLite.
     fn text(&mut self, field: usize, op: TextOp, value: &str, insensitive: bool) {
-        if op == TextOp::Equals {
-            match self.dialect {
-                Dialect::Postgres => {
-                    self.push("lower(");
-                    self.column(field);
-                    self.push(") = lower(");
-                    self.param(Value::Text(value.to_owned()), Kind::Text);
-                    self.push(")");
-                }
-                Dialect::Sqlite => {
-                    self.column(field);
-                    self.push(" = ");
-                    self.param(Value::Text(value.to_owned()), Kind::Text);
-                    self.push(" COLLATE NOCASE");
-                }
-            }
-            return;
-        }
-        self.column(field);
-        let glob = self.dialect == Dialect::Sqlite && !insensitive;
-        let escaped = if glob { escape_glob(value) } else { escape_like(value) };
-        let wild = if glob { "*" } else { "%" };
-        let pattern = match op {
-            TextOp::Contains => format!("{wild}{escaped}{wild}"),
-            TextOp::StartsWith => format!("{escaped}{wild}"),
-            TextOp::EndsWith => format!("{wild}{escaped}"),
-            TextOp::Equals => unreachable!(),
+        let (start, end) = match op {
+            TextOp::Equals => (false, false),
+            TextOp::Contains => (true, true),
+            TextOp::StartsWith => (false, true),
+            TextOp::EndsWith => (true, false),
         };
-        self.push(match (glob, insensitive && self.dialect == Dialect::Postgres) {
-            (true, _) => " GLOB ",
-            (false, true) => " ILIKE ",
-            (false, false) => " LIKE ",
-        });
+        self.column(field);
+        let pattern = match (self.dialect, insensitive) {
+            (Dialect::Postgres, true) => {
+                self.push(" ~ ");
+                format!("{}{}{}", if start { "" } else { "^" }, regex_classes(value), if end { "" } else { "$" })
+            }
+            (Dialect::Postgres, false) => {
+                self.push(" LIKE ");
+                format!("{}{}{}", if start { "%" } else { "" }, escape_like(value), if end { "%" } else { "" })
+            }
+            (Dialect::Sqlite, _) => {
+                self.push(" GLOB ");
+                let body = if insensitive { glob_classes(value) } else { escape_glob(value) };
+                format!("{}{body}{}", if start { "*" } else { "" }, if end { "*" } else { "" })
+            }
+        };
         self.param(Value::Text(pattern), Kind::Text);
-        if !glob {
+        if self.dialect == Dialect::Postgres && !insensitive {
             self.push(" ESCAPE '\\'");
+        }
+    }
+
+    /// Postgres orders and compares text by the database's locale unless told otherwise; the
+    /// `C` collation is code point order, which every other backend uses.
+    fn collate(&mut self, field: usize) {
+        if self.dialect == Dialect::Postgres && self.model.fields[field].kind == Kind::Text {
+            self.push(" COLLATE \"C\"");
         }
     }
 
@@ -191,6 +194,7 @@ impl<'m> Builder<'m> {
                 self.push(", ");
             }
             self.column(field);
+            self.collate(field);
             // Nulls sort as the largest value everywhere, which is Postgres's default.
             self.push(if dir == Direction::Asc { " ASC NULLS LAST" } else { " DESC NULLS FIRST" });
         }
@@ -207,23 +211,52 @@ impl<'m> Builder<'m> {
             let kind = self.model.fields[field].kind;
             match change {
                 Change::Set(_, v) => self.param(v.clone(), kind),
-                Change::Arith(_, op, v) => {
-                    if qualify {
-                        let t = self.table();
-                        self.push(&t);
-                        self.push(".");
+                Change::Arith(_, op, v) if self.dialect == Dialect::Sqlite => {
+                    // SQLite turns an integer overflow into a float and lets a float reach
+                    // infinity; Postgres and the other backends fail instead. abs() of the
+                    // smallest integer is SQLite's only way to raise an error from an
+                    // expression. It reads the column so it is not evaluated up front.
+                    let col = self.column_ref(field, qualify);
+                    self.push("CASE WHEN ");
+                    if kind == Kind::Int {
+                        self.push("typeof(");
+                        self.arith(field, *op, v, qualify);
+                        self.push(") IN ('integer', 'null')");
+                    } else {
+                        self.push(&format!("{col} IS NULL OR abs("));
+                        self.arith(field, *op, v, qualify);
+                        self.push(") <= 1.7976931348623157e308");
                     }
-                    self.column(field);
-                    self.push(match op {
-                        Arith::Increment => " + ",
-                        Arith::Decrement => " - ",
-                        Arith::Multiply => " * ",
-                        Arith::Divide => " / ",
-                    });
-                    self.param(v.clone(), kind);
+                    self.push(" THEN ");
+                    self.arith(field, *op, v, qualify);
+                    self.push(&format!(" ELSE abs(({col} IS NOT NULL) - 9223372036854775807 - 2) END"));
                 }
+                Change::Arith(_, op, v) => self.arith(field, *op, v, qualify),
             }
         }
+    }
+
+    /// The column, prefixed with the table where an upsert's `excluded` row is also in scope.
+    fn column_ref(&self, field: usize, qualify: bool) -> String {
+        let col = quote(&self.model.fields[field].column);
+        if qualify { format!("{}.{col}", self.table()) } else { col }
+    }
+
+    fn arith(&mut self, field: usize, op: Arith, operand: &Value, qualify: bool) {
+        let kind = self.model.fields[field].kind;
+        let col = self.column_ref(field, qualify);
+        // `+ 0` turns a negative zero into zero: SQLite cannot store one, so none is stored.
+        let float = kind == Kind::Float;
+        self.push(if float { "(" } else { "" });
+        self.push(&col);
+        self.push(match op {
+            Arith::Increment => " + ",
+            Arith::Decrement => " - ",
+            Arith::Multiply => " * ",
+            Arith::Divide => " / ",
+        });
+        self.param(operand.clone(), kind);
+        self.push(if float { ") + 0" } else { "" });
     }
 
     fn returning(&mut self) {
@@ -270,6 +303,50 @@ fn escape_glob(s: &str) -> String {
             out.push(']');
         } else {
             out.push(c);
+        }
+    }
+    out
+}
+
+/// `s` as a GLOB in which each character also matches its other cases.
+fn glob_classes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 4);
+    for c in s.chars() {
+        match casefold::variants(c).as_slice() {
+            [single] => out.push_str(&escape_glob(&single.to_string())),
+            // Case variants are letters and signs, never `]`, `^` or `-`, so no escaping inside.
+            many => {
+                out.push('[');
+                out.extend(many);
+                out.push(']');
+            }
+        }
+    }
+    out
+}
+
+/// `s` as a Postgres regular expression in which each character also matches its other cases.
+fn regex_classes(s: &str) -> String {
+    // A backslash before ASCII punctuation is that character; letters, digits and anything
+    // outside ASCII are never special and are left alone, since `\` before some of them is an
+    // escape such as `\d`.
+    let literal = |out: &mut String, c: char| {
+        if c.is_ascii() && !c.is_ascii_alphanumeric() {
+            out.push('\\');
+        }
+        out.push(c);
+    };
+    let mut out = String::with_capacity(s.len() * 4);
+    for c in s.chars() {
+        match casefold::variants(c).as_slice() {
+            [single] => literal(&mut out, *single),
+            many => {
+                out.push('[');
+                for &v in many {
+                    literal(&mut out, v);
+                }
+                out.push(']');
+            }
         }
     }
     out
@@ -434,6 +511,10 @@ fn literal(d: Dialect, value: &Value) -> Option<String> {
 fn column_def(d: Dialect, model: &Model, field: usize, inline_pk: bool) -> String {
     let f = &model.fields[field];
     let mut def = format!("{} {}", quote(&f.column), type_name(d, f.kind));
+    if d == Dialect::Postgres && f.kind == Kind::Text {
+        // Queries already ask for this collation; declaring it lets an index serve them.
+        def.push_str(" COLLATE \"C\"");
+    }
     if f.auto {
         match d {
             Dialect::Postgres => def.push_str(" GENERATED BY DEFAULT AS IDENTITY"),
@@ -473,7 +554,12 @@ pub trait Driver: Send + Sync + 'static {
 
     async fn fetch(conn: &mut <Self::Db as sqlx::Database>::Connection, stmt: &Stmt, model: &Model) -> Result<Vec<Row>>;
 
-    async fn execute(conn: &mut <Self::Db as sqlx::Database>::Connection, stmt: &Stmt) -> Result<u64>;
+    /// Returns the driver's error, so a caller that knows the model can map it with
+    /// [`Self::map_error`].
+    async fn execute(conn: &mut <Self::Db as sqlx::Database>::Connection, stmt: &Stmt) -> Result<u64, sqlx::Error>;
+
+    /// Runs fixed SQL without parameters; may hold several statements.
+    async fn raw(conn: &mut <Self::Db as sqlx::Database>::Connection, sql: &'static str) -> Result<()>;
 
     async fn fetch_count(conn: &mut <Self::Db as sqlx::Database>::Connection, stmt: &Stmt) -> Result<u64>;
 
@@ -491,10 +577,14 @@ pub trait Driver: Send + Sync + 'static {
     fn indexes_sql() -> &'static str;
 
     fn map_error(model: &Model, err: sqlx::Error) -> DbError {
-        if let sqlx::Error::Database(db) = &err
-            && db.is_unique_violation()
-        {
-            return unique_violation(model, db.constraint(), db.message());
+        if let sqlx::Error::Database(db) = &err {
+            if db.is_unique_violation() {
+                return unique_violation(model, db.constraint(), db.message());
+            }
+            // Postgres's numeric_value_out_of_range, and SQLite's from the guard in `assignments`.
+            if db.code().as_deref() == Some("22003") || db.message() == "integer overflow" {
+                return DbError::query(format!("{}: an arithmetic update does not fit in a 64-bit number", model.name));
+            }
         }
         err.into()
     }
@@ -541,7 +631,7 @@ async fn update_on<D: Driver>(conn: &mut Conn<D>, model: &Model, filter: &Filter
         let rows = D::fetch(conn, &stmt, model).await?;
         Ok(Affected { count: rows.len() as u64, rows })
     } else {
-        Ok(Affected { count: D::execute(conn, &stmt).await?, rows: Vec::new() })
+        Ok(Affected { count: D::execute(conn, &stmt).await.map_err(|e| D::map_error(model, e))?, rows: Vec::new() })
     }
 }
 
@@ -551,7 +641,7 @@ async fn delete_on<D: Driver>(conn: &mut Conn<D>, model: &Model, filter: &Filter
         let rows = D::fetch(conn, &stmt, model).await?;
         Ok(Affected { count: rows.len() as u64, rows })
     } else {
-        Ok(Affected { count: D::execute(conn, &stmt).await?, rows: Vec::new() })
+        Ok(Affected { count: D::execute(conn, &stmt).await.map_err(|e| D::map_error(model, e))?, rows: Vec::new() })
     }
 }
 
@@ -606,7 +696,7 @@ async fn push_on<D: Driver>(conn: &mut Conn<D>, schema: &Schema) -> Result<Vec<S
                 quote(&model.table),
                 cols.join(", ")
             );
-            D::execute(conn, &Stmt { sql, params: Vec::new() }).await.map_err(|e| match e {
+            D::execute(conn, &Stmt { sql, params: Vec::new() }).await.map_err(|e| match D::map_error(model, e) {
                 DbError::UniqueViolation { .. } => DbError::schema(format!("{name}: existing rows already break this unique constraint")),
                 other => other,
             })?;
@@ -685,7 +775,8 @@ impl<D: Driver> Store for SqlStore<D> {
     }
 
     async fn begin(&self) -> Result<Box<dyn Transaction>> {
-        Ok(Box::new(SqlTransaction::<D> { tx: tokio::sync::Mutex::new(Some(D::begin(&self.pool).await?)) }))
+        let tx = D::begin(&self.pool).await?;
+        Ok(Box::new(SqlTransaction::<D> { state: tokio::sync::Mutex::new(Some(TxState { tx, savepoint: false })) }))
     }
 
     async fn close(&self) {
@@ -694,7 +785,13 @@ impl<D: Driver> Store for SqlStore<D> {
 }
 
 pub struct SqlTransaction<D: Driver> {
-    tx: tokio::sync::Mutex<Option<sqlx::Transaction<'static, D::Db>>>,
+    state: tokio::sync::Mutex<Option<TxState<D>>>,
+}
+
+struct TxState<D: Driver> {
+    tx: sqlx::Transaction<'static, D::Db>,
+    /// Whether `luna_request` exists, so the next request releases it before setting a new one.
+    savepoint: bool,
 }
 
 impl<D: Driver> std::fmt::Debug for SqlTransaction<D> {
@@ -703,11 +800,26 @@ impl<D: Driver> std::fmt::Debug for SqlTransaction<D> {
     }
 }
 
+/// Each request inside a transaction runs under a savepoint, so a failed one undoes only its
+/// own writes and the transaction stays usable. Without it a failed statement aborts the whole
+/// Postgres transaction, while SQLite and memory carry on; and a `create_many` split into
+/// several statements could leave its first rows behind. Releasing the previous savepoint in
+/// the same round trip keeps the cost at one extra round trip per request.
 macro_rules! in_tx {
     ($self:ident, $conn:ident => $body:expr) => {{
-        let mut guard = $self.tx.lock().await;
-        let $conn: &mut Conn<D> = &mut *guard.as_mut().ok_or(DbError::TransactionClosed)?;
-        $body
+        let mut guard = $self.state.lock().await;
+        let state = guard.as_mut().ok_or(DbError::TransactionClosed)?;
+        let open = if state.savepoint { "RELEASE SAVEPOINT luna_request; SAVEPOINT luna_request" } else { "SAVEPOINT luna_request" };
+        D::raw(&mut *state.tx, open).await?;
+        state.savepoint = true;
+        let $conn: &mut Conn<D> = &mut *state.tx;
+        let result = $body;
+        if result.is_err() {
+            // The request's own error is the one worth reporting; if this fails as well, the
+            // connection is gone and the next request says so.
+            let _ = D::raw($conn, "ROLLBACK TO SAVEPOINT luna_request").await;
+        }
+        result
     }};
 }
 
@@ -741,13 +853,13 @@ impl<D: Driver> Executor for SqlTransaction<D> {
 #[async_trait]
 impl<D: Driver> Transaction for SqlTransaction<D> {
     async fn commit(&self) -> Result<()> {
-        let tx = self.tx.lock().await.take().ok_or(DbError::TransactionClosed)?;
-        Ok(tx.commit().await?)
+        let state = self.state.lock().await.take().ok_or(DbError::TransactionClosed)?;
+        Ok(state.tx.commit().await?)
     }
 
     async fn rollback(&self) -> Result<()> {
-        let tx = self.tx.lock().await.take().ok_or(DbError::TransactionClosed)?;
-        Ok(tx.rollback().await?)
+        let state = self.state.lock().await.take().ok_or(DbError::TransactionClosed)?;
+        Ok(state.tx.rollback().await?)
     }
 }
 
@@ -774,17 +886,29 @@ mod tests {
         let s = schema();
         let m = s.model("Warn").unwrap();
         let find = Find {
-            filter: Filter::parse(m, Some(&json!({"guild_id": 1, "reason": {"contains": "50%", "mode": "insensitive"}}))).unwrap(),
-            order: Find::parse_order(m, Some(&json!({"case": "desc"}))).unwrap(),
+            filter: Filter::parse(m, Some(&json!({"guild_id": 1, "reason": {"contains": "Ab 5%", "mode": "insensitive"}}))).unwrap(),
+            order: Find::parse_order(m, Some(&json!({"case": "desc", "reason": "asc"}))).unwrap(),
             skip: 5,
             take: Some(10),
         };
         let stmt = select(Dialect::Postgres, m, &find);
         assert_eq!(
             stmt.sql,
-            r#"SELECT "id", "guild_id", "case", "user_id", "reason" FROM "warns" WHERE ("guild_id" = $1 AND "reason" ILIKE $2 ESCAPE '\') ORDER BY "case" DESC NULLS FIRST, "id" ASC NULLS LAST LIMIT 10 OFFSET 5"#
+            r#"SELECT "id", "guild_id", "case", "user_id", "reason" FROM "warns" WHERE ("guild_id" = $1 AND "reason" ~ $2) ORDER BY "case" DESC NULLS FIRST, "reason" COLLATE "C" ASC NULLS LAST, "id" ASC NULLS LAST LIMIT 10 OFFSET 5"#
         );
-        assert_eq!(stmt.params[1].0, Value::Text("%50\\%%".into()));
+        assert_eq!(stmt.params[1].0, Value::Text(r"[Aa][Bb]\ 5\%".into()));
+    }
+
+    #[test]
+    fn postgres_like_escapes_wildcards() {
+        let s = schema();
+        let m = s.model("Warn").unwrap();
+        let f = Filter::parse(m, Some(&json!({"reason": {"starts_with": r"50%_\"}, "case": {"gt": 1}}))).unwrap();
+        let stmt = count(Dialect::Postgres, m, &f);
+        assert_eq!(stmt.sql, r#"SELECT COUNT(*) FROM "warns" WHERE ("case" > $1 AND "reason" LIKE $2 ESCAPE '\')"#);
+        assert_eq!(stmt.params[1].0, Value::Text(r"50\%\_\\%".into()));
+        let f = Filter::parse(m, Some(&json!({"reason": {"lt": "b"}}))).unwrap();
+        assert_eq!(count(Dialect::Postgres, m, &f).sql, r#"SELECT COUNT(*) FROM "warns" WHERE "reason" COLLATE "C" < $1"#);
     }
 
     #[test]
@@ -796,10 +920,10 @@ mod tests {
         )
         .unwrap();
         let m = s.model("Note").unwrap();
-        for d in [Dialect::Postgres, Dialect::Sqlite] {
+        for (d, body) in [(Dialect::Postgres, r#""body" TEXT COLLATE "C" NOT NULL DEFAULT ''"#), (Dialect::Sqlite, r#""body" TEXT NOT NULL DEFAULT ''"#)] {
             let sql = create_table(d, m);
             assert!(!sql.contains("DEFAULT 0"), "{sql}");
-            assert!(sql.contains(r#""body" TEXT NOT NULL DEFAULT ''"#), "{sql}");
+            assert!(sql.contains(body), "{sql}");
         }
     }
 
@@ -815,12 +939,32 @@ mod tests {
     }
 
     #[test]
-    fn insensitive_equality_lowers_both_sides_on_postgres() {
+    fn insensitive_matching_spells_out_case_variants() {
         let s = schema();
         let m = s.model("Warn").unwrap();
-        let f = Filter::parse(m, Some(&json!({"reason": {"equals": "Spam", "mode": "insensitive"}}))).unwrap();
-        let stmt = count(Dialect::Postgres, m, &f);
-        assert_eq!(stmt.sql, r#"SELECT COUNT(*) FROM "warns" WHERE lower("reason") = lower($1)"#);
+        let f = Filter::parse(m, Some(&json!({"reason": {"equals": "Spé*", "mode": "insensitive"}}))).unwrap();
+        let pg = count(Dialect::Postgres, m, &f);
+        assert_eq!(pg.sql, r#"SELECT COUNT(*) FROM "warns" WHERE "reason" ~ $1"#);
+        // The long s folds to s, as in Unicode case folding.
+        assert_eq!(pg.params[0].0, Value::Text(r"^[Ssſ][Pp][Éé]\*$".into()));
+        let lite = count(Dialect::Sqlite, m, &f);
+        assert_eq!(lite.sql, r#"SELECT COUNT(*) FROM "warns" WHERE "reason" GLOB ?"#);
+        assert_eq!(lite.params[0].0, Value::Text("[Ssſ][Pp][Éé][*]".into()));
+    }
+
+    #[test]
+    fn sqlite_arithmetic_fails_instead_of_overflowing_into_a_float() {
+        let s = schema();
+        let m = s.model("Warn").unwrap();
+        let changes = Change::parse(m, &json!({"user_id": {"increment": 1}})).unwrap();
+        let stmt = update(Dialect::Sqlite, m, &Filter::All, &changes, Output::Count);
+        assert_eq!(
+            stmt.sql,
+            r#"UPDATE "warns" SET "user_id" = CASE WHEN typeof("user_id" + ?) IN ('integer', 'null') THEN "user_id" + ? ELSE abs(("user_id" IS NOT NULL) - 9223372036854775807 - 2) END"#
+        );
+        assert_eq!(stmt.params.len(), 2);
+        let pg = update(Dialect::Postgres, m, &Filter::All, &changes, Output::Count);
+        assert_eq!(pg.sql, r#"UPDATE "warns" SET "user_id" = "user_id" + $1"#);
     }
 
     #[test]
@@ -829,10 +973,10 @@ mod tests {
         let m = s.model("Warn").unwrap();
         let row = vec![Value::Null, Value::Int(1), Value::Int(7), Value::Int(9), Value::Null];
         let changes = Change::parse(m, &json!({"user_id": {"increment": 1}})).unwrap();
-        let stmt = upsert(Dialect::Sqlite, m, 1, &row, &changes);
+        let stmt = upsert(Dialect::Postgres, m, 1, &row, &changes);
         assert_eq!(
             stmt.sql,
-            r#"INSERT INTO "warns" ("guild_id", "case", "user_id", "reason") VALUES (?, ?, ?, ?) ON CONFLICT ("guild_id", "case") DO UPDATE SET "user_id" = "warns"."user_id" + ? RETURNING "id", "guild_id", "case", "user_id", "reason""#
+            r#"INSERT INTO "warns" ("guild_id", "case", "user_id", "reason") VALUES ($1, $2, $3, $4) ON CONFLICT ("guild_id", "case") DO UPDATE SET "user_id" = "warns"."user_id" + $5 RETURNING "id", "guild_id", "case", "user_id", "reason""#
         );
     }
 
