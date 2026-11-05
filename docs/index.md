@@ -7,6 +7,7 @@ limiting, cache, and snapshots run in Rust.
 
 - [Quickstart](quickstart.md): install Luna and start a bot.
 - [Database](database.md): models, queries and relations over SQLite, Postgres, Scylla or JSON.
+- [Logging, errors and metrics](observability.md): see what the Rust core is doing, and what each exception carries.
 - [Jishaku](jishaku.md): the owner-only `jsk` debugging commands, and how to toggle them.
 - [Discord API coverage](coverage.md): compare typed REST wrappers with the documented HTTP API.
 - [Discord API reference mirror](https://github.com/discord/discord-api-docs): the source snapshot used
@@ -17,6 +18,7 @@ limiting, cache, and snapshots run in Rust.
 
 quickstart
 database
+observability
 jishaku
 coverage
 ```
