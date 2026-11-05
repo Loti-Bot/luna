@@ -1,0 +1,73 @@
+# cargo-deny policy for the Luna workspace. Run with `cargo deny check`.
+# The audit workflow runs every section on each change to a manifest or the lockfile and weekly,
+# so a newly published advisory fails CI even when the lockfile has not changed.
+
+[graph]
+# Check every feature combination users can enable, not only the defaults, so the optional
+# redis, voice and database backends are audited too.
+all-features = true
+
+[advisories]
+# Vulnerabilities always fail. Unmaintained and unsound notices fail only for crates we depend
+# on directly ("workspace"), since a transitive one can only be fixed upstream.
+unmaintained = "workspace"
+unsound = "workspace"
+yanked = "deny"
+# Each entry is reachable only through songbird 0.6.1 (the default voice feature), which is the
+# latest release and pins these versions. Remove an entry once songbird moves past it; cargo-deny
+# warns about an ignore that no longer matches anything.
+ignore = [
+    # crypto-bigint 0.5 timing side channels, via elliptic-curve 0.13 in DAVE's MLS (davey).
+    # Needs a local observer of the voice process; fixed only in crypto-bigint 0.7.
+    { id = "RUSTSEC-2026-0387", reason = "pinned by songbird -> davey -> elliptic-curve 0.13" },
+    # libcrux-secrets swap/select on aarch64 only, via hpke-rs 0.6 in davey.
+    { id = "RUSTSEC-2026-0212", reason = "pinned by songbird -> davey -> hpke-rs 0.6" },
+    # libcrux-sha3 incremental SHAKE squeeze and AVX2 SHAKE-256 panic, via hpke-rs 0.6 in davey.
+    { id = "RUSTSEC-2026-0207", reason = "pinned by songbird -> davey -> hpke-rs 0.6" },
+    { id = "RUSTSEC-2026-0208", reason = "pinned by songbird -> davey -> hpke-rs 0.6" },
+    # ringbuf double free only when an element's Drop panics; songbird's only ring buffer holds
+    # bytes, which have no Drop.
+    { id = "RUSTSEC-2026-0293", reason = "pinned by songbird 0.6; elements have no Drop" },
+]
+
+[licenses]
+# Everything here is compatible with shipping the combined work under MIT: permissive licenses,
+# plus MPL-2.0 which is file-level copyleft and only obliges us to publish changes to MPL files.
+allow = [
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "MPL-2.0",
+]
+confidence-threshold = 0.9
+
+[bans]
+# Two copies of the same crate cost compile time and binary size. Warn rather than fail, since
+# most duplicates come from upstream crates moving at different speeds.
+multiple-versions = "warn"
+wildcards = "deny"
+# Workspace path dependencies have no version requirement; allow them without allowing "*" from
+# the registry.
+allow-wildcard-paths = true
+highlight = "all"
+deny = [
+    # TLS goes through rustls everywhere; a native-tls or OpenSSL dependency would mean a second
+    # TLS stack and a system library requirement on every platform we ship wheels for.
+    { crate = "openssl-sys", reason = "TLS is rustls only" },
+    { crate = "native-tls", reason = "TLS is rustls only" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
