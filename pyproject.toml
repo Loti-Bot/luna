@@ -88,7 +88,8 @@ branch = true
 patch = ["subprocess"]
 
 [tool.coverage.report]
-fail_under = 0
+# Measured 84.97% (branch) when set; raise it as coverage grows, never lower it.
+fail_under = 84
 show_missing = true
 skip_empty = true
 exclude_also = ["if TYPE_CHECKING:", "raise NotImplementedError"]
