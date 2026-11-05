@@ -85,9 +85,15 @@ impl Driver for Pg {
         rows.iter().map(|r| decode(model, r)).collect()
     }
 
-    async fn execute(conn: &mut PgConnection, stmt: &Stmt) -> Result<u64> {
-        let done = sqlx::query_with(AssertSqlSafe(stmt.sql.as_str()), arguments(stmt)?).execute(conn).await?;
+    async fn execute(conn: &mut PgConnection, stmt: &Stmt) -> Result<u64, sqlx::Error> {
+        let args = arguments(stmt).map_err(|e| sqlx::Error::Encode(e.to_string().into()))?;
+        let done = sqlx::query_with(AssertSqlSafe(stmt.sql.as_str()), args).execute(conn).await?;
         Ok(done.rows_affected())
+    }
+
+    async fn raw(conn: &mut PgConnection, sql: &'static str) -> Result<()> {
+        sqlx::raw_sql(sql).execute(conn).await?;
+        Ok(())
     }
 
     async fn fetch_count(conn: &mut PgConnection, stmt: &Stmt) -> Result<u64> {
