@@ -6,6 +6,10 @@ build:
 sphinx:
   configuration: docs/conf.py
   builder: html
+  # Same as the local check: a broken reference or docstring fails the build.
+  fail_on_warning: true
 python:
   install:
+    # luna itself is not installed: docs/conf.py imports it from python/ and stands in for the
+    # compiled luna._native with its .pyi stub, so no Rust toolchain is needed here.
     - requirements: docs/requirements.txt
