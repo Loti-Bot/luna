@@ -81,6 +81,11 @@ fields, or `get(slug="rules")` for a unique field. It returns `None` when there 
 Conditions follow SQL's rules for `None` on every backend: `Member.nick != "a"` does not match a
 member whose `nick` is `None`. Ask for those with `is_none(Member.nick)`.
 
+Text sorts and compares by code point (`"Zoë" < "ann" < "Émile"`), whatever the database's
+locale. `ignore_case=True` matches characters that are the same letter in another case,
+including outside ASCII (`É` and `é`, `Σ`, `σ` and `ς`), but never changes the length of the
+text, so `ß` does not match `ss`. `%`, `_`, `*` and `?` in a pattern are plain characters.
+
 ## Writing
 
 ```python
@@ -94,7 +99,13 @@ await db.members.where(Member.xp < 5).delete()
 ```
 
 `Member.xp + 5`, `- 5`, `* 2` and `/ 2` change the value in the database without reading it
-first, so two updates at once both count.
+first, so two updates at once both count. A result that does not fit in a 64-bit integer or float
+raises `QueryError` and changes nothing; integer division rounds toward zero.
+
+Values are checked the same way on every backend before they are stored: `int` fields hold
+64-bit signed integers (every Discord snowflake fits), `datetime`s keep microseconds and are
+stored in UTC, `str` and JSON values cannot contain the NUL character `\x00`, and a float `-0.0`
+is stored as `0.0`.
 
 ## Relations
 
@@ -140,8 +151,9 @@ async with db.transaction() as tx:
     await tx.members.update((g, other), xp=Member.xp + 10)
 ```
 
-The block commits when it ends and rolls back if it raises. On SQLite and Postgres this is a
-database transaction. On JSON and memory, the commit raises `TransactionConflict` if another
+The block commits when it ends and rolls back if it raises. Each call inside it is all or
+nothing, and one that raises (a `UniqueViolation` you catch, say) leaves the transaction usable.
+On SQLite and Postgres this is a database transaction. On JSON and memory, the commit raises `TransactionConflict` if another
 write changed one of the tables the transaction used; running it again is safe. Scylla has no
 transactions and raises `UnsupportedOperation`.
 
@@ -151,10 +163,34 @@ transactions and raises `UnsupportedOperation`.
   any other condition reads the table and filters in the engine. Make the field you query by the
   partition key (`partition_key=` on the class) or index it. Writes are lightweight transactions,
   so `create` still fails on a taken key and `Member.xp + 1` is still atomic. Unique constraints
-  besides the primary key and `AutoId` are refused. Timestamps keep millisecond precision.
+  besides the primary key and `AutoId` are refused. Timestamps keep millisecond precision: they
+  are cut to milliseconds when written and in conditions, so a record is found again by the
+  value it was written with. A keyspace Luna creates has tablets turned off, since Scylla 6
+  does not run lightweight transactions on tablets; a keyspace you create yourself needs
+  `AND tablets = {'enabled': false}`. `update_many` on several records is not all or nothing.
 - **Postgres** sequences can skip ids after a failed insert; ids are never reused.
-- **SQLite** and **memory** compare `ignore_case` text with ASCII and Unicode case rules
-  respectively.
+
+## Testing against every backend
+
+`crates/luna-db/tests/conformance.rs` sends the same requests to every backend and expects the
+same answers, and `tests/test_database.py` does the same through the Python API. Memory, JSON
+and SQLite always run. Postgres and Scylla run when `LUNA_TEST_POSTGRES` and
+`LUNA_TEST_SCYLLA` name a server; `crates/luna-db/compose.yaml` starts both:
+
+```sh
+docker compose -f crates/luna-db/compose.yaml up -d --wait
+export LUNA_TEST_POSTGRES=postgres://luna:luna@127.0.0.1:54320/luna
+export LUNA_TEST_SCYLLA=scylla://127.0.0.1:59042/luna_test
+cargo test -p luna-db --test conformance
+uv run pytest tests/test_database.py
+docker compose -f crates/luna-db/compose.yaml down
+```
+
+The Postgres server runs with an `en_US.UTF-8` locale and a non-UTC time zone, so code that
+depends on either fails here first. The Rust suite gives its tables a unique prefix; the Python
+tests empty their own `py_*` tables first, so point them at a database you can spare.
+Without the variables the two backends are skipped; with `LUNA_REQUIRE_SERVERS=1`, as in the
+`Database backends` workflow, a missing server fails the run instead.
 
 ## Errors
 
