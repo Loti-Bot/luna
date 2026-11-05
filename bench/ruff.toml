@@ -1,0 +1,11 @@
+# The benchmark harness is a set of command-line scripts, not part of the luna package.
+extend = "../pyproject.toml"
+
+[lint]
+extend-ignore = [
+    "INP001",  # scripts run by path, not a package
+    "T201",    # printing is how these scripts report
+    "S603",    # subprocess runs our own interpreters and bun with arguments we build
+    "S607",    # bun is found on PATH on purpose: CI and local installs put it in different places
+    "S311",    # random builds deterministic fixtures, nothing secret
+]
