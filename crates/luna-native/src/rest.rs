@@ -17,6 +17,8 @@ pub struct RestResponse {
     body: Bytes,
     #[pyo3(get)]
     retry_after: Option<f64>,
+    #[pyo3(get)]
+    request_id: Option<String>,
 }
 
 #[pymethods]
@@ -152,10 +154,16 @@ impl RestClient {
         for (name, value) in &headers {
             req = req.with_header(name, value).map_err(errors::rest)?;
         }
+        let route_key = req.route.route_key();
         let client = Arc::clone(&self.inner);
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let r = client.execute(req).await.map_err(errors::rest)?;
-            Ok(RestResponse { status: r.status, body: r.body, retry_after: r.retry_after.map(|d| d.as_secs_f64()) })
+            let r = client.execute(req).await.map_err(|e| errors::rest_on(e, &route_key))?;
+            Ok(RestResponse {
+                status: r.status,
+                body: r.body,
+                retry_after: r.retry_after.map(|d| d.as_secs_f64()),
+                request_id: r.request_id,
+            })
         })
     }
 
