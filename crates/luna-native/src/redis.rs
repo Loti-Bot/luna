@@ -29,10 +29,19 @@ impl RedisStore {
     }
 
     #[pyo3(signature = (name, value, ttl = None))]
-    fn put_bytes<'py>(&self, py: Python<'py>, name: String, value: Vec<u8>, ttl: Option<f64>) -> PyResult<Bound<'py, PyAny>> {
+    fn put_bytes<'py>(
+        &self,
+        py: Python<'py>,
+        name: String,
+        value: Vec<u8>,
+        ttl: Option<f64>,
+    ) -> PyResult<Bound<'py, PyAny>> {
         let store = self.inner.clone();
         let ttl = ttl.filter(|t| t.is_finite() && *t > 0.0).map(Duration::from_secs_f64);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move { store.put_bytes(&name, &value, ttl).await.map_err(err) })
+        pyo3_async_runtimes::tokio::future_into_py(
+            py,
+            async move { store.put_bytes(&name, &value, ttl).await.map_err(err) },
+        )
     }
 
     fn get_bytes<'py>(&self, py: Python<'py>, name: String) -> PyResult<Bound<'py, PyAny>> {
@@ -54,7 +63,12 @@ impl RedisStore {
         pyo3_async_runtimes::tokio::future_into_py(py, async move { store.save_sessions(&sessions).await.map_err(err) })
     }
 
-    fn take_sessions<'py>(&self, py: Python<'py>, shard_ids: Vec<u32>, shard_count: u32) -> PyResult<Bound<'py, PyAny>> {
+    fn take_sessions<'py>(
+        &self,
+        py: Python<'py>,
+        shard_ids: Vec<u32>,
+        shard_count: u32,
+    ) -> PyResult<Bound<'py, PyAny>> {
         let store = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let sessions = store.take_sessions(&shard_ids, shard_count).await.map_err(err)?;
@@ -64,6 +78,9 @@ impl RedisStore {
 
     fn publish<'py>(&self, py: Python<'py>, channel: String, message: String) -> PyResult<Bound<'py, PyAny>> {
         let store = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move { store.publish(&channel, &message).await.map_err(err) })
+        pyo3_async_runtimes::tokio::future_into_py(
+            py,
+            async move { store.publish(&channel, &message).await.map_err(err) },
+        )
     }
 }

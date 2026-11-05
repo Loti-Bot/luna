@@ -76,6 +76,7 @@ fn users(rows: &Value) -> Vec<i64> {
 }
 
 /// Everything a Scylla-compatible model supports.
+#[expect(clippy::too_many_lines, reason = "one linear script per backend reads better than split helpers")]
 async fn core_suite(url: &str) {
     let prefix = prefix();
     let db = Database::connect(url, schema(&[member_model(&prefix, false)])).await.unwrap();
@@ -138,17 +139,31 @@ async fn core_suite(url: &str) {
     assert_eq!(ok(&db, m("count")).await, 4);
 
     let bumped = ok(&db, with("update", json!({"where": {"guild_id": 1, "user_id": 2}, "data": {"xp": {"increment": 5}, "note": "hi", "ratio": {"multiply": 3}}}))).await;
-    assert_eq!((bumped["xp"].as_i64(), bumped["note"].as_str(), bumped["ratio"].as_f64()), (Some(15), Some("hi"), Some(1.5)));
+    assert_eq!(
+        (bumped["xp"].as_i64(), bumped["note"].as_str(), bumped["ratio"].as_f64()),
+        (Some(15), Some("hi"), Some(1.5))
+    );
     let missing = run(&db, with("update", json!({"where": {"guild_id": 1, "user_id": 9}, "data": {"xp": 1}}))).await;
     assert!(matches!(missing, Err(DbError::NotFound { .. })), "{missing:?}");
-    let pk_change = run(&db, with("update", json!({"where": {"guild_id": 1, "user_id": 2}, "data": {"user_id": 5}}))).await;
+    let pk_change =
+        run(&db, with("update", json!({"where": {"guild_id": 1, "user_id": 2}, "data": {"user_id": 5}}))).await;
     assert!(matches!(pk_change, Err(DbError::Query(_))));
 
     let blob = json!({"where": {"guild_id": 1, "user_id": 3}, "data": {"avatar": "AAEC/w==", "uid": "67e55044-10b1-426f-9247-bb680e5fe0c8"}});
     let updated = ok(&db, with("update", blob)).await;
-    assert_eq!((updated["avatar"].as_str(), updated["uid"].as_str()), (Some("AAEC/w=="), Some("67e55044-10b1-426f-9247-bb680e5fe0c8")));
+    assert_eq!(
+        (updated["avatar"].as_str(), updated["uid"].as_str()),
+        (Some("AAEC/w=="), Some("67e55044-10b1-426f-9247-bb680e5fe0c8"))
+    );
 
-    assert_eq!(ok(&db, with("update_many", json!({"where": {"guild_id": 1, "xp": {"lt": 25}}, "data": {"xp": {"decrement": 1}}}))).await, 2);
+    assert_eq!(
+        ok(
+            &db,
+            with("update_many", json!({"where": {"guild_id": 1, "xp": {"lt": 25}}, "data": {"xp": {"decrement": 1}}}))
+        )
+        .await,
+        2
+    );
     let after = ok(&db, with("find_many", json!({"where": {"guild_id": 1}, "order_by": {"user_id": "asc"}}))).await;
     assert_eq!(after.as_array().unwrap().iter().map(|r| r["xp"].as_i64().unwrap()).collect::<Vec<_>>(), [30, 14, 19]);
 
@@ -156,12 +171,19 @@ async fn core_suite(url: &str) {
     assert_eq!(created["xp"], 1);
     let updated = ok(&db, with("upsert", json!({"where": {"guild_id": 3, "user_id": 1}, "create": member(3, 1, "erin", 1), "update": {"xp": {"increment": 1}}}))).await;
     assert_eq!(updated["xp"], 2);
-    let mismatch = run(&db, with("upsert", json!({"where": {"guild_id": 3, "user_id": 2}, "create": member(3, 1, "x", 0), "update": {}}))).await;
+    let mismatch = run(
+        &db,
+        with("upsert", json!({"where": {"guild_id": 3, "user_id": 2}, "create": member(3, 1, "x", 0), "update": {}})),
+    )
+    .await;
     assert!(matches!(mismatch, Err(DbError::Query(_))));
 
     let deleted = ok(&db, with("delete", json!({"where": {"guild_id": 3, "user_id": 1}}))).await;
     assert_eq!(deleted["name"], "erin");
-    assert!(matches!(run(&db, with("delete", json!({"where": {"guild_id": 3, "user_id": 1}}))).await, Err(DbError::NotFound { .. })));
+    assert!(matches!(
+        run(&db, with("delete", json!({"where": {"guild_id": 3, "user_id": 1}}))).await,
+        Err(DbError::NotFound { .. })
+    ));
     assert_eq!(ok(&db, with("delete_many", json!({"where": {"guild_id": 1, "xp": {"lt": 20}}}))).await, 2);
     assert_eq!(ok(&db, m("count")).await, 2);
 
@@ -169,7 +191,11 @@ async fn core_suite(url: &str) {
     assert_eq!(ok(&db, with("create_many", many)).await, 2);
     let partial = json!({"data": [member(4, 2, "b", 0), member(4, 3, "c", 0)]});
     assert!(matches!(run(&db, with("create_many", partial.clone())).await, Err(DbError::UniqueViolation { .. })));
-    assert_eq!(ok(&db, with("count", json!({"where": {"guild_id": 4}}))).await, 2, "a failed create_many writes nothing");
+    assert_eq!(
+        ok(&db, with("count", json!({"where": {"guild_id": 4}}))).await,
+        2,
+        "a failed create_many writes nothing"
+    );
     let mut skipping = partial;
     skipping["skip_duplicates"] = json!(true);
     assert_eq!(ok(&db, with("create_many", skipping)).await, 1);
@@ -183,7 +209,8 @@ async fn core_suite(url: &str) {
         assert_eq!(pushed, vec![format!("added column {prefix}_members.rank")]);
     }
     if db.backend() != "memory" {
-        let row = ok(&db, json!({"model": "Member", "op": "find_unique", "where": {"guild_id": 1, "user_id": 1}})).await;
+        let row =
+            ok(&db, json!({"model": "Member", "op": "find_unique", "where": {"guild_id": 1, "user_id": 1}})).await;
         assert_eq!(row["rank"], "member");
     }
     db.close().await;
@@ -242,28 +269,35 @@ async fn relations_suite(url: &str) {
         ok(&db, create("Warn", json!({"guild_id": g, "user_id": u, "n": n, "reason": reason}))).await;
     }
 
-    let servers = ok(&db, json!({
-        "model": "Server", "op": "find_many", "order_by": {"id": "asc"},
-        "include": [
-            "settings",
-            {"relation": "members", "order_by": {"xp": "desc"}, "take": 2, "include": ["warnings"]},
-        ],
-    }))
+    let servers = ok(
+        &db,
+        json!({
+            "model": "Server", "op": "find_many", "order_by": {"id": "asc"},
+            "include": [
+                "settings",
+                {"relation": "members", "order_by": {"xp": "desc"}, "take": 2, "include": ["warnings"]},
+            ],
+        }),
+    )
     .await;
     let servers = servers.as_array().unwrap();
     assert_eq!(servers.len(), 3);
     assert_eq!(servers[0]["settings"]["prefix"], "?");
     assert_eq!(servers[1]["settings"], Value::Null);
-    let names: Vec<&str> = servers[0]["members"].as_array().unwrap().iter().map(|m| m["name"].as_str().unwrap()).collect();
+    let names: Vec<&str> =
+        servers[0]["members"].as_array().unwrap().iter().map(|m| m["name"].as_str().unwrap()).collect();
     assert_eq!(names, ["ann", "cat"], "ordered and limited per server");
     assert_eq!(servers[0]["members"][0]["warnings"].as_array().unwrap().len(), 2);
     assert_eq!(servers[1]["members"][0]["warnings"][0]["reason"], "spam");
     assert_eq!(servers[2]["members"], json!([]));
 
-    let member = ok(&db, json!({
-        "model": "Member", "op": "find_unique", "where": {"guild_id": 1, "user_id": 1},
-        "include": ["server", {"relation": "warnings", "where": {"reason": "caps"}}],
-    }))
+    let member = ok(
+        &db,
+        json!({
+            "model": "Member", "op": "find_unique", "where": {"guild_id": 1, "user_id": 1},
+            "include": ["server", {"relation": "warnings", "where": {"reason": "caps"}}],
+        }),
+    )
     .await;
     assert_eq!(member["server"]["name"], "one");
     assert_eq!(member["warnings"].as_array().unwrap().len(), 1);
@@ -294,7 +328,10 @@ async fn relational_suite(url: &str) {
     let ids: Vec<i64> = create_three(&db, &w).await;
     assert_eq!(ids, [1, 2, 3]);
     let dup = run(&db, w("create", json!({"data": {"id": 0, "guild_id": 1, "case": 1, "reason": null}}))).await;
-    assert!(matches!(dup, Err(DbError::UniqueViolation { ref fields, .. }) if fields == &["guild_id", "case"]), "{dup:?}");
+    assert!(
+        matches!(dup, Err(DbError::UniqueViolation { ref fields, .. }) if fields == &["guild_id", "case"]),
+        "{dup:?}"
+    );
 
     ok(&db, w("delete", json!({"where": {"id": 3}}))).await;
     let next = ok(&db, w("create", json!({"data": {"guild_id": 1, "case": 9}}))).await;
@@ -320,7 +357,11 @@ async fn relational_suite(url: &str) {
 
     let tx = db.begin().await.unwrap();
     tx.run(&serde_json::to_vec(&w("create", json!({"data": {"guild_id": 7, "case": 1}}))).unwrap()).await.unwrap();
-    tx.run(&serde_json::to_vec(&w("update_many", json!({"where": {"guild_id": 1}, "data": {"reason": "tx"}}))).unwrap()).await.unwrap();
+    tx.run(
+        &serde_json::to_vec(&w("update_many", json!({"where": {"guild_id": 1}, "data": {"reason": "tx"}}))).unwrap(),
+    )
+    .await
+    .unwrap();
     tx.commit().await.unwrap();
     assert_eq!(ok(&db, w("count", json!({"where": {"reason": "tx"}}))).await, 3);
     assert_eq!(ok(&db, w("count", json!({"where": {"guild_id": 7}}))).await, 1);
@@ -398,7 +439,9 @@ async fn scylla_refuses_what_it_cannot_enforce() {
 #[tokio::test]
 async fn json_transactions_conflict_instead_of_losing_writes() {
     let db = Database::connect("memory://", schema(&[warn_model("c")])).await.unwrap();
-    let create = |case: i64| serde_json::to_vec(&json!({"model": "Warn", "op": "create", "data": {"guild_id": 1, "case": case}})).unwrap();
+    let create = |case: i64| {
+        serde_json::to_vec(&json!({"model": "Warn", "op": "create", "data": {"guild_id": 1, "case": case}})).unwrap()
+    };
     let tx = db.begin().await.unwrap();
     tx.run(&create(1)).await.unwrap();
     db.run(&create(2)).await.unwrap();

@@ -15,8 +15,8 @@ use sha2::{Digest, Sha256};
 
 use crate::ratelimit::bucket::parse_seconds;
 use crate::ratelimit::{
-    BucketHeaders, Buckets, GlobalLimiter, GuardState, InvalidKind, InvalidRequestConfig, InvalidRequestGuard, InvalidSnapshot, Route,
-    RouteError,
+    BucketHeaders, Buckets, GlobalLimiter, GuardState, InvalidKind, InvalidRequestConfig, InvalidRequestGuard,
+    InvalidSnapshot, Route, RouteError,
 };
 
 pub const DEFAULT_BASE_URL: &str = "https://discord.com/api/v10";
@@ -119,11 +119,13 @@ impl RestRequest {
     /// Only `x-` names are accepted, so a caller cannot replace `Authorization`, `Host` or the
     /// body framing; the audit log reason has its own encoded field.
     pub fn with_header(mut self, name: &str, value: &str) -> Result<Self, RestError> {
-        let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| RestError::Config(format!("invalid header name {name:?}")))?;
+        let name = HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| RestError::Config(format!("invalid header name {name:?}")))?;
         if !name.as_str().starts_with("x-") || name.as_str() == "x-audit-log-reason" {
             return Err(RestError::Config(format!("header {name} cannot be set on a request")));
         }
-        let value = HeaderValue::from_str(value).map_err(|_| RestError::Config(format!("invalid value for header {name}")))?;
+        let value =
+            HeaderValue::from_str(value).map_err(|_| RestError::Config(format!("invalid value for header {name}")))?;
         self.headers.push((name, value));
         Ok(self)
     }
@@ -326,7 +328,8 @@ impl RestClient {
         }
         if let Some(reason) = &req.reason {
             let encoded = encode_reason(reason);
-            let value = HeaderValue::from_str(&encoded).map_err(|_| RestError::Config("invalid audit log reason".into()))?;
+            let value =
+                HeaderValue::from_str(&encoded).map_err(|_| RestError::Config("invalid audit log reason".into()))?;
             b = b.header("x-audit-log-reason", value);
         }
         for (name, value) in &req.headers {
@@ -339,7 +342,9 @@ impl RestClient {
         } else {
             let mut form = Form::new();
             if let Some(json) = &req.json {
-                let part = Part::stream(json.clone()).mime_str("application/json").map_err(|e| RestError::Config(e.to_string()))?;
+                let part = Part::stream(json.clone())
+                    .mime_str("application/json")
+                    .map_err(|e| RestError::Config(e.to_string()))?;
                 form = form.part("payload_json", part);
             }
             for (name, value) in &req.form {
@@ -384,7 +389,8 @@ impl RestClient {
 
             let status = response.status().as_u16();
             let headers = BucketHeaders::parse(response.headers());
-            let retry_header = response.headers().get(RETRY_AFTER).and_then(|v| v.to_str().ok()).and_then(parse_seconds);
+            let retry_header =
+                response.headers().get(RETRY_AFTER).and_then(|v| v.to_str().ok()).and_then(parse_seconds);
             let body = response.bytes().await.map_err(|e| RestError::Transport(e.to_string()))?;
             self.buckets.update(&req.route, ticket, &headers).await;
 
@@ -448,7 +454,8 @@ impl RestClient {
                     tokio::time::sleep(backoff(attempt)).await;
                 }
                 _ => {
-                    let counter = if status >= 500 { &self.counters.server_errors } else { &self.counters.client_errors };
+                    let counter =
+                        if status >= 500 { &self.counters.server_errors } else { &self.counters.client_errors };
                     counter.fetch_add(1, Ordering::Relaxed);
                     return Ok(RestResponse { status, body, retry_after: None });
                 }
@@ -467,7 +474,9 @@ fn validate_base_url(raw: &str) -> Result<String, RestError> {
     match url.scheme() {
         "https" => {}
         "http" if loopback => {}
-        _ => return Err(RestError::Config("base_url must use https (plain http is only accepted for loopback)".into())),
+        _ => {
+            return Err(RestError::Config("base_url must use https (plain http is only accepted for loopback)".into()));
+        }
     }
     if url.query().is_some() || url.fragment().is_some() || !url.username().is_empty() || url.password().is_some() {
         return Err(RestError::Config("base_url must not contain credentials, a query or a fragment".into()));

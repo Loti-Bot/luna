@@ -33,11 +33,27 @@ pub enum Filter {
     And(Vec<Filter>),
     Or(Vec<Filter>),
     Not(Box<Filter>),
-    Compare { field: usize, op: CmpOp, value: Value },
-    In { field: usize, values: Vec<Value>, negated: bool },
-    Null { field: usize, negated: bool },
+    Compare {
+        field: usize,
+        op: CmpOp,
+        value: Value,
+    },
+    In {
+        field: usize,
+        values: Vec<Value>,
+        negated: bool,
+    },
+    Null {
+        field: usize,
+        negated: bool,
+    },
     /// Case-insensitive text matching; case-sensitive equality is a plain `Compare`.
-    Text { field: usize, op: TextOp, value: String, insensitive: bool },
+    Text {
+        field: usize,
+        op: TextOp,
+        value: String,
+        insensitive: bool,
+    },
 }
 
 impl Filter {
@@ -80,8 +96,7 @@ impl Filter {
     }
 }
 
-const OPERATORS: &str =
-    "equals, not, in, not_in, lt, lte, gt, gte, contains, starts_with, ends_with, mode";
+const OPERATORS: &str = "equals, not, in, not_in, lt, lte, gt, gte, contains, starts_with, ends_with, mode";
 
 fn parse_object(model: &Model, map: &Map<String, Json>) -> Result<Filter> {
     let mut parts = Vec::with_capacity(map.len());
@@ -179,7 +194,11 @@ fn parse_operators(model: &Model, field: usize, ops: &Map<String, Json>) -> Resu
             }
             "lt" | "lte" | "gt" | "gte" => {
                 if !f.kind.is_ordered() {
-                    return Err(DbError::query(format!("{}: {} fields cannot be compared with {op}", f.name, f.kind.name())));
+                    return Err(DbError::query(format!(
+                        "{}: {} fields cannot be compared with {op}",
+                        f.name,
+                        f.kind.name()
+                    )));
                 }
                 let op = match op.as_str() {
                     "lt" => CmpOp::Lt,
@@ -203,7 +222,9 @@ fn parse_operators(model: &Model, field: usize, ops: &Map<String, Json>) -> Resu
                 };
                 Filter::Text { field, op, value: s.clone(), insensitive }
             }
-            other => return Err(DbError::query(format!("{}: unknown operator {other:?} (operators: {OPERATORS})", f.name))),
+            other => {
+                return Err(DbError::query(format!("{}: unknown operator {other:?} (operators: {OPERATORS})", f.name)));
+            }
         };
         parts.push(part);
     }
@@ -251,7 +272,9 @@ impl Change {
             let change = match value {
                 Json::Object(op) if f.kind != Kind::Json => {
                     let [(op, operand)] = op.iter().collect::<Vec<_>>()[..] else {
-                        return Err(DbError::query(format!("{name}: give exactly one of set, increment, decrement, multiply, divide")));
+                        return Err(DbError::query(format!(
+                            "{name}: give exactly one of set, increment, decrement, multiply, divide"
+                        )));
                     };
                     let arith = match op.as_str() {
                         "set" => {
@@ -316,7 +339,11 @@ impl Find {
                 let dir = match dir.as_str() {
                     Some("asc") => Direction::Asc,
                     Some("desc") => Direction::Desc,
-                    _ => return Err(DbError::query(format!("{name}: sort order must be \"asc\" or \"desc\", got {dir}"))),
+                    _ => {
+                        return Err(DbError::query(format!(
+                            "{name}: sort order must be \"asc\" or \"desc\", got {dir}"
+                        )));
+                    }
                 };
                 if !order.iter().any(|(f, _)| *f == field) {
                     order.push((field, dir));
@@ -335,7 +362,9 @@ impl Find {
                     push(map)?;
                 }
             }
-            Some(other) => return Err(DbError::query(format!("order_by must be a mapping or a list of mappings, got {other}"))),
+            Some(other) => {
+                return Err(DbError::query(format!("order_by must be a mapping or a list of mappings, got {other}")));
+            }
         }
         Ok(order)
     }
@@ -381,7 +410,8 @@ mod tests {
                 Filter::Null { field: 1, negated: false },
             ])
         );
-        let f = Filter::parse(m, Some(&json!({"OR": [{"name": {"contains": "a", "mode": "insensitive"}}, {"id": 1}]}))).unwrap();
+        let f = Filter::parse(m, Some(&json!({"OR": [{"name": {"contains": "a", "mode": "insensitive"}}, {"id": 1}]})))
+            .unwrap();
         assert!(matches!(f, Filter::Or(ref v) if v.len() == 2));
     }
 
@@ -389,7 +419,13 @@ mod tests {
     fn rejects_bad_filters() {
         let s = model();
         let m = s.model("M").unwrap();
-        for bad in [json!({"nope": 1}), json!({"id": {"like": 1}}), json!({"id": {"contains": "1"}}), json!({"tags": ["a"]}), json!({"id": {"lt": null}})] {
+        for bad in [
+            json!({"nope": 1}),
+            json!({"id": {"like": 1}}),
+            json!({"id": {"contains": "1"}}),
+            json!({"tags": ["a"]}),
+            json!({"id": {"lt": null}}),
+        ] {
             assert!(Filter::parse(m, Some(&bad)).is_err(), "{bad}");
         }
     }

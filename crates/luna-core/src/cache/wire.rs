@@ -2,8 +2,8 @@
 
 use std::fmt;
 
-use serde::de::{self, Deserializer, IgnoredAny, Visitor};
 use serde::Deserialize;
+use serde::de::{self, Deserializer, IgnoredAny, Visitor};
 
 use super::models::{self, CompactString, Id, ImageHash, parse_timestamp};
 
@@ -407,11 +407,7 @@ impl WireGuild {
             premium_tier: self.premium_tier.or(base.map(|b| b.premium_tier)).unwrap_or(0),
             unavailable: self.unavailable.unwrap_or(false),
             large: self.large.or(base.map(|b| b.large)).unwrap_or(false),
-            features: self
-                .features
-                .clone()
-                .or_else(|| base.map(|b| b.features.clone()))
-                .unwrap_or_default(),
+            features: self.features.clone().or_else(|| base.map(|b| b.features.clone())).unwrap_or_default(),
             preferred_locale: self
                 .preferred_locale
                 .clone()

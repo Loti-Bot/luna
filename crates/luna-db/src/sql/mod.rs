@@ -368,7 +368,8 @@ pub fn upsert(d: Dialect, model: &Model, key: usize, create: &Row, changes: &[Ch
     let auto = model.auto_field().filter(|&a| create[a].is_null());
     let fields: Vec<usize> = (0..model.fields.len()).filter(|&f| Some(f) != auto).collect();
     let mut b = Builder::new(d, model);
-    let (table, cols, target) = (b.table(), b.columns(fields.iter().copied()), b.columns(model.keys[key].iter().copied()));
+    let (table, cols, target) =
+        (b.table(), b.columns(fields.iter().copied()), b.columns(model.keys[key].iter().copied()));
     b.push(&format!("INSERT INTO {table} ({cols}) VALUES "));
     b.values(&fields, std::slice::from_ref(create));
     b.push(&format!(" ON CONFLICT ({target}) DO UPDATE SET "));
@@ -395,7 +396,9 @@ fn type_name(d: Dialect, kind: Kind) -> &'static str {
         (Dialect::Sqlite, Kind::Int | Kind::Bool) => "INTEGER",
         (Dialect::Sqlite, Kind::Float) => "REAL",
         (Dialect::Sqlite, Kind::Bytes) => "BLOB",
-        (Dialect::Postgres, Kind::Text) | (Dialect::Sqlite, Kind::Text | Kind::Json | Kind::Timestamp | Kind::Uuid) => "TEXT",
+        (Dialect::Postgres, Kind::Text) | (Dialect::Sqlite, Kind::Text | Kind::Json | Kind::Timestamp | Kind::Uuid) => {
+            "TEXT"
+        }
     }
 }
 
@@ -471,14 +474,19 @@ pub trait Driver: Send + Sync + 'static {
     const DIALECT: Dialect;
     const NAME: &'static str;
 
-    async fn fetch(conn: &mut <Self::Db as sqlx::Database>::Connection, stmt: &Stmt, model: &Model) -> Result<Vec<Row>>;
+    async fn fetch(conn: &mut <Self::Db as sqlx::Database>::Connection, stmt: &Stmt, model: &Model)
+    -> Result<Vec<Row>>;
 
     async fn execute(conn: &mut <Self::Db as sqlx::Database>::Connection, stmt: &Stmt) -> Result<u64>;
 
     async fn fetch_count(conn: &mut <Self::Db as sqlx::Database>::Connection, stmt: &Stmt) -> Result<u64>;
 
     /// Runs a query with one text parameter and returns its first column as strings.
-    async fn strings(conn: &mut <Self::Db as sqlx::Database>::Connection, sql: &'static str, arg: &str) -> Result<Vec<String>>;
+    async fn strings(
+        conn: &mut <Self::Db as sqlx::Database>::Connection,
+        sql: &'static str,
+        arg: &str,
+    ) -> Result<Vec<String>>;
 
     async fn begin(pool: &sqlx::Pool<Self::Db>) -> Result<sqlx::Transaction<'static, Self::Db>>;
 
@@ -515,7 +523,10 @@ fn unique_violation(model: &Model, constraint: Option<&str>, message: &str) -> D
             .split(", ")
             .map(|c| c.rsplit_once('.').map_or(c, |(_, col)| col).trim())
             .collect();
-        model.keys.iter().position(|k| k.len() == cols.len() && k.iter().all(|&f| cols.contains(&model.fields[f].column.as_str())))
+        model
+            .keys
+            .iter()
+            .position(|k| k.len() == cols.len() && k.iter().all(|&f| cols.contains(&model.fields[f].column.as_str())))
     };
     let fields = by_name.or_else(by_columns).map(|k| model.names(&model.keys[k])).unwrap_or_default();
     DbError::UniqueViolation { model: model.name.clone(), fields }
@@ -535,7 +546,13 @@ async fn insert_on<D: Driver>(conn: &mut Conn<D>, model: &Model, rows: &[Row], s
     Ok(out)
 }
 
-async fn update_on<D: Driver>(conn: &mut Conn<D>, model: &Model, filter: &Filter, changes: &[Change], output: Output) -> Result<Affected> {
+async fn update_on<D: Driver>(
+    conn: &mut Conn<D>,
+    model: &Model,
+    filter: &Filter,
+    changes: &[Change],
+    output: Output,
+) -> Result<Affected> {
     let stmt = update(D::DIALECT, model, filter, changes, output);
     if output == Output::Rows {
         let rows = D::fetch(conn, &stmt, model).await?;
@@ -555,9 +572,18 @@ async fn delete_on<D: Driver>(conn: &mut Conn<D>, model: &Model, filter: &Filter
     }
 }
 
-async fn upsert_on<D: Driver>(conn: &mut Conn<D>, model: &Model, key: usize, create: &Row, changes: &[Change]) -> Result<Row> {
+async fn upsert_on<D: Driver>(
+    conn: &mut Conn<D>,
+    model: &Model,
+    key: usize,
+    create: &Row,
+    changes: &[Change],
+) -> Result<Row> {
     let stmt = upsert(D::DIALECT, model, key, create, changes);
-    let row = D::fetch(conn, &stmt, model).await?.pop().ok_or_else(|| DbError::Backend("upsert returned no record".into()))?;
+    let row = D::fetch(conn, &stmt, model)
+        .await?
+        .pop()
+        .ok_or_else(|| DbError::Backend("upsert returned no record".into()))?;
     if model.auto_field().is_some_and(|a| !create[a].is_null()) {
         D::after_explicit_ids(conn, model).await?;
     }
@@ -584,7 +610,10 @@ async fn push_on<D: Driver>(conn: &mut Conn<D>, schema: &Schema) -> Result<Vec<S
                     )));
                 }
                 if f.auto {
-                    return Err(DbError::schema(format!("{}.{}: an auto field cannot be added to an existing table", model.name, f.name)));
+                    return Err(DbError::schema(format!(
+                        "{}.{}: an auto field cannot be added to an existing table",
+                        model.name, f.name
+                    )));
                 }
                 let sql = format!("ALTER TABLE {} ADD COLUMN {}", quote(&model.table), column_def(d, model, i, false));
                 D::execute(conn, &Stmt { sql, params: Vec::new() }).await?;
@@ -607,7 +636,9 @@ async fn push_on<D: Driver>(conn: &mut Conn<D>, schema: &Schema) -> Result<Vec<S
                 cols.join(", ")
             );
             D::execute(conn, &Stmt { sql, params: Vec::new() }).await.map_err(|e| match e {
-                DbError::UniqueViolation { .. } => DbError::schema(format!("{name}: existing rows already break this unique constraint")),
+                DbError::UniqueViolation { .. } => {
+                    DbError::schema(format!("{name}: existing rows already break this unique constraint"))
+                }
                 other => other,
             })?;
             changes.push(format!("created {}index {name}", if unique { "unique " } else { "" }));
@@ -774,7 +805,11 @@ mod tests {
         let s = schema();
         let m = s.model("Warn").unwrap();
         let find = Find {
-            filter: Filter::parse(m, Some(&json!({"guild_id": 1, "reason": {"contains": "50%", "mode": "insensitive"}}))).unwrap(),
+            filter: Filter::parse(
+                m,
+                Some(&json!({"guild_id": 1, "reason": {"contains": "50%", "mode": "insensitive"}})),
+            )
+            .unwrap(),
             order: Find::parse_order(m, Some(&json!({"case": "desc"}))).unwrap(),
             skip: 5,
             take: Some(10),
@@ -807,7 +842,11 @@ mod tests {
     fn sqlite_uses_glob_for_case_sensitive_matching() {
         let s = schema();
         let m = s.model("Warn").unwrap();
-        let find = Find { filter: Filter::parse(m, Some(&json!({"reason": {"starts_with": "a*"}}))).unwrap(), skip: 2, ..Find::default() };
+        let find = Find {
+            filter: Filter::parse(m, Some(&json!({"reason": {"starts_with": "a*"}}))).unwrap(),
+            skip: 2,
+            ..Find::default()
+        };
         let stmt = select(Dialect::Sqlite, m, &find);
         assert!(stmt.sql.contains(r#""reason" GLOB ?"#), "{}", stmt.sql);
         assert!(stmt.sql.ends_with("LIMIT -1 OFFSET 2"));
@@ -844,7 +883,9 @@ mod tests {
             create_table(Dialect::Sqlite, m),
             r#"CREATE TABLE "warns" ("id" INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, "guild_id" INTEGER NOT NULL, "case" INTEGER NOT NULL, "user_id" INTEGER NOT NULL, "reason" TEXT DEFAULT 'none given')"#
         );
-        assert!(create_table(Dialect::Postgres, m).contains(r#""id" BIGINT GENERATED BY DEFAULT AS IDENTITY NOT NULL"#));
+        assert!(
+            create_table(Dialect::Postgres, m).contains(r#""id" BIGINT GENERATED BY DEFAULT AS IDENTITY NOT NULL"#)
+        );
         assert!(create_table(Dialect::Postgres, m).ends_with(r#"PRIMARY KEY ("id"))"#));
     }
 

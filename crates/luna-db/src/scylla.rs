@@ -83,13 +83,20 @@ fn parse_url(url: &str) -> Result<Target> {
     let hosts: Vec<String> = hosts
         .split(',')
         .filter(|h| !h.is_empty())
-        .map(|h| if h.rsplit_once(':').is_some_and(|(_, p)| p.parse::<u16>().is_ok()) { h.to_owned() } else { format!("{h}:9042") })
+        .map(|h| {
+            if h.rsplit_once(':').is_some_and(|(_, p)| p.parse::<u16>().is_ok()) {
+                h.to_owned()
+            } else {
+                format!("{h}:9042")
+            }
+        })
         .collect();
     if hosts.is_empty() {
         return Err(bad("no hosts"));
     }
     let keyspace = keyspace.trim_end_matches('/').to_owned();
-    let valid = !keyspace.is_empty() && keyspace.len() <= 48 && keyspace.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    let valid =
+        !keyspace.is_empty() && keyspace.len() <= 48 && keyspace.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
     if !valid {
         return Err(bad("the keyspace must be letters, digits and underscores"));
     }
@@ -98,7 +105,9 @@ fn parse_url(url: &str) -> Result<Target> {
     for pair in query.split('&').filter(|p| !p.is_empty()) {
         match pair.split_once('=').unwrap_or((pair, "")) {
             ("tls" | "ssl", v) => tls = matches!(v, "true" | "1" | "yes"),
-            ("replication_factor", v) => replication_factor = v.parse().map_err(|_| bad("replication_factor must be a number"))?,
+            ("replication_factor", v) => {
+                replication_factor = v.parse().map_err(|_| bad("replication_factor must be a number"))?;
+            }
             (k, _) => return Err(bad(&format!("unknown option {k:?}"))),
         }
     }
@@ -120,7 +129,11 @@ fn check_schema(schema: &Schema) -> Result<()> {
             )));
         }
         if let Some(i) = m.indexes.iter().find(|i| i.len() > 1) {
-            return Err(DbError::schema(format!("{}: Scylla indexes cover one column, not ({})", m.name, m.names(i).join(", "))));
+            return Err(DbError::schema(format!(
+                "{}: Scylla indexes cover one column, not ({})",
+                m.name,
+                m.names(i).join(", ")
+            )));
         }
     }
     Ok(())
@@ -148,7 +161,10 @@ fn from_cql(model: &Model, field: usize, cell: Option<CqlValue>) -> Result<Value
         return match (&model.defaults[field], f.nullable) {
             (_, true) => Ok(Value::Null),
             (Some(d), false) => Ok(d.clone()),
-            (None, false) => Err(DbError::Backend(format!("{}.{} is null in the database but required by the model", model.name, f.name))),
+            (None, false) => Err(DbError::Backend(format!(
+                "{}.{} is null in the database but required by the model",
+                model.name, f.name
+            ))),
         };
     };
     Ok(match (f.kind, cell) {
@@ -212,7 +228,9 @@ fn plan(model: &Model, filter: &Filter) -> Plan {
     for &col in &model.partition {
         if let Some(i) = eq(col) {
             used.push(i);
-        } else if let Some(i) = parts.iter().position(|p| matches!(p, Filter::In { field, negated: false, values } if *field == col && !values.is_empty())) {
+        } else if let Some(i) = parts.iter().position(
+            |p| matches!(p, Filter::In { field, negated: false, values } if *field == col && !values.is_empty()),
+        ) {
             used.push(i);
             single = false;
         } else {
@@ -234,7 +252,8 @@ fn plan(model: &Model, filter: &Filter) -> Plan {
             }
         }
     }
-    let mut out = Plan { single_partition: single && !used.is_empty(), exact: used.len() == parts.len(), ..Plan::default() };
+    let mut out =
+        Plan { single_partition: single && !used.is_empty(), exact: used.len() == parts.len(), ..Plan::default() };
     for (n, &i) in used.iter().enumerate() {
         out.clause.push_str(if n == 0 { " WHERE " } else { " AND " });
         match parts[i] {
@@ -257,7 +276,9 @@ fn plan(model: &Model, filter: &Filter) -> Plan {
 fn split_indexed_in(model: &Model, filter: &Filter) -> Option<Vec<Filter>> {
     let parts = conjuncts(filter);
     let (at, field, values) = parts.iter().enumerate().find_map(|(i, p)| match p {
-        Filter::In { field, values, negated: false } if model.indexes.iter().any(|idx| idx[0] == *field) => Some((i, *field, values)),
+        Filter::In { field, values, negated: false } if model.indexes.iter().any(|idx| idx[0] == *field) => {
+            Some((i, *field, values))
+        }
         _ => None,
     })?;
     let mut distinct: Vec<&Value> = Vec::with_capacity(values.len());
@@ -288,15 +309,20 @@ impl ScyllaStore {
         }
         if target.tls {
             let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
-            let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()
-                .map_err(|e| DbError::Connect(e.to_string()))?
-                .with_root_certificates(roots)
-                .with_no_client_auth();
+            let config =
+                rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                    .with_safe_default_protocol_versions()
+                    .map_err(|e| DbError::Connect(e.to_string()))?
+                    .with_root_certificates(roots)
+                    .with_no_client_auth();
             builder = builder.tls_context(Some(Arc::new(config)));
         }
         let session = builder.build().await.map_err(|e| DbError::Connect(e.to_string()))?;
-        Ok(Self { session: CachingSession::from(session, 512), keyspace: target.keyspace, replication_factor: target.replication_factor })
+        Ok(Self {
+            session: CachingSession::from(session, 512),
+            keyspace: target.keyspace,
+            replication_factor: target.replication_factor,
+        })
     }
 
     fn table(&self, model: &Model) -> String {
@@ -327,7 +353,13 @@ impl ScyllaStore {
             return Ok(out);
         }
         let cql = format!("SELECT {} FROM {}{}", Self::columns(model), self.table(model), plan.clause);
-        let mut rows = self.session.execute_iter(cql, plan.values).await.map_err(backend)?.rows_stream::<CqlRow>().map_err(backend)?;
+        let mut rows = self
+            .session
+            .execute_iter(cql, plan.values)
+            .await
+            .map_err(backend)?
+            .rows_stream::<CqlRow>()
+            .map_err(backend)?;
         let mut out = Vec::new();
         while let Some(row) = rows.next().await {
             let row = Self::decode(model, row.map_err(backend)?)?;
@@ -459,7 +491,8 @@ impl Executor for ScyllaStore {
     /// Without `skip_duplicates`, keys are checked up front so a batch with a duplicate writes
     /// nothing; a key created concurrently after the check still fails that one row.
     async fn insert(&self, model: &Model, rows: Vec<Row>, skip_duplicates: bool) -> Result<Vec<Row>> {
-        let violation = || DbError::UniqueViolation { model: model.name.clone(), fields: model.names(model.primary_key()) };
+        let violation =
+            || DbError::UniqueViolation { model: model.name.clone(), fields: model.names(model.primary_key()) };
         if !skip_duplicates && rows.len() > 1 {
             let mut seen = std::collections::HashSet::new();
             for row in &rows {
@@ -548,17 +581,27 @@ impl Store for ScyllaStore {
         }
         for model in &schema.models {
             let existing = self
-                .names("SELECT column_name FROM system_schema.columns WHERE keyspace_name = ? AND table_name = ?", &model.table)
+                .names(
+                    "SELECT column_name FROM system_schema.columns WHERE keyspace_name = ? AND table_name = ?",
+                    &model.table,
+                )
                 .await?;
             if existing.is_empty() {
-                let cols: Vec<String> = model.fields.iter().map(|f| format!("{} {}", quote(&f.column), cql_type(f.kind))).collect();
-                let names = |fields: &[usize]| fields.iter().map(|&f| quote(&model.fields[f].column)).collect::<Vec<_>>();
+                let cols: Vec<String> =
+                    model.fields.iter().map(|f| format!("{} {}", quote(&f.column), cql_type(f.kind))).collect();
+                let names =
+                    |fields: &[usize]| fields.iter().map(|&f| quote(&model.fields[f].column)).collect::<Vec<_>>();
                 let mut key = format!("({})", names(&model.partition).join(", "));
                 for c in names(&model.primary_key()[model.partition.len()..]) {
                     key.push_str(", ");
                     key.push_str(&c);
                 }
-                self.ddl(format!("CREATE TABLE IF NOT EXISTS {} ({}, PRIMARY KEY ({key}))", self.table(model), cols.join(", "))).await?;
+                self.ddl(format!(
+                    "CREATE TABLE IF NOT EXISTS {} ({}, PRIMARY KEY ({key}))",
+                    self.table(model),
+                    cols.join(", ")
+                ))
+                .await?;
                 changes.push(format!("created table {}", model.table));
             } else {
                 for (i, f) in model.fields.iter().enumerate() {
@@ -571,12 +614,21 @@ impl Store for ScyllaStore {
                             model.name, f.name
                         )));
                     }
-                    self.ddl(format!("ALTER TABLE {} ADD {} {}", self.table(model), quote(&f.column), cql_type(f.kind))).await?;
+                    self.ddl(format!(
+                        "ALTER TABLE {} ADD {} {}",
+                        self.table(model),
+                        quote(&f.column),
+                        cql_type(f.kind)
+                    ))
+                    .await?;
                     changes.push(format!("added column {}.{}", model.table, f.column));
                 }
             }
             let indexes = self
-                .names("SELECT index_name FROM system_schema.indexes WHERE keyspace_name = ? AND table_name = ?", &model.table)
+                .names(
+                    "SELECT index_name FROM system_schema.indexes WHERE keyspace_name = ? AND table_name = ?",
+                    &model.table,
+                )
                 .await?;
             for index in &model.indexes {
                 let name = model.index_name(index, "idx");
@@ -584,7 +636,8 @@ impl Store for ScyllaStore {
                     continue;
                 }
                 let col = quote(&model.fields[index[0]].column);
-                self.ddl(format!("CREATE INDEX IF NOT EXISTS {} ON {} ({col})", quote(&name), self.table(model))).await?;
+                self.ddl(format!("CREATE INDEX IF NOT EXISTS {} ON {} ({col})", quote(&name), self.table(model)))
+                    .await?;
                 changes.push(format!("created index {name}"));
             }
         }

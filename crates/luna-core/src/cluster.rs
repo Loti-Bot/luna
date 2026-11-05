@@ -35,15 +35,15 @@ pub fn plan(total_shards: u32, clusters: u32, max_concurrency: u32) -> Vec<Vec<u
 pub mod redis_backend {
     //! Coordination through Redis for bots whose shards run in several processes or hosts.
     //!
-    //! `rediss://` verifies the server certificate and hostname against WebPKI roots.
+    //! `rediss://` verifies the server certificate and hostname against `WebPKI` roots.
 
     use std::time::Duration;
 
     use redis::AsyncCommands;
     use redis::aio::ConnectionManager;
 
-    use crate::gateway::identify::{GateError, GateFuture, IDENTIFY_INTERVAL, IdentifyGate, SessionStartLimit};
     use crate::gateway::SessionState;
+    use crate::gateway::identify::{GateError, GateFuture, IDENTIFY_INTERVAL, IdentifyGate, SessionStartLimit};
 
     const SESSION_TTL_SECS: u64 = 600;
 
@@ -84,7 +84,9 @@ pub mod redis_backend {
     impl RedisStore {
         pub async fn connect(url: &str, prefix: &str) -> Result<Self, RedisError> {
             crate::install_crypto_provider();
-            if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'-' | b'_')) {
+            if prefix.is_empty()
+                || !prefix.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'-' | b'_'))
+            {
                 return Err(RedisError::Prefix(prefix.to_owned()));
             }
             let client = redis::Client::open(url)?;
@@ -124,7 +126,8 @@ pub mod redis_backend {
             let mut pipe = redis::pipe();
             for s in sessions {
                 let json = serde_json::to_string(s).map_err(|_| RedisError::Malformed)?;
-                pipe.set_ex(self.key(&format!("session:{}:{}", s.shard_count, s.shard_id)), json, SESSION_TTL_SECS).ignore();
+                pipe.set_ex(self.key(&format!("session:{}:{}", s.shard_count, s.shard_id)), json, SESSION_TTL_SECS)
+                    .ignore();
             }
             pipe.query_async::<()>(&mut c).await?;
             Ok(())
@@ -132,11 +135,18 @@ pub mod redis_backend {
 
         /// Removes and returns the stored sessions for these shards, so two processes cannot
         /// both resume the same session.
-        pub async fn take_sessions(&self, shard_ids: &[u32], shard_count: u32) -> Result<Vec<SessionState>, RedisError> {
+        pub async fn take_sessions(
+            &self,
+            shard_ids: &[u32],
+            shard_count: u32,
+        ) -> Result<Vec<SessionState>, RedisError> {
             let mut c = self.conn.clone();
             let mut out = Vec::new();
             for id in shard_ids {
-                let raw: Option<String> = redis::cmd("GETDEL").arg(self.key(&format!("session:{shard_count}:{id}"))).query_async(&mut c).await?;
+                let raw: Option<String> = redis::cmd("GETDEL")
+                    .arg(self.key(&format!("session:{shard_count}:{id}")))
+                    .query_async(&mut c)
+                    .await?;
                 if let Some(raw) = raw {
                     let s: SessionState = serde_json::from_str(&raw).map_err(|_| RedisError::Malformed)?;
                     if s.shard_id == *id && s.shard_count == shard_count {
@@ -175,8 +185,15 @@ pub mod redis_backend {
             let key = self.store.key(&format!("identify:{bucket}"));
             let interval_ms = u64::try_from(IDENTIFY_INTERVAL.as_millis()).unwrap_or(5000);
             loop {
-                let got: Option<String> =
-                    redis::cmd("SET").arg(&key).arg(shard_id).arg("NX").arg("PX").arg(interval_ms).query_async(&mut c).await.map_err(backend)?;
+                let got: Option<String> = redis::cmd("SET")
+                    .arg(&key)
+                    .arg(shard_id)
+                    .arg("NX")
+                    .arg("PX")
+                    .arg(interval_ms)
+                    .query_async(&mut c)
+                    .await
+                    .map_err(backend)?;
                 if got.is_some() {
                     break;
                 }
@@ -193,7 +210,11 @@ pub mod redis_backend {
                 .await
                 .map_err(backend)?;
             if remaining < 0 {
-                let ttl: i64 = redis::cmd("PTTL").arg(self.store.key("session_starts")).query_async(&mut c).await.map_err(backend)?;
+                let ttl: i64 = redis::cmd("PTTL")
+                    .arg(self.store.key("session_starts"))
+                    .query_async(&mut c)
+                    .await
+                    .map_err(backend)?;
                 return Err(GateError::DailyLimit {
                     remaining: self.reserve,
                     reserve: self.reserve,
