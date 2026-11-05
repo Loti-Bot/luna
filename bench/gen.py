@@ -9,6 +9,7 @@ Record format: u8 kind (1 = text, 2 = binary), u32le length, payload.
 
 from __future__ import annotations
 
+import itertools
 import json
 import random
 import struct
@@ -208,12 +209,11 @@ class Stream:
         self.frames.append(json.dumps({"op": 0, "t": t, "s": self.seq, "d": d}, separators=(",", ":")).encode())
 
 
-_msg_counter = 0
+_msg_ids = itertools.count(1)
 
 
 def message(guild: Guild, content: str, rng: random.Random) -> dict[str, object]:
-    global _msg_counter
-    _msg_counter += 1
+    n = next(_msg_ids)
     k = rng.randrange(len(guild.member_ids))
     uid = guild.member_ids[k]
     return {
@@ -221,12 +221,12 @@ def message(guild: Guild, content: str, rng: random.Random) -> dict[str, object]
         "tts": False,
         "timestamp": TS,
         "pinned": False,
-        "nonce": str(_msg_counter),
+        "nonce": str(n),
         "mentions": [],
         "mention_roles": [],
         "mention_everyone": False,
         "member": {k2: v for k2, v in member(uid, k, []).items() if k2 != "user"},
-        "id": str(snowflake(_msg_counter, 1_760_000_000_000 + _msg_counter)),
+        "id": str(snowflake(n, 1_760_000_000_000 + n)),
         "flags": 0,
         "embeds": [],
         "edited_timestamp": None,
@@ -257,14 +257,22 @@ def noise(guild: Guild, i: int, rng: random.Random) -> tuple[str, dict[str, obje
     ch = str(guild.channel_ids[rng.randrange(len(guild.channel_ids))])
     match i % 10:
         case 0 | 1 | 2 | 3:
-            return "TYPING_START", {"user_id": str(uid), "timestamp": 1762257600 + i, "channel_id": ch, "guild_id": str(guild.id), "member": member(uid, i, [])}
+            return "TYPING_START", {
+                "user_id": str(uid),
+                "timestamp": 1762257600 + i,
+                "channel_id": ch,
+                "guild_id": str(guild.id),
+                "member": member(uid, i, []),
+            }
         case 4 | 5 | 6:
             return "PRESENCE_UPDATE", {
                 "user": {"id": str(uid)},
                 "status": ("online", "idle", "dnd")[i % 3],
                 "guild_id": str(guild.id),
                 "client_status": {"desktop": "online"},
-                "activities": [{"name": "Some Game", "type": 0, "id": "ec0b28a579ecb4bd", "created_at": 1762257600000 + i}],
+                "activities": [
+                    {"name": "Some Game", "type": 0, "id": "ec0b28a579ecb4bd", "created_at": 1762257600000 + i}
+                ],
             }
         case _:
             return "MESSAGE_REACTION_ADD", {
@@ -283,7 +291,14 @@ def noise(guild: Guild, i: int, rng: random.Random) -> tuple[str, dict[str, obje
 def ready(shard: int, count: int, guilds: list[Guild]) -> dict[str, object]:
     return {
         "v": 10,
-        "user": {**user(BOT_ID, 0), "username": "bench", "bot": True, "verified": True, "mfa_enabled": False, "email": None},
+        "user": {
+            **user(BOT_ID, 0),
+            "username": "bench",
+            "bot": True,
+            "verified": True,
+            "mfa_enabled": False,
+            "email": None,
+        },
         "guilds": [{"id": str(g.id), "unavailable": True} for g in guilds],
         "session_id": f"benchsession{shard}",
         "resume_gateway_url": f"ws://127.0.0.1:{PORT}",
@@ -308,7 +323,14 @@ SCENARIOS: dict[str, dict[str, object]] = {
     "shards-16": {"shards": 16, "guilds": 3200, "members": 25, "channels": 10, "roles": 8, "stream": None},
     "messages": {"shards": 1, "guilds": 20, "members": 200, "channels": 10, "roles": 8, "stream": ("chat", 200_000)},
     "noise": {"shards": 1, "guilds": 20, "members": 200, "channels": 10, "roles": 8, "stream": ("noise", 200_000)},
-    "commands": {"shards": 1, "guilds": 20, "members": 200, "channels": 10, "roles": 8, "stream": ("commands", 100_000)},
+    "commands": {
+        "shards": 1,
+        "guilds": 20,
+        "members": 200,
+        "channels": 10,
+        "roles": 8,
+        "stream": ("commands", 100_000),
+    },
     "mixed": {"shards": 1, "guilds": 20, "members": 200, "channels": 10, "roles": 8, "stream": ("mixed", 200_000)},
 }
 

@@ -10,12 +10,15 @@ import socket
 import statistics
 import sys
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field
 
 import psutil
 
 _proc = psutil.Process()
+
+# A REST call slower than this counts towards the result's "over_5ms".
+SLOW_CALL_S = 0.005
 
 # Nothing in a benchmark run may reach the real Discord: refuse to resolve any other host.
 _getaddrinfo = socket.getaddrinfo
@@ -64,11 +67,16 @@ class Run:
     pings: int = 0
     out: dict[str, object] = field(default_factory=dict[str, object])
     done: asyncio.Event | None = None
+    tasks: set[asyncio.Task[None]] = field(default_factory=set[asyncio.Task[None]])
 
     def imported(self) -> None:
         self.t_import = time.perf_counter() - self.t0
         self.out["import_s"] = round(self.t_import, 4)
         self.out["rss_import_mb"] = mb(_proc.memory_info().rss)
+
+    def spawn(self, coro: Coroutine[object, object, None]) -> None:
+        """Runs a coroutine in the background; the loop only keeps weak references to tasks."""
+        self.tasks.add(asyncio.create_task(coro))
 
     def now(self) -> float:
         return round(time.perf_counter() - self.t0, 4)
@@ -126,12 +134,14 @@ async def rest_test(run: Run, fetch: Callable[[], Awaitable[object]], rounds: in
         "p99_us": round(lat[int(len(lat) * 0.99)] * 1e6),
         "mean_us": round(statistics.fmean(lat) * 1e6),
         "max_us": round(lat[-1] * 1e6),
-        "over_5ms": sum(x > 0.005 for x in lat),
+        "over_5ms": sum(x > SLOW_CALL_S for x in lat),
         "cpu_per_call_us": round(cpu / len(lat) * 1e6),
     }
 
 
 async def watchdog(run: Run) -> None:
     await asyncio.sleep(run.a.timeout)
-    run.out["error"] = f"timed out after {run.a.timeout}s (marks={run.marks}, messages={run.messages}, pings={run.pings})"
+    run.out["error"] = (
+        f"timed out after {run.a.timeout}s (marks={run.marks}, messages={run.messages}, pings={run.pings})"
+    )
     run.emit({})

@@ -76,9 +76,9 @@ def counts() -> dict[str, int]:
 
 async def main() -> None:
     run.done = asyncio.Event()
-    _ = asyncio.create_task(watchdog(run))
+    run.spawn(watchdog(run))
     async with bot:
-        _ = asyncio.create_task(bot.start("bench-token"))
+        run.spawn(bot.start("bench-token"))
         _ = await run.done.wait()
         run.emit(counts())
 
