@@ -4,7 +4,8 @@ build-backend = "maturin"
 
 [project]
 name = "luna"
-version = "0.1.0"
+# maturin reads the version from [workspace.package] in Cargo.toml, the single source of truth.
+dynamic = ["version"]
 description = "A typed Discord library for large bots, with a Rust core."
 readme = "README.md"
 requires-python = ">=3.13"
