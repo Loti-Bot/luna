@@ -17,8 +17,10 @@ import msgspec
 from luna._native import Cache, SessionState, ShardManager, SnapshotError, load_snapshot
 from luna.cluster.mesh import ClusterClient
 from luna.cluster.protocol import (
+    DISPATCH_ACK,
     Booted,
     Command,
+    DispatchSet,
     Freeze,
     Frozen,
     Peers,
@@ -163,7 +165,7 @@ async def _load_handoff(bot: WorkerBot, path: Path) -> None:
 async def _start(bot: WorkerBot, channel: WorkerChannel) -> bool:
     """Boots and connects. ``False`` if the supervisor gave up on this worker before Start."""
     await bot.prepare()
-    channel.send(Booted(os.getpid(), mesh=bot.cluster.address))
+    channel.send(Booted(os.getpid(), mesh=bot.cluster.address, features=[DISPATCH_ACK]))
     # The peer table arrives before Start so the mesh routes from the first event on.
     while isinstance(first := await channel.receive(), Peers):
         bot.cluster.set_peers(first)
@@ -176,6 +178,12 @@ async def _start(bot: WorkerBot, channel: WorkerChannel) -> bool:
     await bot.connect(sessions, dispatch=first.dispatch)
     channel.send(Started())
     return True
+
+
+def _set_dispatch(bot: WorkerBot, channel: WorkerChannel, message: SetDispatch) -> None:
+    bot.set_dispatch(message.enabled)
+    if message.ack:
+        channel.send(DispatchSet(message.enabled))
 
 
 async def run_worker(bot: WorkerBot) -> None:
@@ -200,8 +208,8 @@ async def run_worker(bot: WorkerBot) -> None:
                 if message is not None:
                     channel.send(Stopped())
                 return
-            case SetDispatch(enabled=enabled):
-                bot.set_dispatch(enabled)
+            case SetDispatch():
+                _set_dispatch(bot, channel, message)
             case Peers():
                 bot.cluster.set_peers(message)
             case Command():

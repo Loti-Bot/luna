@@ -1,8 +1,8 @@
 """``luna-supervisor --clusters 4 -- python bot.py``
 
 Commands on stdin: ``restart`` (rolling restart onto the current code), ``reshard N``,
-``scale`` (run an autoscale check now), ``status`` and ``stop``. On POSIX, SIGHUP also
-triggers a rolling restart.
+``scale`` (run an autoscale check now), ``status`` (readable), ``health`` (one JSON line, see
+:class:`luna.cluster.Health`) and ``stop``. On POSIX, SIGHUP also triggers a rolling restart.
 
 ``--autoscale`` follows Discord's recommended shard count; with ``--shards-per-cluster`` the
 cluster count follows too. See :mod:`luna.cluster.autoscale`.
@@ -14,7 +14,12 @@ coordinates. ``status`` lists nodes and where each cluster runs.
 
 As a service (systemd, containers) stdin is closed, which would mean ``stop``: pass
 ``--control /run/luna/control`` to read commands from that FIFO instead, e.g.
-``echo restart > /run/luna/control``. SIGTERM still stops it cleanly.
+``echo restart > /run/luna/control``.
+
+SIGTERM, Ctrl+C and, on Windows, Ctrl+Break stop it cleanly: every worker closes its shards,
+writes its snapshot and exits (see :meth:`Supervisor.stop`). Workers run in their own process
+group, so a terminal's Ctrl+C reaches only the supervisor. A second Ctrl+C exits at once; the
+workers then see their stdin close and shut down by themselves.
 """
 
 from __future__ import annotations
@@ -26,8 +31,11 @@ import logging
 import os
 import signal
 import ssl
+import sys
 import threading
+from collections.abc import Callable
 from pathlib import Path
+from types import FrameType
 
 import msgspec
 
@@ -35,7 +43,7 @@ from luna._native import RestClient
 from luna.cluster.autoscale import AutoScalePolicy, AutoScaler
 from luna.cluster.mesh import MeshSettings
 from luna.cluster.node import cluster_secret
-from luna.cluster.supervisor import Supervisor
+from luna.cluster.supervisor import Supervisor, WorkerError
 from luna.cluster.worker import stdin_lines
 from luna.models import GatewayBot
 
@@ -176,30 +184,84 @@ def _server_tls(args: _Args) -> ssl.SSLContext | None:
     return context
 
 
+async def _scale(scaler: AutoScaler) -> str:
+    try:
+        decision = await scaler.check(force=True)
+    except GatewayLookupError as e:
+        return f"autoscale check failed: {e}"
+    return decision.reason if decision else "no scaling needed"
+
+
 async def _handle(line: str, supervisor: Supervisor, scaler: AutoScaler | None) -> bool:
     """Runs one stdin command; ``False`` means stop."""
     match line.split():
         case ["restart"]:
-            await supervisor.rolling_restart()
+            _ = await supervisor.rolling_restart()
         case ["reshard", count] if count.isdigit():
             _ = await supervisor.reshard(int(count))
         case ["scale"] if scaler is not None:
-            try:
-                decision = await scaler.check(force=True)
-            except GatewayLookupError as e:
-                print(f"autoscale check failed: {e}")  # noqa: T201
-            else:
-                print(decision.reason if decision else "no scaling needed")  # noqa: T201
+            print(await _scale(scaler))  # noqa: T201
         case ["status"]:
-            for text in supervisor.status():
-                print(text)  # noqa: T201
+            print("\n".join(supervisor.status()))  # noqa: T201
+        case ["health"]:
+            print(msgspec.json.encode(supervisor.health()).decode(), flush=True)  # noqa: T201
         case ["stop"]:
             return False
         case []:
             pass
         case _:
-            print("commands: restart | reshard N | scale | status | stop")  # noqa: T201
+            print("commands: restart | reshard N | scale | status | health | stop")  # noqa: T201
     return True
+
+
+def _on_stop_signals(loop: asyncio.AbstractEventLoop, stop: Callable[[], None]) -> None:
+    """Runs ``stop`` on SIGTERM, Ctrl+C or Ctrl+Break. After the first Ctrl+C the default
+    handler is back, so a second one interrupts at once."""
+    wanted: list[signal.Signals] = [signal.SIGTERM, signal.SIGINT]
+    if sys.platform == "win32":
+        wanted.append(signal.SIGBREAK)
+
+    def on_signal(signum: int) -> None:
+        stop()
+        if signum == signal.SIGINT:
+            if sys.platform == "win32":
+                _ = signal.signal(signal.SIGINT, signal.default_int_handler)
+            else:
+                _ = loop.remove_signal_handler(signal.SIGINT)
+
+    for sig in wanted:
+        if sys.platform == "win32":
+            # No loop signal handlers on Windows; the proactor loop still wakes for them.
+            def handler(signum: int, frame: FrameType | None) -> None:
+                del frame
+                _ = loop.call_soon_threadsafe(on_signal, signum)
+
+            _ = signal.signal(sig, handler)
+        else:
+            loop.add_signal_handler(sig, on_signal, sig)
+
+
+async def _bring_up(args: _Args, supervisor: Supervisor) -> bool:
+    """Listens for nodes and starts the clusters. ``False`` if a stop came first."""
+    if args.listen is not None:
+        host, _, port = args.listen.rpartition(":")
+        _ = await supervisor.listen(host.strip("[]") or "0.0.0.0", int(port), ssl=_server_tls(args))  # noqa: S104
+    try:
+        await supervisor.start()
+    except WorkerError as e:
+        if supervisor.health().stopping:
+            return False
+        raise SystemExit(str(e)) from e
+    return True
+
+
+def _read_commands(args: _Args, loop: asyncio.AbstractEventLoop, queue: asyncio.Queue[str | None]) -> None:
+    if args.control is not None:
+        control = Path(args.control)
+        _open_control(control)
+        threading.Thread(target=_control_lines, args=(control, loop, queue), daemon=True).start()
+    else:
+        threading.Thread(target=_stdin_lines, args=(loop, queue), daemon=True).start()
 
 
 async def _run(args: _Args, command: list[str]) -> None:
@@ -209,36 +271,42 @@ async def _run(args: _Args, command: list[str]) -> None:
         msg = "--autoscale needs DISCORD_TOKEN to read the recommended shard count"
         raise SystemExit(msg)
     supervisor = await _supervisor(args, command, client)
-    if args.listen is not None:
-        host, _, port = args.listen.rpartition(":")
-        _ = await supervisor.listen(host.strip("[]") or "0.0.0.0", int(port), ssl=_server_tls(args))  # noqa: S104
-    await supervisor.start()
-    watcher = asyncio.create_task(supervisor.watch())
-    scaler: AutoScaler | None = None
-    scaling: asyncio.Task[None] | None = None
-    if args.autoscale and client is not None:
-        scaler = AutoScaler(supervisor, lambda: _discover(client), _policy(args))
-        scaling = asyncio.create_task(scaler.run())
-
     loop = asyncio.get_running_loop()
     queue: asyncio.Queue[str | None] = asyncio.Queue()
-    if args.control is not None:
-        control = Path(args.control)
-        _open_control(control)
-        threading.Thread(target=_control_lines, args=(control, loop, queue), daemon=True).start()
-    else:
-        threading.Thread(target=_stdin_lines, args=(loop, queue), daemon=True).start()
+    stopping: list[asyncio.Task[None]] = []
+
+    def request_stop() -> None:
+        # Starts draining at once, even while start() or a restart is still running.
+        if not stopping:
+            stopping.append(loop.create_task(supervisor.stop()))
+        queue.put_nowait("stop")
+
+    _on_stop_signals(loop, request_stop)
     with contextlib.suppress(NotImplementedError, AttributeError):
         loop.add_signal_handler(signal.SIGHUP, lambda: queue.put_nowait("restart"))
-    with contextlib.suppress(NotImplementedError):
-        loop.add_signal_handler(signal.SIGTERM, lambda: queue.put_nowait("stop"))
 
-    while (line := await queue.get()) is not None and await _handle(line, supervisor, scaler):
-        pass
-    if scaling is not None:
-        _ = scaling.cancel()
-    _ = watcher.cancel()
-    await supervisor.stop()
+    watcher: asyncio.Task[None] | None = None
+    scaling: asyncio.Task[None] | None = None
+    try:
+        if not await _bring_up(args, supervisor):
+            return
+        watcher = asyncio.create_task(supervisor.watch())
+        scaler: AutoScaler | None = None
+        if args.autoscale and client is not None:
+            scaler = AutoScaler(supervisor, lambda: _discover(client), _policy(args))
+            scaling = asyncio.create_task(scaler.run())
+
+        _read_commands(args, loop, queue)
+        while (line := await queue.get()) is not None and await _handle(line, supervisor, scaler):
+            pass
+    finally:
+        for task in (scaling, watcher):
+            if task is not None:
+                _ = task.cancel()
+        if stopping:
+            await stopping[0]
+        else:
+            await supervisor.stop()
 
 
 def main() -> None:
@@ -277,7 +345,8 @@ def main() -> None:
     if not command:
         parser.error("give the worker command after --, e.g. -- python bot.py")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    asyncio.run(_run(args, command))
+    with contextlib.suppress(KeyboardInterrupt):
+        asyncio.run(_run(args, command))
 
 
 if __name__ == "__main__":
