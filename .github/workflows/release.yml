@@ -1,0 +1,210 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  # Builds and smoke-tests every wheel without publishing, to check packaging before tagging.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PYTHON_VERSION: "3.13"
+  # Wheels are abi3 (pyo3 abi3-py313), so one wheel per platform covers 3.13 and newer.
+  # Smoke tests import from an installed wheel, never from the source tree.
+  SMOKE_TEST: >-
+    import importlib.metadata, luna, luna._native as native;
+    assert luna.__version__ == importlib.metadata.version('luna'), luna.__version__;
+    print('luna', luna.__version__, 'native', native.__version__)
+
+jobs:
+  version:
+    name: Check tag matches Cargo version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compare tag, Cargo.toml and CHANGELOG.md
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          cargo_version=$(python3 -c "import tomllib; print(tomllib.load(open('Cargo.toml', 'rb'))['workspace']['package']['version'])")
+          tag_version="${GITHUB_REF_NAME#v}"
+          if [ "$cargo_version" != "$tag_version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match Cargo workspace version $cargo_version"
+            exit 1
+          fi
+          if ! grep -q "^## \[$cargo_version\]" CHANGELOG.md; then
+            echo "::error::CHANGELOG.md has no section for $cargo_version"
+            exit 1
+          fi
+
+  linux:
+    name: Wheel ${{ matrix.libc }} ${{ matrix.target }}
+    needs: version
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Native runners for both arches, so each wheel can be imported where it was built.
+          - { runner: ubuntu-24.04, target: x86_64, libc: manylinux, manylinux: "2_28" }
+          - { runner: ubuntu-24.04-arm, target: aarch64, libc: manylinux, manylinux: "2_28" }
+          - { runner: ubuntu-24.04, target: x86_64, libc: musllinux, manylinux: musllinux_1_2 }
+          - { runner: ubuntu-24.04-arm, target: aarch64, libc: musllinux, manylinux: musllinux_1_2 }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux }}
+          args: --release --locked --out dist
+          # libopus-sys (voice) builds Opus with CMake, which the build images do not all ship.
+          before-script-linux: |
+            command -v cmake || dnf install -y cmake || yum install -y cmake3 || apk add --no-cache cmake
+      - uses: actions/setup-python@v5
+        if: matrix.libc == 'manylinux'
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Smoke test (manylinux)
+        if: matrix.libc == 'manylinux'
+        shell: bash
+        run: |
+          python -m venv "$RUNNER_TEMP/smoke"
+          "$RUNNER_TEMP/smoke/bin/pip" install dist/*.whl
+          cd "$RUNNER_TEMP" && "$RUNNER_TEMP/smoke/bin/python" -c "$SMOKE_TEST"
+      - name: Smoke test (musllinux, Alpine)
+        if: matrix.libc == 'musllinux'
+        shell: bash
+        run: |
+          docker run --rm -v "$PWD/dist:/dist:ro" -e SMOKE_TEST python:${{ env.PYTHON_VERSION }}-alpine \
+            sh -c 'pip install --root-user-action=ignore /dist/*.whl && cd /tmp && python -c "$SMOKE_TEST"'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.libc }}-${{ matrix.target }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  macos:
+    name: Wheel macOS ${{ matrix.target }}
+    needs: version
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # One wheel per arch rather than universal2: each is half the size and is built and
+          # imported on a runner of its own arch.
+          - { runner: macos-15-intel, target: x86_64 }
+          - { runner: macos-15, target: aarch64 }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: --release --locked --out dist
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+      - name: Smoke test
+        shell: bash
+        run: |
+          python -m venv "$RUNNER_TEMP/smoke"
+          "$RUNNER_TEMP/smoke/bin/pip" install dist/*.whl
+          cd "$RUNNER_TEMP" && "$RUNNER_TEMP/smoke/bin/python" -c "$SMOKE_TEST"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-macos-${{ matrix.target }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  windows:
+    name: Wheel Windows x64
+    needs: version
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          architecture: x64
+      - uses: PyO3/maturin-action@v1
+        with:
+          target: x64
+          args: --release --locked --out dist
+      - name: Smoke test
+        shell: bash
+        run: |
+          python -m venv "$RUNNER_TEMP/smoke"
+          "$RUNNER_TEMP/smoke/Scripts/pip" install dist/*.whl
+          cd "$RUNNER_TEMP" && "$RUNNER_TEMP/smoke/Scripts/python" -c "$SMOKE_TEST"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-windows-x64
+          path: dist/*.whl
+          if-no-files-found: error
+
+  sdist:
+    name: Source distribution
+    needs: version
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      # Building from the sdist proves it carries every workspace crate and Cargo.lock.
+      - name: Build and import from the sdist
+        shell: bash
+        run: |
+          python -m venv "$RUNNER_TEMP/smoke"
+          "$RUNNER_TEMP/smoke/bin/pip" install dist/*.tar.gz
+          cd "$RUNNER_TEMP" && "$RUNNER_TEMP/smoke/bin/python" -c "$SMOKE_TEST"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish to PyPI
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, macos, windows, sdist]
+    runs-on: ubuntu-latest
+    # Trusted publishing: PyPI trusts this workflow and environment, so no API token is stored.
+    # Add required reviewers to the environment to make every upload a manual approval.
+    environment:
+      name: pypi
+      url: https://pypi.org/project/luna/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: List distributions
+        run: ls -l dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist
