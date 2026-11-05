@@ -1,0 +1,133 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# Every job only reads the repository; nothing here publishes or comments.
+permissions:
+  contents: read
+
+# A new push to the same branch or PR makes the older run pointless. Runs on main are kept so every
+# merged commit gets a full result.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # Pinned so a new Rust release cannot turn fresh clippy::pedantic lints into red builds on
+  # unrelated PRs. Bump it deliberately together with any lint fixes.
+  RUST_LINT_TOOLCHAIN: "1.98.0"
+  # Keep in sync with workspace.package.rust-version in Cargo.toml.
+  RUST_MSRV: "1.94.0"
+
+jobs:
+  python:
+    name: Python (${{ matrix.os }}, 3.13)
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    env:
+      UV_PYTHON: "3.13"
+      # The release profile uses fat LTO with one codegen unit, which dominates build time and buys
+      # nothing for a test run. These override only this job's build of luna._native.
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          cache-dependency-glob: |
+            uv.lock
+            pyproject.toml
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_LINT_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: python
+      - name: Install (builds luna._native)
+        run: uv sync --locked
+      # bench/ and examples/ still carry ruff findings that the tooling work will clear; until then
+      # CI lints only the shipped package and its tests so the gate is green and meaningful.
+      - name: Ruff lint
+        run: uv run --no-sync ruff check python tests
+      - name: Ruff format
+        run: uv run --no-sync ruff format --check python tests
+      - name: Basedpyright
+        run: uv run --no-sync basedpyright
+      - name: Pytest
+        run: uv run --no-sync pytest -q
+
+  rust-lint:
+    name: Rust fmt + clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_LINT_TOOLCHAIN }}
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: lint
+      - name: cargo fmt
+        run: cargo fmt --all --check
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  rust-test:
+    name: Rust tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      # luna-native's rlib test target links libpython through pyo3.
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_LINT_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: test
+      - name: cargo test
+        run: cargo test --workspace --locked
+
+  msrv:
+    name: Rust MSRV
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_MSRV }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: msrv
+      # Checking every target against the locked dependency set proves the declared rust-version
+      # still builds; running the tests again on the old compiler adds time without new signal.
+      - name: cargo check
+        run: cargo check --workspace --all-targets --locked
