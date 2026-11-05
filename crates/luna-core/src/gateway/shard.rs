@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::Duration;
@@ -34,6 +35,14 @@ const MAX_OUTGOING: usize = 4096;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Client close code used when the session must stay resumable. 1000 and 1001 end it.
 const RESUMABLE_CLOSE: u16 = 4000;
+const BACKOFF_BASE: Duration = Duration::from_secs(1);
+const BACKOFF_MAX: Duration = Duration::from_secs(60);
+/// How long a connection must stay up after READY or RESUMED before it resets the backoff.
+const STABLE_CONNECTION: Duration = Duration::from_secs(30);
+/// Wait after the identify coordinator itself failed, as opposed to refusing.
+const GATE_RETRY: Duration = Duration::from_secs(5);
+/// User commands kept while the shard is disconnected or rate limited.
+const MAX_QUEUED: usize = 1024;
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -203,71 +212,106 @@ impl ShardContext {
 #[derive(Debug)]
 enum Exit {
     Reconnect { resume: bool, delay: Duration },
+    /// The identify gate refused after the connection opened; wait this long and try again.
+    Refused(GateError),
     Fatal(String),
     Frozen(oneshot::Sender<Option<SessionState>>),
     Shutdown(Option<oneshot::Sender<()>>),
 }
 
+/// Delay before reconnecting after `failures` unhealthy connections in a row. The first is
+/// immediate, as Discord asks after opcode 7 or a dropped connection; later ones grow
+/// exponentially up to `BACKOFF_MAX` with equal jitter, so shards that lost the gateway
+/// together do not come back together.
+fn backoff(failures: u32) -> Duration {
+    if failures <= 1 {
+        return Duration::ZERO;
+    }
+    let cap = BACKOFF_BASE.saturating_mul(1 << (failures - 1).min(16)).min(BACKOFF_MAX);
+    cap / 2 + (cap / 2).mul_f64(rand::random::<f64>())
+}
+
+/// Queues a user command for the current or next connection.
+fn enqueue(queue: &mut VecDeque<String>, payload: String, shard: u32) {
+    if payload.len() > MAX_OUTGOING {
+        tracing::error!(shard, len = payload.len(), "gateway payload over 4096 bytes dropped; sending it would close the connection");
+    } else if queue.len() >= MAX_QUEUED {
+        // A shard refused identifies for hours would otherwise grow this without bound.
+        tracing::warn!(shard, "gateway command queue full; dropping command");
+    } else {
+        queue.push_back(payload);
+    }
+}
+
+/// Runs `fut` while still answering commands, so freeze and shutdown never wait out a
+/// backoff, an identify refusal or a stalled handshake.
+async fn or_command<F: Future>(fut: F, ctx: &mut ShardContext, queue: &mut VecDeque<String>, shard: u32) -> Result<F::Output, Exit> {
+    tokio::pin!(fut);
+    loop {
+        tokio::select! {
+            out = &mut fut => return Ok(out),
+            cmd = ctx.commands.recv() => match cmd {
+                Some(ShardCommand::Send(payload)) => enqueue(queue, payload, shard),
+                Some(ShardCommand::Freeze(reply)) => return Err(Exit::Frozen(reply)),
+                Some(ShardCommand::Shutdown(reply)) => return Err(Exit::Shutdown(Some(reply))),
+                None => return Err(Exit::Shutdown(None)),
+            },
+        }
+    }
+}
+
 pub async fn run(cfg: ShardConfig, mut session: Option<SessionState>, mut ctx: ShardContext) {
     let id = cfg.shard_id;
     let mut failures: u32 = 0;
-    loop {
-        if session.is_none() {
-            ctx.status(id, ShardStatus::WaitingToIdentify, None);
-            let gate = Arc::clone(&ctx.gate);
-            let acquired = tokio::select! {
-                r = gate.acquire(id) => r,
-                cmd = ctx.commands.recv() => match cmd {
-                    Some(ShardCommand::Freeze(reply)) => { let _ = reply.send(None); ctx.status(id, ShardStatus::Frozen, None); return; }
-                    Some(ShardCommand::Shutdown(reply)) => { let _ = reply.send(()); ctx.status(id, ShardStatus::Stopped, None); return; }
-                    None => return,
-                    Some(ShardCommand::Send(_)) => { tracing::warn!(shard = id, "dropping gateway command sent before the shard connected"); continue; }
-                },
-            };
-            if let Err(e) = acquired {
-                let wait = match &e {
-                    GateError::DailyLimit { reset_in, .. } => *reset_in,
-                    GateError::Backend(_) => Duration::from_secs(5),
-                };
-                tracing::error!(shard = id, error = %e, "identify refused");
-                ctx.status(id, ShardStatus::WaitingToIdentify, Some(e.to_string()));
-                sleep(wait).await;
-                continue;
-            }
-        }
-
-        let (exit, established) = connect(&cfg, &mut session, &mut ctx).await;
-        if established {
+    // Outlives each connection so commands queued during a reconnect are sent on the next one.
+    let mut queue: VecDeque<String> = VecDeque::new();
+    let terminal = loop {
+        let (exit, established_at) = Box::pin(connect(&cfg, &mut session, &mut ctx, &mut queue)).await;
+        // A connection that reaches READY and drops at once is as unhealthy as one that never
+        // connects; counting it as success would let a flapping gateway spin the shard.
+        if established_at.is_some_and(|at| at.elapsed() >= STABLE_CONNECTION) {
             failures = 0;
         }
-        match exit {
+        let wait = match exit {
             Exit::Reconnect { resume, delay } => {
                 if !resume {
                     session = None;
                 }
                 failures = failures.saturating_add(1);
-                let backoff = if failures <= 1 { Duration::ZERO } else { Duration::from_secs(1 << failures.min(6)) };
                 ctx.status(id, ShardStatus::Reconnecting, None);
-                sleep(delay + backoff).await;
+                delay + backoff(failures)
             }
-            Exit::Fatal(reason) => {
-                tracing::error!(shard = id, %reason, "shard stopped permanently");
-                ctx.status(id, ShardStatus::Fatal, Some(reason));
-                return;
-            }
-            Exit::Frozen(reply) => {
-                let _ = reply.send(session.take());
-                ctx.status(id, ShardStatus::Frozen, None);
-                return;
-            }
-            Exit::Shutdown(reply) => {
-                if let Some(reply) = reply {
-                    let _ = reply.send(());
+            Exit::Refused(e) => {
+                tracing::error!(shard = id, error = %e, "identify refused");
+                ctx.status(id, ShardStatus::WaitingToIdentify, Some(e.to_string()));
+                match e {
+                    GateError::DailyLimit { reset_in, .. } => reset_in,
+                    GateError::Backend(_) => GATE_RETRY,
                 }
-                ctx.status(id, ShardStatus::Stopped, None);
-                return;
             }
+            terminal => break terminal,
+        };
+        if let Err(exit) = or_command(sleep(wait), &mut ctx, &mut queue, id).await {
+            break exit;
         }
+    };
+    match terminal {
+        Exit::Fatal(reason) => {
+            tracing::error!(shard = id, %reason, "shard stopped permanently");
+            ctx.status(id, ShardStatus::Fatal, Some(reason));
+        }
+        Exit::Frozen(reply) => {
+            ctx.info.session.lock().clone_from(&session);
+            let _ = reply.send(session.take());
+            ctx.status(id, ShardStatus::Frozen, None);
+        }
+        Exit::Shutdown(reply) => {
+            if let Some(reply) = reply {
+                let _ = reply.send(());
+            }
+            ctx.status(id, ShardStatus::Stopped, None);
+        }
+        Exit::Reconnect { .. } | Exit::Refused(_) => unreachable!("handled by the reconnect loop"),
     }
 }
 
@@ -359,7 +403,7 @@ struct Conn<'a> {
     handled_seq: Option<u64>,
     acked: bool,
     heartbeat_sent: Option<Instant>,
-    established: bool,
+    established_at: Option<Instant>,
 }
 
 impl Conn<'_> {
@@ -424,8 +468,38 @@ async fn read_hello(ws: &mut Socket, inflater: &mut Option<TransportInflater>) -
     }
 }
 
+/// Opens the websocket and waits for HELLO. `None` means the attempt failed and was logged.
+async fn handshake(cfg: &ShardConfig, url: String, inflater: &mut Option<TransportInflater>) -> Option<(Socket, Duration)> {
+    let id = cfg.shard_id;
+    let ws_config = WebSocketConfig::default().max_message_size(Some(cfg.max_message_size)).max_frame_size(Some(cfg.max_message_size));
+    let mut ws = match timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async_with_config(url, Some(ws_config), false)).await {
+        Ok(Ok((ws, _))) => ws,
+        Ok(Err(e)) => {
+            tracing::warn!(shard = id, error = %e, "gateway connect failed");
+            return None;
+        }
+        Err(_) => {
+            tracing::warn!(shard = id, "gateway connect timed out");
+            return None;
+        }
+    };
+    match timeout(CONNECT_TIMEOUT, read_hello(&mut ws, inflater)).await {
+        Ok(Ok(interval)) => Some((ws, interval)),
+        Ok(Err(e)) => {
+            tracing::warn!(shard = id, error = %e, "no hello from gateway");
+            None
+        }
+        Err(_) => {
+            tracing::warn!(shard = id, "timed out waiting for hello");
+            None
+        }
+    }
+}
+
+/// One connection, from dialing to the exit that ends it. Also returns when the connection
+/// reached READY or RESUMED, if it did.
 #[expect(clippy::too_many_lines)]
-async fn connect(cfg: &ShardConfig, session: &mut Option<SessionState>, ctx: &mut ShardContext) -> (Exit, bool) {
+async fn connect(cfg: &ShardConfig, session: &mut Option<SessionState>, ctx: &mut ShardContext, queue: &mut VecDeque<String>) -> (Exit, Option<Instant>) {
     let id = cfg.shard_id;
     let retry = |s: &Option<SessionState>| Exit::Reconnect { resume: s.is_some(), delay: Duration::from_secs(1) };
     let base = session.as_ref().map_or(&*cfg.gateway_url, |s| s.resume_url.as_str());
@@ -434,29 +508,26 @@ async fn connect(cfg: &ShardConfig, session: &mut Option<SessionState>, ctx: &mu
         // process, so a resume url must point at Discord (or wherever the gateway url does).
         Ok(_) if session.is_some() && !resume_host_allowed(base, &cfg.gateway_url) => {
             tracing::warn!(shard = id, "discarding session whose resume url is not a Discord gateway host");
-            return (Exit::Reconnect { resume: false, delay: Duration::ZERO }, false);
+            return (Exit::Reconnect { resume: false, delay: Duration::ZERO }, None);
         }
         Ok(u) => u,
         Err(e) if session.is_some() => {
             tracing::warn!(shard = id, error = %e, "discarding session with unusable resume url");
-            return (Exit::Reconnect { resume: false, delay: Duration::ZERO }, false);
+            return (Exit::Reconnect { resume: false, delay: Duration::ZERO }, None);
         }
-        Err(e) => return (Exit::Fatal(e), false),
+        Err(e) => return (Exit::Fatal(e), None),
     };
     ctx.status(id, ShardStatus::Connecting, None);
 
-    let ws_config = WebSocketConfig::default().max_message_size(Some(cfg.max_message_size)).max_frame_size(Some(cfg.max_message_size));
-    let ws = match timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async_with_config(url, Some(ws_config), false)).await {
-        Ok(Ok((ws, _))) => ws,
-        Ok(Err(e)) => {
-            tracing::warn!(shard = id, error = %e, "gateway connect failed");
-            return (retry(session), false);
-        }
-        Err(_) => return (retry(session), false),
-    };
     let mut inflater = match TransportInflater::new(cfg.compression, cfg.max_message_size) {
         Ok(inflater) => inflater,
-        Err(error) => return (Exit::Fatal(error.to_string()), false),
+        Err(error) => return (Exit::Fatal(error.to_string()), None),
+    };
+    // Dropping a half-open socket sends no close frame, which leaves the session resumable.
+    let (ws, interval) = match or_command(Box::pin(handshake(cfg, url, &mut inflater)), ctx, queue, id).await {
+        Ok(Some(opened)) => opened,
+        Ok(None) => return (retry(session), None),
+        Err(exit) => return (exit, None),
     };
     let mut conn = Conn {
         cfg,
@@ -466,36 +537,31 @@ async fn connect(cfg: &ShardConfig, session: &mut Option<SessionState>, ctx: &mu
         handled_seq: session.as_ref().map(|s| s.sequence),
         acked: true,
         heartbeat_sent: None,
-        established: false,
-    };
-
-    let interval = match timeout(CONNECT_TIMEOUT, read_hello(&mut conn.ws, &mut inflater)).await {
-        Ok(Ok(i)) => i,
-        Ok(Err(e)) => {
-            tracing::warn!(shard = id, error = %e, "no hello from gateway");
-            return (retry(session), false);
-        }
-        Err(_) => return (retry(session), false),
+        established_at: None,
     };
     let mut next_beat = Instant::now() + interval.mul_f64(rand::random::<f64>());
 
-    let opening = if let Some(s) = session.as_ref() {
+    // The identify slot is taken only now, right before Identify is sent, because the 5 second
+    // buckets limit identifies as Discord receives them. A slot taken before dialing would be
+    // stale by the time a slow handshake finished. Heartbeats keep the socket alive meanwhile.
+    let gate = Arc::clone(&ctx.gate);
+    let mut identify_slot = None;
+    if let Some(s) = session.as_ref() {
         ctx.status(id, ShardStatus::Resuming, None);
-        resume_payload(cfg, s)
+        conn.limiter.force(Instant::now());
+        if let Err(exit) = conn.send_raw(resume_payload(cfg, s)).await {
+            return (exit, None);
+        }
     } else {
-        ctx.status(id, ShardStatus::Identifying, None);
-        identify_payload(cfg)
-    };
-    conn.limiter.force(Instant::now());
-    if let Err(exit) = conn.send_raw(opening).await {
-        return (exit, false);
+        ctx.status(id, ShardStatus::WaitingToIdentify, None);
+        identify_slot = Some(gate.acquire(id));
     }
 
     let mut pending: Option<(ShardEvent, u64)> = None;
-    let mut queue: VecDeque<String> = VecDeque::new();
 
     let exit = loop {
-        let queue_wake = if queue.is_empty() { None } else { conn.limiter.next_free() };
+        // User commands wait until Identify or Resume is out; anything earlier closes with 4003.
+        let queue_wake = if queue.is_empty() || identify_slot.is_some() { None } else { conn.limiter.next_free() };
         tokio::select! {
             biased;
             () = sleep_until(next_beat) => {
@@ -509,30 +575,34 @@ async fn connect(cfg: &ShardConfig, session: &mut Option<SessionState>, ctx: &mu
                 if let Err(exit) = conn.heartbeat().await { break exit; }
             }
             cmd = ctx.commands.recv() => match cmd {
-                Some(ShardCommand::Send(payload)) => {
-                    if payload.len() > MAX_OUTGOING {
-                        tracing::error!(shard = id, len = payload.len(), "gateway payload over 4096 bytes dropped; sending it would close the connection");
-                    } else {
-                        queue.push_back(payload);
-                    }
-                }
+                Some(ShardCommand::Send(payload)) => enqueue(queue, payload, id),
                 Some(ShardCommand::Freeze(reply)) => {
                     if let Some(s) = session.as_mut() {
                         s.sequence = conn.handled_seq.unwrap_or(s.sequence);
                     }
                     conn.close(RESUMABLE_CLOSE).await;
                     ctx.info.session.lock().clone_from(session);
-                    return (Exit::Frozen(reply), conn.established);
+                    return (Exit::Frozen(reply), conn.established_at);
                 }
                 Some(ShardCommand::Shutdown(reply)) => {
                     conn.close(1000).await;
-                    return (Exit::Shutdown(Some(reply)), conn.established);
+                    return (Exit::Shutdown(Some(reply)), conn.established_at);
                 }
                 None => {
                     conn.close(1000).await;
-                    return (Exit::Shutdown(None), conn.established);
+                    return (Exit::Shutdown(None), conn.established_at);
                 }
             },
+            acquired = async { if let Some(slot) = identify_slot.as_mut() { slot.await } else { Ok(()) } }, if identify_slot.is_some() => {
+                identify_slot = None;
+                if let Err(e) = acquired {
+                    conn.close(1000).await;
+                    break Exit::Refused(e);
+                }
+                ctx.status(id, ShardStatus::Identifying, None);
+                conn.limiter.force(Instant::now());
+                if let Err(exit) = conn.send_raw(identify_payload(cfg)).await { break exit; }
+            }
             permit = ctx.events.reserve(), if pending.is_some() => {
                 let Ok(permit) = permit else { break Exit::Shutdown(None) };
                 if let Some((event, seq)) = pending.take() {
@@ -582,15 +652,24 @@ async fn connect(cfg: &ShardConfig, session: &mut Option<SessionState>, ctx: &mu
             }
         }
 
+        if identify_slot.is_some() {
+            continue;
+        }
+        let mut failed = None;
         while let Some(front) = queue.front() {
             if !conn.limiter.try_take(Instant::now()) {
                 break;
             }
-            let payload = front.clone();
-            queue.pop_front();
-            if let Err(exit) = conn.send_raw(payload).await {
-                return (exit, conn.established);
+            // Popped only once sent, so a command that hit a dead socket goes out on the next one.
+            if let Err(exit) = conn.send_raw(front.clone()).await {
+                failed = Some(exit);
+                break;
             }
+            queue.pop_front();
+        }
+        // Breaking rather than returning still delivers `pending` and records its sequence.
+        if let Some(exit) = failed {
+            break exit;
         }
     };
 
@@ -605,7 +684,7 @@ async fn connect(cfg: &ShardConfig, session: &mut Option<SessionState>, ctx: &mu
         s.sequence = seq;
     }
     ctx.info.session.lock().clone_from(session);
-    (exit, conn.established)
+    (exit, conn.established_at)
 }
 
 async fn handle(
@@ -638,11 +717,11 @@ async fn handle(
                         });
                         ctx.info.session.lock().clone_from(session);
                     }
-                    conn.established = true;
+                    conn.established_at.get_or_insert_with(Instant::now);
                     ctx.status(id, ShardStatus::Ready, None);
                 }
                 "RESUMED" => {
-                    conn.established = true;
+                    conn.established_at.get_or_insert_with(Instant::now);
                     ctx.status(id, ShardStatus::Resumed, None);
                 }
                 _ => {}
@@ -724,6 +803,19 @@ mod tests {
         l.force(now);
         assert_eq!(l.next_free(), Some(now + SEND_WINDOW));
         assert!(l.try_take(now + SEND_WINDOW));
+    }
+
+    #[test]
+    fn backoff_is_bounded_and_jittered() {
+        assert_eq!(backoff(0), Duration::ZERO);
+        assert_eq!(backoff(1), Duration::ZERO);
+        for failures in 2..100 {
+            let cap = BACKOFF_BASE.saturating_mul(1 << (failures - 1).min(16)).min(BACKOFF_MAX);
+            let samples: Vec<Duration> = (0..50).map(|_| backoff(failures)).collect();
+            assert!(samples.iter().all(|d| *d >= cap / 2 && *d <= cap), "{failures}: {samples:?}");
+            assert!(samples.windows(2).any(|w| w[0] != w[1]), "{failures}: no jitter");
+        }
+        assert!(backoff(u32::MAX) <= BACKOFF_MAX);
     }
 
     #[test]
