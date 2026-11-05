@@ -38,8 +38,6 @@ use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc, oneshot, watch};
 use frame::Kind;
 use tls::Tls;
 
-const PING_EVERY: Duration = Duration::from_secs(15);
-const IDLE_LIMIT: Duration = Duration::from_secs(45);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// A peer that just refused a connection is not dialed again for this long; callers fail fast.
 const REDIAL_BACKOFF: Duration = Duration::from_millis(500);
@@ -89,6 +87,12 @@ pub struct MeshConfig {
     pub link_buffer: usize,
     /// Received messages queued for the application before links stop reading.
     pub inbound_buffer: usize,
+    /// How often an idle link sends a ping so the peer knows it is still there.
+    pub ping_every: Duration,
+    /// A link that receives nothing for this long is treated as dead: its peer vanished
+    /// without closing (host lost, network partition) and its pending requests fail.
+    /// Must be longer than `ping_every`.
+    pub idle_limit: Duration,
 }
 
 impl MeshConfig {
@@ -103,6 +107,8 @@ impl MeshConfig {
             max_frame: 16 * 1024 * 1024,
             link_buffer: 1024,
             inbound_buffer: 4096,
+            ping_every: Duration::from_secs(15),
+            idle_limit: Duration::from_secs(45),
         }
     }
 }
@@ -152,6 +158,8 @@ struct Shared {
     secret: Vec<u8>,
     max_frame: usize,
     link_buffer: usize,
+    ping_every: Duration,
+    idle_limit: Duration,
     tls: Option<Tls>,
     peers: Mutex<HashMap<u32, PeerSlot>>,
     pending: Mutex<HashMap<u64, Pending>>,
@@ -273,6 +281,9 @@ impl Mesh {
         if !(1024..=u32::MAX as usize).contains(&cfg.max_frame) {
             return Err(MeshError::Config("max_frame must be between 1 KiB and 4 GiB".into()));
         }
+        if cfg.ping_every.is_zero() || cfg.idle_limit <= cfg.ping_every {
+            return Err(MeshError::Config("idle_limit must be longer than a non-zero ping_every".into()));
+        }
         if cfg.ports.0 > cfg.ports.1 {
             return Err(MeshError::Config("the port range is empty".into()));
         }
@@ -298,6 +309,8 @@ impl Mesh {
             secret: cfg.secret,
             max_frame: cfg.max_frame,
             link_buffer: cfg.link_buffer.max(1),
+            ping_every: cfg.ping_every,
+            idle_limit: cfg.idle_limit,
             tls,
             peers: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
@@ -528,12 +541,12 @@ fn spawn_link(shared: &Arc<Shared>, peer: u32, io: Box<dyn Io>) -> Option<Arc<Li
     let (tx, rx) = mpsc::channel(shared.link_buffer);
     let link = Arc::new(Link { id: shared.next_link.fetch_add(1, Ordering::Relaxed), peer, tx, closed: watch::Sender::new(false) });
     shared.links.lock().insert(link.id, Arc::clone(&link));
-    tokio::spawn(write_loop(Arc::clone(&link), shared.shutdown.subscribe(), rx, wr));
+    tokio::spawn(write_loop(Arc::clone(&link), shared.shutdown.subscribe(), shared.ping_every, rx, wr));
     tokio::spawn(read_loop(Arc::clone(shared), Arc::clone(&link), rd));
     Some(link)
 }
 
-async fn write_loop<W: AsyncWrite + Unpin>(link: Arc<Link>, mut shutdown: watch::Receiver<bool>, mut rx: mpsc::Receiver<Bytes>, wr: W) {
+async fn write_loop<W: AsyncWrite + Unpin>(link: Arc<Link>, mut shutdown: watch::Receiver<bool>, ping_every: Duration, mut rx: mpsc::Receiver<Bytes>, wr: W) {
     let ping = frame::encode(Kind::Ping, 0, "", &[], usize::MAX).unwrap_or_default();
     let mut closed = link.closed.subscribe();
     let mut w = BufWriter::with_capacity(64 * 1024, wr);
@@ -542,7 +555,7 @@ async fn write_loop<W: AsyncWrite + Unpin>(link: Arc<Link>, mut shutdown: watch:
             biased;
             _ = closed.wait_for(|c| *c) => break,
             _ = shutdown.wait_for(|c| *c) => break,
-            f = tokio::time::timeout(PING_EVERY, rx.recv()) => match f {
+            f = tokio::time::timeout(ping_every, rx.recv()) => match f {
                 Ok(Some(f)) => f,
                 Ok(None) => break,
                 Err(_) => ping.clone(),
@@ -575,7 +588,7 @@ async fn read_loop<R: AsyncRead + Unpin>(shared: Arc<Shared>, link: Arc<Link>, r
         let read = tokio::select! {
             _ = closed.wait_for(|c| *c) => break,
             _ = shutdown.wait_for(|c| *c) => break,
-            f = tokio::time::timeout(IDLE_LIMIT, frame::read(&mut r, shared.max_frame)) => f,
+            f = tokio::time::timeout(shared.idle_limit, frame::read(&mut r, shared.max_frame)) => f,
         };
         let frame = match read {
             Ok(Ok(Some(f))) => f,
