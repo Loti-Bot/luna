@@ -3,6 +3,7 @@ resolver = "3"
 members = ["crates/luna-core", "crates/luna-db", "crates/luna-native"]
 
 [workspace.package]
+# Also the Python package version: pyproject.toml declares it dynamic and maturin reads it here.
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
