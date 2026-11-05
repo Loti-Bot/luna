@@ -1,0 +1,5 @@
+/target
+# The working corpus grows while fuzzing; only the generated seeds/ are tracked.
+/corpus
+/artifacts
+/coverage
