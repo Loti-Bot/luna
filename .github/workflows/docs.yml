@@ -11,19 +11,23 @@ on:
       - "docs/**"
       - "tests/test_docs_coverage.py"
 
-permissions:
-  contents: write
-  pull-requests: write
+permissions: {}
 
 jobs:
   sync:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
     steps:
-      - uses: actions/checkout@v4
+      # No step before create-pull-request needs to push, and that action authenticates its own
+      # git calls with `token`, so the checkout does not have to leave credentials on disk.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           repository: discord/discord-api-docs
           ref: main
           path: upstream
@@ -31,7 +35,7 @@ jobs:
             /developers/
             /LICENSE
           sparse-checkout-cone-mode: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
       - name: Refresh mirrored source
@@ -47,7 +51,7 @@ jobs:
           EOF
       - name: Update endpoint coverage
         run: python scripts/check_docs.py --source docs/_discord-api-docs/developers
-      - uses: peter-evans/create-pull-request@v7
+      - uses: peter-evans/create-pull-request@5f6978faf089d4d20b00c7766989d076bb2fc7f1 # v8.1.1
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           branch: automation/sync-discord-api-docs
