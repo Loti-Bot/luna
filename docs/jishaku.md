@@ -12,25 +12,20 @@ and the `MESSAGE_CONTENT` intent.
 
 ## Turning it on and off
 
-```python
-from luna import Bot
-from luna.jishaku import Feature, JishakuConfig
-
-bot = Bot(token, prefix="!", jishaku=True)
-
-bot = Bot(token, prefix="!", jishaku=JishakuConfig(
-    name="dev",
-    aliases=(),
-    disabled=frozenset({Feature.SHELL}),
-))
+```{literalinclude} snippets/jishaku.py
+:language: python
+:start-after: "# [docs:config]"
+:end-before: "# [/docs:config]"
+:dedent:
 ```
 
 At runtime, from code:
 
-```python
-await bot.enable_jishaku()                       # or enable_jishaku(JishakuConfig(...)) to reconfigure
-await bot.disable_jishaku()
-bot.jishaku                                      # the loaded cog, or None
+```{literalinclude} snippets/jishaku.py
+:language: python
+:start-after: "# [docs:runtime]"
+:end-before: "# [/docs:runtime]"
+:dedent:
 ```
 
 It also works as an extension, so `await bot.load_extension("luna.jishaku")` and
