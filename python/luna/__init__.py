@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from importlib.metadata import version as _dist_version
 
-from luna import commands, database, events, metrics, models, views
+from luna import commands, database, events, log, metrics, models, views
 from luna._native import __version__ as native_version
 from luna.cache import CachePolicy, Limit
 from luna.commands import Cog, Context
@@ -20,6 +20,9 @@ from luna.views import View
 # The Cargo workspace version is the single source of truth. maturin writes it into the
 # distribution metadata in PEP 440 form, so this matches what pip reports for the install.
 __version__: str = _dist_version("luna")
+
+# Core diagnostics reach `logging` without any setup; see luna.log to tune or stop it.
+log.install()
 
 __all__ = (
     "Activity",
@@ -49,6 +52,7 @@ __all__ = (
     "commands",
     "database",
     "events",
+    "log",
     "metrics",
     "models",
     "native_version",
