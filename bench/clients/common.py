@@ -44,6 +44,7 @@ def args() -> argparse.Namespace:
     p.add_argument("--channel", type=int, default=0)
     p.add_argument("--stream", action="store_true", help="wait for !done after !mark")
     p.add_argument("--timeout", type=float, default=300)
+    p.add_argument("--latency", action="store_true", help="time each gateway dispatch (Luna only)")
     return p.parse_args()
 
 
@@ -53,7 +54,13 @@ def mb(n: int) -> float:
 
 def peak() -> int:
     info = _proc.memory_info()
-    return int(getattr(info, "peak_wset", 0) or getattr(info, "rss", 0))
+    if sys.platform == "win32":
+        return int(getattr(info, "peak_wset", 0) or info.rss)
+    # psutil has no peak RSS on POSIX, and the current RSS after a run understates it.
+    import resource  # noqa: PLC0415 - POSIX only
+
+    maxrss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return maxrss if sys.platform == "darwin" else maxrss * 1024  # bytes on macOS, KiB on Linux
 
 
 @dataclass
@@ -110,6 +117,19 @@ class Run:
         print("RESULT " + json.dumps(self.out), flush=True)
         sys.stdout.flush()
         os._exit(0)
+
+
+def latency_summary(ns: list[int]) -> dict[str, float]:
+    ns.sort()
+    return {
+        "n": len(ns),
+        "p50_us": round(ns[len(ns) // 2] / 1000, 2),
+        "p99_us": round(ns[int(len(ns) * 0.99)] / 1000, 2),
+        "max_us": round(ns[-1] / 1000, 2),
+    }
+
+
+SLOW_CALL_S = 0.005
 
 
 async def rest_test(run: Run, fetch: Callable[[], Awaitable[object]], rounds: int = 20, per_round: int = 25) -> None:
