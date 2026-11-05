@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from importlib.metadata import version as _dist_version
+
 from luna import commands, database, events, metrics, models, views
 from luna._native import __version__ as native_version
 from luna.cache import CachePolicy, Limit
@@ -15,7 +17,9 @@ from luna.runtime.config import Activity, Presence, RestConfig, ShardConfig, Sna
 from luna.runtime.intents import Intents
 from luna.views import View
 
-__version__ = "0.1.0"
+# The Cargo workspace version is the single source of truth. maturin writes it into the
+# distribution metadata in PEP 440 form, so this matches what pip reports for the install.
+__version__: str = _dist_version("luna")
 
 __all__ = (
     "Activity",
