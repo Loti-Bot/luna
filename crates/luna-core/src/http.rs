@@ -161,6 +161,9 @@ pub struct RestResponse {
     pub status: u16,
     pub body: Bytes,
     pub retry_after: Option<Duration>,
+    /// `x-request-id`, or Cloudflare's `cf-ray` when Discord does not send one. Quote it when
+    /// reporting a failed request to Discord.
+    pub request_id: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -396,6 +399,9 @@ impl RestClient {
             let status = response.status().as_u16();
             let headers = BucketHeaders::parse(response.headers());
             let retry_header = response.headers().get(RETRY_AFTER).and_then(|v| v.to_str().ok()).and_then(parse_seconds);
+            let request_id = ["x-request-id", "cf-ray"]
+                .into_iter()
+                .find_map(|name| response.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_owned));
             let body = response.bytes().await.map_err(|e| transport_error(&e))?;
             self.buckets.update(&req.route, ticket, &headers);
 
@@ -409,7 +415,7 @@ impl RestClient {
             match status {
                 200..=299 => {
                     self.counters.success.fetch_add(1, Ordering::Relaxed);
-                    return Ok(RestResponse { status, body, retry_after: None });
+                    return Ok(RestResponse { status, body, retry_after: None, request_id });
                 }
                 429 => {
                     self.counters.rate_limited.fetch_add(1, Ordering::Relaxed);
@@ -433,7 +439,7 @@ impl RestClient {
                         attempt += 1;
                         continue;
                     }
-                    return Ok(RestResponse { status, body, retry_after: Some(retry_after) });
+                    return Ok(RestResponse { status, body, retry_after: Some(retry_after), request_id });
                 }
                 401 => {
                     self.counters.client_errors.fetch_add(1, Ordering::Relaxed);
@@ -442,7 +448,7 @@ impl RestClient {
                         tracing::error!("Discord rejected the bot token; disabling authenticated requests");
                         self.token_rejected.store(true, Ordering::Relaxed);
                     }
-                    return Ok(RestResponse { status, body, retry_after: None });
+                    return Ok(RestResponse { status, body, retry_after: None, request_id });
                 }
                 404 if req.route.webhook_id.is_some() => {
                     self.counters.client_errors.fetch_add(1, Ordering::Relaxed);
@@ -451,7 +457,7 @@ impl RestClient {
                         dead.clear();
                     }
                     dead.extend(req.route.webhook_id);
-                    return Ok(RestResponse { status, body, retry_after: None });
+                    return Ok(RestResponse { status, body, retry_after: None, request_id });
                 }
                 500 | 502 | 503 | 504 if attempt < self.config.max_retries => {
                     self.counters.server_errors.fetch_add(1, Ordering::Relaxed);
@@ -461,7 +467,7 @@ impl RestClient {
                 _ => {
                     let counter = if status >= 500 { &self.counters.server_errors } else { &self.counters.client_errors };
                     counter.fetch_add(1, Ordering::Relaxed);
-                    return Ok(RestResponse { status, body, retry_after: None });
+                    return Ok(RestResponse { status, body, retry_after: None, request_id });
                 }
             }
         }

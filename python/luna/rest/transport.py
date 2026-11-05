@@ -97,7 +97,13 @@ class Transport:
         )
         if 200 <= response.status < 300:  # noqa: PLR2004
             return response
-        raise http_error(response.status, response.body, response.retry_after)
+        raise http_error(
+            response.status,
+            response.body,
+            response.retry_after,
+            route=f"{route.method} {route.template}",
+            request_id=response.request_id,
+        )
 
     async def raw(
         self,
