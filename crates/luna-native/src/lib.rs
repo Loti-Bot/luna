@@ -4,6 +4,7 @@ mod cache;
 mod database;
 mod errors;
 mod gateway;
+mod logging;
 mod mesh;
 mod redis;
 mod rest;
@@ -24,6 +25,7 @@ fn shard_for_guild(guild_id: u64, shard_count: u32) -> u32 {
 
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    logging::register(m)?;
     errors::register(m)?;
     m.add_class::<rest::RestClient>()?;
     m.add_class::<rest::RestResponse>()?;
