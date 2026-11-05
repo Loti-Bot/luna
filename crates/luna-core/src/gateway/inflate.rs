@@ -162,7 +162,14 @@ impl Inflater {
                 self.output.reserve_exact(want.min(self.max_size - self.output.len()));
             }
             let (in_before, out_before) = (self.z.total_in(), self.z.total_out());
-            let status = self.z.decompress_vec(&self.input[offset..], &mut self.output, FlushDecompress::Sync)?;
+            let status = match self.z.decompress_vec(&self.input[offset..], &mut self.output, FlushDecompress::Sync) {
+                Ok(status) => status,
+                Err(e) => {
+                    // Otherwise the bad bytes stay buffered and every later frame fails on them too.
+                    self.input.clear();
+                    return Err(e.into());
+                }
+            };
             let read = usize::try_from(self.z.total_in() - in_before).unwrap_or(usize::MAX);
             offset += read;
             let has_room = self.output.len() < self.output.capacity();
@@ -175,6 +182,10 @@ impl Inflater {
             self.input = Vec::new();
         } else {
             self.input.clear();
+        }
+        // `reserve_exact` may hand back more capacity than asked, and the inflater fills all of it.
+        if self.output.len() > self.max_size {
+            return Err(InflateError::TooLarge(self.max_size));
         }
         Ok(Some(&self.output))
     }

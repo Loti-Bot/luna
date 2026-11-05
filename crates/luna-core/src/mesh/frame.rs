@@ -8,12 +8,14 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 
 use super::MeshError;
 
-pub(crate) const HEADER: usize = 1 + 8 + 2;
-pub(crate) const MAX_TOPIC: usize = 256;
+pub const HEADER: usize = 1 + 8 + 2;
+pub const MAX_TOPIC: usize = 256;
+/// Frames up to this size are read into a buffer of their declared length in one go.
+const EAGER_READ: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
-pub(crate) enum Kind {
+pub enum Kind {
     /// Fire and forget; no reply is expected.
     Message = 1,
     Request = 2,
@@ -38,14 +40,14 @@ impl Kind {
 }
 
 #[derive(Debug)]
-pub(crate) struct Frame {
+pub struct Frame {
     pub kind: Kind,
     pub id: u64,
     pub topic: String,
     pub body: Bytes,
 }
 
-pub(crate) fn encode(kind: Kind, id: u64, topic: &str, body: &[u8], max_frame: usize) -> Result<Bytes, MeshError> {
+pub fn encode(kind: Kind, id: u64, topic: &str, body: &[u8], max_frame: usize) -> Result<Bytes, MeshError> {
     if topic.len() > MAX_TOPIC {
         return Err(MeshError::Config(format!("topic is longer than {MAX_TOPIC} bytes")));
     }
@@ -66,13 +68,13 @@ pub(crate) fn encode(kind: Kind, id: u64, topic: &str, body: &[u8], max_frame: u
 }
 
 /// Reads one frame, or `None` on a clean end of stream between frames.
-pub(crate) async fn read<R: AsyncRead + Unpin>(r: &mut R, max_frame: usize) -> Result<Option<Frame>, MeshError> {
+pub async fn read<R: AsyncRead + Unpin>(r: &mut R, max_frame: usize) -> Result<Option<Frame>, MeshError> {
     let mut len = [0u8; 4];
-    match r.read_exact(&mut len).await {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e.into()),
+    // Only an end of stream before the first byte is clean; one inside the prefix is truncation.
+    if r.read(&mut len[..1]).await? == 0 {
+        return Ok(None);
     }
+    r.read_exact(&mut len[1..]).await?;
     let len = u32::from_le_bytes(len) as usize;
     if len > max_frame {
         return Err(MeshError::TooLarge { size: len, max: max_frame });
@@ -80,9 +82,20 @@ pub(crate) async fn read<R: AsyncRead + Unpin>(r: &mut R, max_frame: usize) -> R
     if len < HEADER {
         return Err(MeshError::Protocol("frame shorter than its header"));
     }
-    let mut buf = BytesMut::zeroed(len);
-    r.read_exact(&mut buf).await?;
-    let mut buf = buf.freeze();
+    let mut buf = if len <= EAGER_READ {
+        let mut buf = BytesMut::zeroed(len);
+        r.read_exact(&mut buf).await?;
+        buf.freeze()
+    } else {
+        // The length is the peer's claim. Grow with the bytes that actually arrive so a peer
+        // cannot make every link reserve `max_frame` by sending four bytes and stalling.
+        let mut buf = Vec::with_capacity(EAGER_READ);
+        (&mut *r).take(len as u64).read_to_end(&mut buf).await?;
+        if buf.len() < len {
+            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+        }
+        Bytes::from(buf)
+    };
     let kind = Kind::from_u8(buf[0]).ok_or(MeshError::Protocol("unknown frame kind"))?;
     let id = u64::from_le_bytes(buf[1..9].try_into().unwrap_or_default());
     let topic_len = usize::from(u16::from_le_bytes([buf[9], buf[10]]));
