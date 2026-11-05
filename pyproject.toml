@@ -20,12 +20,16 @@ classifiers = [
     "Framework :: AsyncIO",
 ]
 
+[project.optional-dependencies]
+otel = ["opentelemetry-api>=1.27"]
+
 [project.scripts]
 luna-supervisor = "luna.cluster.__main__:main"
 luna-node = "luna.cluster.node:main"
 
 [dependency-groups]
-dev = ["basedpyright>=1.31", "pytest>=8.4", "pytest-cov>=6", "ruff>=0.13"]
+# opentelemetry-sdk is here so the otel sink is type checked and tested; users opt in via the extra.
+dev = ["basedpyright>=1.31", "opentelemetry-sdk>=1.27", "pytest>=8.4", "pytest-cov>=6", "ruff>=0.13"]
 
 [tool.maturin]
 manifest-path = "crates/luna-native/Cargo.toml"
