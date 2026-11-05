@@ -10,8 +10,12 @@ this host uses to reach the supervisor.
 
 If the supervisor goes away, the node closes its workers the way a local supervisor's exit
 would (sessions are kept and, with Redis, saved for whoever runs those shards next), then keeps
-reconnecting. The node only ever runs its own ``command``; the supervisor chooses which shards,
-never what code. Variables the supervisor sends are limited to ``LUNA_*`` names.
+reconnecting. Workers still running ``close_grace`` seconds later are killed. The supervisor
+moves a lost node's clusters elsewhere after its ``node_grace``, so keep ``close_grace`` below
+it: that is what stops a cut-off node and its replacement from running the same shards.
+
+The node only ever runs its own ``command``; the supervisor chooses which shards, never what
+code. Variables the supervisor sends are limited to ``LUNA_*`` names.
 """
 
 from __future__ import annotations
@@ -52,13 +56,12 @@ from luna.cluster.link import (
     open_link,
 )
 from luna.cluster.mesh import MeshSettings
-from luna.cluster.protocol import Freeze, Start, decode_supervisor, encode
+from luna.cluster.protocol import Freeze, Start, decode_supervisor, encode, spawn_worker
 
 __all__ = ("NodeAgent", "main")
 
 _log = logging.getLogger("luna.cluster.node")
 _LINK_TIMEOUT = 20.0
-_CLOSE_GRACE = 60.0
 # The node owns these; a supervisor cannot point a worker's mesh elsewhere.
 _RESERVED = ("LUNA_MESH_",)
 
@@ -88,6 +91,8 @@ class NodeAgent:
     server_hostname: str | None = None
     handoff_dir: Path = field(default_factory=lambda: Path(tempfile.mkdtemp(prefix="luna-node-handoff-")))
     env: Mapping[str, str] = field(default_factory=lambda: dict(os.environ))
+    close_grace: float = 10.0
+    """Seconds workers get to close after losing the supervisor before they are killed."""
     workers: dict[str, _Worker] = field(default_factory=dict[str, _Worker])
     _stopping: bool = False
 
@@ -170,13 +175,7 @@ class NodeAgent:
     ) -> None:
         allowed = {k: v for k, v in env.items() if k.startswith("LUNA_") and not k.startswith(_RESERVED)}
         try:
-            process = await asyncio.create_subprocess_exec(
-                *self.command,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=None,
-                env={**self.env, **allowed, **mesh.env()},
-            )
+            process = await spawn_worker(self.command, {**self.env, **allowed, **mesh.env()})
         except OSError as e:
             link.send(SpawnFailed(key, str(e)))
             return
@@ -229,15 +228,20 @@ class NodeAgent:
         for w in workers:
             if w.process.stdin is not None:
                 w.process.stdin.close()
-        for w in workers:
+
+        # One deadline for all of them: the supervisor's node_grace runs for the whole node.
+        async def release(w: _Worker) -> None:
             try:
-                async with asyncio.timeout(_CLOSE_GRACE):
+                async with asyncio.timeout(self.close_grace):
                     _ = await w.process.wait()
             except TimeoutError:
                 with contextlib.suppress(ProcessLookupError):
                     w.process.kill()
+                _ = await w.process.wait()
             if w.relay is not None:
                 _ = w.relay.cancel()
+
+        _ = await asyncio.gather(*(release(w) for w in workers))
         self.workers.clear()
 
 

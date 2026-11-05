@@ -258,7 +258,7 @@ def test_clusters_across_nodes_talk_and_fail_over(monkeypatch: pytest.MonkeyPatc
             assert census.text == "[0, 1]"
 
             # Rolling restart keeps each cluster on its host and the mesh follows the new ports.
-            await sup.rolling_restart()
+            assert await sup.rolling_restart()
             assert sorted(w.node for w in sup.workers.values()) == ["east", "west"]
             reply = (await sup.forward("ask", ["0"], cluster=1))[1]
             assert reply.ok, reply.text
