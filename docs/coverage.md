@@ -11,7 +11,7 @@ reference, or the source link to inspect the exact mirrored page used for this r
 
 ## [Change Log](https://docs.discord.com/developers/change-log)
 
-<a href="/_static/developers/change-log.mdx">Mirrored source</a>
+<a href="_static/developers/change-log.mdx">Mirrored source</a>
 
 | Supported | Method | Endpoint | Luna implementation |
 | --- | --- | --- | --- |
@@ -21,7 +21,7 @@ reference, or the source link to inspect the exact mirrored page used for this r
 
 ## [Gateway](https://docs.discord.com/developers/events/gateway)
 
-<a href="/_static/developers/events/gateway.mdx">Mirrored source</a>
+<a href="_static/developers/events/gateway.mdx">Mirrored source</a>
 
 | Supported | Method | Endpoint | Luna implementation |
 | --- | --- | --- | --- |
@@ -30,7 +30,7 @@ reference, or the source link to inspect the exact mirrored page used for this r
 
 ## [Application Commands](https://docs.discord.com/developers/interactions/application-commands)
 
-<a href="/_static/developers/interactions/application-commands.mdx">Mirrored source</a>
+<a href="_static/developers/interactions/application-commands.mdx">Mirrored source</a>
 
 | Supported | Method | Endpoint | Luna implementation |
 | --- | --- | --- | --- |
@@ -52,7 +52,7 @@ reference, or the source link to inspect the exact mirrored page used for this r
 
 ## [Receiving And Responding](https://docs.discord.com/developers/interactions/receiving-and-responding)
 
-<a href="/_static/developers/interactions/receiving-and-responding.mdx">Mirrored source</a>
+<a href="_static/developers/interactions/receiving-and-responding.mdx">Mirrored source</a>
 
 | Supported | Method | Endpoint | Luna implementation |
 | --- | --- | --- | --- |
@@ -67,7 +67,7 @@ reference, or the source link to inspect the exact mirrored page used for this r
 
 ## [Application Identity Profile](https://docs.discord.com/developers/resources/application-identity-profile)
 
-<a href="/_static/developers/resources/application-identity-profile.mdx">Mirrored source</a>
+<a href="_static/developers/resources/application-identity-profile.mdx">Mirrored source</a>
 
 | Supported | Method | Endpoint | Luna implementation |
 | --- | --- | --- | --- |
@@ -79,7 +79,7 @@ reference, or the source link to inspect the exact mirrored page used for this r
 
 ## [Application Role Connection Metadata](https://docs.discord.com/developers/resources/application-role-connection-metadata)
 
-<a href="/_static/developers/resources/application-role-connection-metadata.mdx">Mirrored source</a>
+<a href="_static/developers/resources/application-role-connection-metadata.mdx">Mirrored source</a>
 
 | Supported | Method | Endpoint | Luna implementation |
 | --- | --- | --- | --- |
@@ -88,7 +88,7 @@ reference, or the source link to inspect the exact mirrored page used for this r
 
 ## [Application](https://docs.discord.com/developers/resources/application)
 
-<a href="/_static/developers/resources/application.mdx">Mirrored source</a>
+<a href="_static/developers/resources/application.mdx">Mirrored source</a>
 
 | Supported | Method | Endpoint | Luna implementation |
 | --- | --- | --- | --- |
@@ -98,7 +98,7 @@ reference, or the source link to inspect the exact mirrored page used for this r
 
 ## [Audit Log](https://docs.discord.com/developers/resources/audit-log)
 
-<a href="/_static/developers/resources/audit-log.mdx">Mirrored source</a>
+<a href="_static/developers/resources/audit-log.mdx">Mirrored source</a>
 
 | Supported | Method | Endpoint | Luna implementation |
 | --- | --- | --- | --- |
@@ -106,7 +106,7 @@ reference, or the source link to inspect the exact mirrored page used for this r
 
 ## [Auto Moderation](https://docs.discord.com/developers/resources/auto-moderation)
 
-<a href="/_static/developers/resources/auto-moderation.mdx">Mirrored source</a>
+<a href="_static/developers/resources/auto-moderation.mdx">Mirrored source</a>
 
 | Supported | Method | Endpoint | Luna implementation |
 | --- | --- | --- | --- |
@@ -118,7 +118,7 @@ reference, or the source link to inspect the exact mirrored page used for this r
 
 ## [Channel](https://docs.discord.com/developers/resources/channel)
 
-<a href="/_static/developers/resources/channel.mdx">Mirrored source</a>
+<a href="_static/developers/resources/channel.mdx">Mirrored source</a>
 
 | Supported | Method | Endpoint | Luna implementation |
 | --- | --- | --- | --- |
@@ -150,7 +150,7 @@ reference, or the source link to inspect the exact mirrored page used for this r
 
 ## [Emoji](https://docs.discord.com/developers/resources/emoji)
 
-<a href="/_static/developers/resources/emoji.mdx">Mirrored source</a>
+<a href="_static/developers/resources/emoji.mdx">Mirrored source</a>
 
 | Supported | Method | Endpoint | Luna implementation |
 | --- | --- | --- | --- |
@@ -167,7 +167,7 @@ reference, or the source link to inspect the exact mirrored page used for this r
 
 ## [Entitlement](https://docs.discord.com/developers/resources/entitlement)
 
-<a href="/_static/developers/resources/entitlement.mdx">Mirrored source</a>
+<a href="_static/developers/resources/entitlement.mdx">Mirrored source</a>
 
 | Supported | Method | Endpoint | Luna implementation |
 | --- | --- | --- | --- |
@@ -179,7 +179,7 @@ reference, or the source link to inspect the exact mirrored page used for this r
 
 ## [Guild Scheduled Event](https://docs.discord.com/developers/resources/guild-scheduled-event)
 
-<a href="/_static/developers/resources/guild-scheduled-event.mdx">Mirrored source</a>
+<a href="_static/developers/resources/guild-scheduled-event.mdx">Mirrored source</a>
 
 | Supported | Method | Endpoint | Luna implementation |
 | --- | --- | --- | --- |
@@ -192,7 +192,7 @@ reference, or the source link to inspect the exact mirrored page used for this r
 
 ## [Guild Template](https://docs.discord.com/developers/resources/guild-template)
 
-<a href="/_static/developers/resources/guild-template.mdx">Mirrored source</a>
+<a href="_static/developers/resources/guild-template.mdx">Mirrored source</a>
 
 | Supported | Method | Endpoint | Luna implementation |
 | --- | --- | --- | --- |
@@ -205,15 +205,15 @@ reference, or the source link to inspect the exact mirrored page used for this r
 
 ## [Guild](https://docs.discord.com/developers/resources/guild)
 
-<a href="/_static/developers/resources/guild.mdx">Mirrored source</a>
+<a href="_static/developers/resources/guild.mdx">Mirrored source</a>
 
 | Supported | Method | Endpoint | Luna implementation |
 | --- | --- | --- | --- |
 | yes | `DELETE` | `/guilds/{}/bans/{}` | [`_ban_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/moderation.py#L129) |
 | yes | `DELETE` | `/guilds/{}/integrations/{}` | [`delete_integration`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/guilds.py#L77) |
-| yes | `DELETE` | `/guilds/{}/members/{}` | [`_member_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/members.py#L93) |
-| yes | `DELETE` | `/guilds/{}/members/{}/roles/{}` | [`_member_role_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/members.py#L97) |
-| yes | `DELETE` | `/guilds/{}/roles/{}` | [`_role_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/roles.py#L55) |
+| yes | `DELETE` | `/guilds/{}/members/{}` | [`_member_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/members.py#L97) |
+| yes | `DELETE` | `/guilds/{}/members/{}/roles/{}` | [`_member_role_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/members.py#L101) |
+| yes | `DELETE` | `/guilds/{}/roles/{}` | [`_role_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/roles.py#L59) |
 | yes | `GET` | `/guilds/{}` | [`get_guild`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/guilds.py#L45) |
 | yes | `GET` | `/guilds/{}/bans` | [`get_bans`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/moderation.py#L44) |
 | yes | `GET` | `/guilds/{}/bans/{}` | [`_ban_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/moderation.py#L129) |
@@ -221,17 +221,17 @@ reference, or the source link to inspect the exact mirrored page used for this r
 | yes | `GET` | `/guilds/{}/integrations` | [`get_integrations`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/guilds.py#L72) |
 | yes | `GET` | `/guilds/{}/invites` | [`get_guild_invites`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/invites.py#L62) |
 | yes | `GET` | `/guilds/{}/members` | [`list_members`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/members.py#L37) |
-| yes | `GET` | `/guilds/{}/members/search` | [`search_members`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/members.py#L42) |
-| yes | `GET` | `/guilds/{}/members/{}` | [`_member_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/members.py#L93) |
+| yes | `GET` | `/guilds/{}/members/search` | [`search_members`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/members.py#L44) |
+| yes | `GET` | `/guilds/{}/members/{}` | [`_member_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/members.py#L97) |
 | yes | `GET` | `/guilds/{}/onboarding` | [`get_onboarding`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/guilds.py#L117) |
-| yes | `GET` | `/guilds/{}/permissions/member/{}` | [`get_member_permissions`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/members.py#L78) |
-| yes | `GET` | `/guilds/{}/permissions/role/{}` | [`get_role_permissions`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/roles.py#L49) |
+| yes | `GET` | `/guilds/{}/permissions/member/{}` | [`get_member_permissions`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/members.py#L82) |
+| yes | `GET` | `/guilds/{}/permissions/role/{}` | [`get_role_permissions`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/roles.py#L53) |
 | yes | `GET` | `/guilds/{}/preview` | [`get_guild_preview`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/guilds.py#L49) |
 | yes | `GET` | `/guilds/{}/prune` | [`get_prune_count`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/moderation.py#L71) |
 | yes | `GET` | `/guilds/{}/regions` | [`get_guild_voice_regions`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/voice.py#L39) |
 | yes | `GET` | `/guilds/{}/roles` | [`get_roles`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/roles.py#L21) |
-| yes | `GET` | `/guilds/{}/roles/member-counts` | [`get_role_member_counts`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/roles.py#L44) |
-| yes | `GET` | `/guilds/{}/roles/{}` | [`_role_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/roles.py#L55) |
+| yes | `GET` | `/guilds/{}/roles/member-counts` | [`get_role_member_counts`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/roles.py#L48) |
+| yes | `GET` | `/guilds/{}/roles/{}` | [`_role_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/roles.py#L59) |
 | yes | `GET` | `/guilds/{}/threads/active` | [`list_active_guild_threads`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/threads.py#L110) |
 | yes | `GET` | `/guilds/{}/vanity-url` | [`get_vanity_invite`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/invites.py#L66) |
 | yes | `GET` | `/guilds/{}/welcome-screen` | [`get_welcome_screen`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/guilds.py#L107) |
@@ -240,26 +240,26 @@ reference, or the source link to inspect the exact mirrored page used for this r
 | yes | `GET` | `/guilds/{}/widget.png` | [`get_widget_image`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/guilds.py#L102) |
 | yes | `PATCH` | `/guilds/{}` | [`edit_guild`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/guilds.py#L52) |
 | yes | `PATCH` | `/guilds/{}/channels` | [`edit_channel_positions`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/guilds.py#L66) |
-| yes | `PATCH` | `/guilds/{}/members/@me` | [`edit_current_member`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/members.py#L58) |
-| yes | `PATCH` | `/guilds/{}/members/@me/nick` | [`edit_current_nick`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/members.py#L64) |
-| yes | `PATCH` | `/guilds/{}/members/{}` | [`_member_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/members.py#L93) |
-| yes | `PATCH` | `/guilds/{}/roles` | [`edit_role_positions`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/roles.py#L34) |
-| yes | `PATCH` | `/guilds/{}/roles/{}` | [`_role_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/roles.py#L55) |
+| yes | `PATCH` | `/guilds/{}/members/@me` | [`edit_current_member`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/members.py#L62) |
+| yes | `PATCH` | `/guilds/{}/members/@me/nick` | [`edit_current_nick`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/members.py#L68) |
+| yes | `PATCH` | `/guilds/{}/members/{}` | [`_member_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/members.py#L97) |
+| yes | `PATCH` | `/guilds/{}/roles` | [`edit_role_positions`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/roles.py#L38) |
+| yes | `PATCH` | `/guilds/{}/roles/{}` | [`_role_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/roles.py#L59) |
 | yes | `PATCH` | `/guilds/{}/welcome-screen` | [`edit_welcome_screen`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/guilds.py#L111) |
 | yes | `PATCH` | `/guilds/{}/widget` | [`edit_widget`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/guilds.py#L91) |
 | yes | `POST` | `/guilds/{}/bulk-ban` | [`bulk_ban`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/moderation.py#L67) |
 | yes | `POST` | `/guilds/{}/channels` | [`create_guild_channel`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/guilds.py#L60) |
 | yes | `POST` | `/guilds/{}/prune` | [`begin_prune`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/moderation.py#L80) |
-| yes | `POST` | `/guilds/{}/roles` | [`create_role`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/roles.py#L27) |
+| yes | `POST` | `/guilds/{}/roles` | [`create_role`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/roles.py#L29) |
 | yes | `PUT` | `/guilds/{}/bans/{}` | [`_ban_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/moderation.py#L129) |
 | yes | `PUT` | `/guilds/{}/incident-actions` | [`edit_incident_actions`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/moderation.py#L85) |
-| yes | `PUT` | `/guilds/{}/members/{}` | [`_member_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/members.py#L93) |
-| yes | `PUT` | `/guilds/{}/members/{}/roles/{}` | [`_member_role_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/members.py#L97) |
+| yes | `PUT` | `/guilds/{}/members/{}` | [`_member_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/members.py#L97) |
+| yes | `PUT` | `/guilds/{}/members/{}/roles/{}` | [`_member_role_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/members.py#L101) |
 | yes | `PUT` | `/guilds/{}/onboarding` | [`edit_onboarding`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/guilds.py#L121) |
 
 ## [Invite](https://docs.discord.com/developers/resources/invite)
 
-<a href="/_static/developers/resources/invite.mdx">Mirrored source</a>
+<a href="_static/developers/resources/invite.mdx">Mirrored source</a>
 
 | Supported | Method | Endpoint | Luna implementation |
 | --- | --- | --- | --- |
@@ -275,7 +275,7 @@ reference, or the source link to inspect the exact mirrored page used for this r
 
 ## [Lobby](https://docs.discord.com/developers/resources/lobby)
 
-<a href="/_static/developers/resources/lobby.mdx">Mirrored source</a>
+<a href="_static/developers/resources/lobby.mdx">Mirrored source</a>
 
 | Supported | Method | Endpoint | Luna implementation |
 | --- | --- | --- | --- |
@@ -297,7 +297,7 @@ reference, or the source link to inspect the exact mirrored page used for this r
 
 ## [Message](https://docs.discord.com/developers/resources/message)
 
-<a href="/_static/developers/resources/message.mdx">Mirrored source</a>
+<a href="_static/developers/resources/message.mdx">Mirrored source</a>
 
 | Supported | Method | Endpoint | Luna implementation |
 | --- | --- | --- | --- |
@@ -318,7 +318,7 @@ reference, or the source link to inspect the exact mirrored page used for this r
 
 ## [Poll](https://docs.discord.com/developers/resources/poll)
 
-<a href="/_static/developers/resources/poll.mdx">Mirrored source</a>
+<a href="_static/developers/resources/poll.mdx">Mirrored source</a>
 
 | Supported | Method | Endpoint | Luna implementation |
 | --- | --- | --- | --- |
@@ -327,7 +327,7 @@ reference, or the source link to inspect the exact mirrored page used for this r
 
 ## [Sku](https://docs.discord.com/developers/resources/sku)
 
-<a href="/_static/developers/resources/sku.mdx">Mirrored source</a>
+<a href="_static/developers/resources/sku.mdx">Mirrored source</a>
 
 | Supported | Method | Endpoint | Luna implementation |
 | --- | --- | --- | --- |
@@ -335,7 +335,7 @@ reference, or the source link to inspect the exact mirrored page used for this r
 
 ## [Soundboard](https://docs.discord.com/developers/resources/soundboard)
 
-<a href="/_static/developers/resources/soundboard.mdx">Mirrored source</a>
+<a href="_static/developers/resources/soundboard.mdx">Mirrored source</a>
 
 | Supported | Method | Endpoint | Luna implementation |
 | --- | --- | --- | --- |
@@ -349,7 +349,7 @@ reference, or the source link to inspect the exact mirrored page used for this r
 
 ## [Stage Instance](https://docs.discord.com/developers/resources/stage-instance)
 
-<a href="/_static/developers/resources/stage-instance.mdx">Mirrored source</a>
+<a href="_static/developers/resources/stage-instance.mdx">Mirrored source</a>
 
 | Supported | Method | Endpoint | Luna implementation |
 | --- | --- | --- | --- |
@@ -360,7 +360,7 @@ reference, or the source link to inspect the exact mirrored page used for this r
 
 ## [Sticker](https://docs.discord.com/developers/resources/sticker)
 
-<a href="/_static/developers/resources/sticker.mdx">Mirrored source</a>
+<a href="_static/developers/resources/sticker.mdx">Mirrored source</a>
 
 | Supported | Method | Endpoint | Luna implementation |
 | --- | --- | --- | --- |
@@ -375,7 +375,7 @@ reference, or the source link to inspect the exact mirrored page used for this r
 
 ## [Subscription](https://docs.discord.com/developers/resources/subscription)
 
-<a href="/_static/developers/resources/subscription.mdx">Mirrored source</a>
+<a href="_static/developers/resources/subscription.mdx">Mirrored source</a>
 
 | Supported | Method | Endpoint | Luna implementation |
 | --- | --- | --- | --- |
@@ -384,7 +384,7 @@ reference, or the source link to inspect the exact mirrored page used for this r
 
 ## [User](https://docs.discord.com/developers/resources/user)
 
-<a href="/_static/developers/resources/user.mdx">Mirrored source</a>
+<a href="_static/developers/resources/user.mdx">Mirrored source</a>
 
 | Supported | Method | Endpoint | Luna implementation |
 | --- | --- | --- | --- |
@@ -394,7 +394,7 @@ reference, or the source link to inspect the exact mirrored page used for this r
 | yes | `GET` | `/users/@me/applications/{}/role-connection` | [`get_role_connection`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/applications.py#L70) |
 | yes | `GET` | `/users/@me/connections` | [`get_connections`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/users.py#L77) |
 | yes | `GET` | `/users/@me/guilds` | [`get_current_user_guilds`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/users.py#L36) |
-| yes | `GET` | `/users/@me/guilds/{}/member` | [`get_current_user_member`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/members.py#L87) |
+| yes | `GET` | `/users/@me/guilds/{}/member` | [`get_current_user_member`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/members.py#L91) |
 | yes | `GET` | `/users/{}` | [`get_user`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/users.py#L54) |
 | yes | `PATCH` | `/users/@me` | [`edit_current_user`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/users.py#L57) |
 | yes | `POST` | `/users/@me/channels` | [`create_dm`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/users.py#L63) |
@@ -402,7 +402,7 @@ reference, or the source link to inspect the exact mirrored page used for this r
 
 ## [Voice](https://docs.discord.com/developers/resources/voice)
 
-<a href="/_static/developers/resources/voice.mdx">Mirrored source</a>
+<a href="_static/developers/resources/voice.mdx">Mirrored source</a>
 
 | Supported | Method | Endpoint | Luna implementation |
 | --- | --- | --- | --- |
@@ -414,7 +414,7 @@ reference, or the source link to inspect the exact mirrored page used for this r
 
 ## [Webhook](https://docs.discord.com/developers/resources/webhook)
 
-<a href="/_static/developers/resources/webhook.mdx">Mirrored source</a>
+<a href="_static/developers/resources/webhook.mdx">Mirrored source</a>
 
 | Supported | Method | Endpoint | Luna implementation |
 | --- | --- | --- | --- |
@@ -432,7 +432,7 @@ reference, or the source link to inspect the exact mirrored page used for this r
 
 ## [Oauth2](https://docs.discord.com/developers/topics/oauth2)
 
-<a href="/_static/developers/topics/oauth2.mdx">Mirrored source</a>
+<a href="_static/developers/topics/oauth2.mdx">Mirrored source</a>
 
 | Supported | Method | Endpoint | Luna implementation |
 | --- | --- | --- | --- |
