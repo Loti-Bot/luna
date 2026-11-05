@@ -12,7 +12,7 @@ from luna import Bot, CachePolicy, Cog, Context, Embed, Intents, Limit, Permissi
 from luna.commands import CommandError, Option, cooldown, has_permissions, hybrid_command, hybrid_group, listen
 from luna.events import GuildCreate, LoopBlocked, MessageCreate, ShardStatus
 from luna.metrics import MetricsSink, PostHogSink, PrometheusSink
-from luna.models import EmbedImage, EmbedField
+from luna.models import EmbedField, EmbedImage
 
 log = logging.getLogger("example")
 
@@ -32,7 +32,12 @@ class General(Cog[Bot]):
     async def avatar(self, ctx: Context[Bot], user: User | None = None) -> None:
         target = user or ctx.author
         url = target.avatar_url()
-        embed = Embed(title=target.display_name, url=url, image=EmbedImage(url=url), fields=[EmbedField(name="meow", value="test", inline=True)])
+        embed = Embed(
+            title=target.display_name,
+            url=url,
+            image=EmbedImage(url=url),
+            fields=[EmbedField(name="meow", value="test", inline=True)],
+        )
         _ = await ctx.send(embed=embed)
 
     @hybrid_group(description="Moderation tools", guild_only=True)

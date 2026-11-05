@@ -75,6 +75,16 @@ ignore = [
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["PLR2004", "SLF001", "INP001", "S106", "EM101", "TRY003"]
 "examples/**" = ["INP001", "T201"]
+# Standalone scripts run by path, not packages; they report results on stdout.
+"bench/**" = ["INP001", "T201"]
+# Command callbacks must accept ctx even when the benchmark ignores it.
+"bench/clients/*_client.py" = ["ARG001"]
+# Seeded RNG makes the replayed traffic reproducible; nothing here is secret.
+"bench/gen.py" = ["S311"]
+# Launches the bench's own interpreters and bun with fixed arguments.
+"bench/run.py" = ["S603", "S607"]
+# Sphinx reads these module-level names; docs/ is not a package.
+"docs/conf.py" = ["INP001", "A001"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
