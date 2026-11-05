@@ -13,6 +13,14 @@ mod frame;
 mod handshake;
 mod tls;
 
+/// The mesh wire parsers, reachable from property tests and fuzz targets. Not a stable API.
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod fuzzing {
+    pub use super::frame::{Frame, HEADER, Kind, MAX_TOPIC, encode, read};
+    pub use super::handshake::{accept, dial};
+}
+
 pub use tls::TlsFiles;
 
 use std::collections::HashMap;

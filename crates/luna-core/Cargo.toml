@@ -10,6 +10,8 @@ rust-version.workspace = true
 default = ["redis", "voice"]
 redis = ["dep:redis"]
 voice = ["dep:songbird", "dep:symphonia", "dep:async-trait"]
+# Exposes the private mesh frame and handshake parsers to tests/ and fuzz/. Not a stable API.
+fuzzing = []
 
 [dependencies]
 async-trait = { workspace = true, optional = true }
@@ -41,6 +43,9 @@ zstd.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+# Turns on `fuzzing` for this crate's own integration tests; normal builds never see it.
+luna-core = { path = ".", default-features = false, features = ["fuzzing"] }
+proptest.workspace = true
 
 [lints.rust]
 unsafe_code = "forbid"
