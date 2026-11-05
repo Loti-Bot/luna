@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::future::join_all;
 use parking_lot::Mutex;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -14,6 +15,9 @@ use super::counts::{EventCount, EventCounts};
 use super::filter::{EventFilter, MessageRule};
 use super::shard::{self, SessionState, ShardCommand, ShardConfig, ShardContext, ShardEvent, ShardInfo, ShardStatus};
 use crate::cache::Cache;
+
+/// How long shutdown waits for shards to close cleanly before aborting them.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 pub struct ManagerConfig {
@@ -201,12 +205,7 @@ impl ShardManager {
                 })
                 .collect()
         };
-        let mut sessions = Vec::with_capacity(replies.len());
-        for rx in replies {
-            if let Ok(Some(state)) = rx.await {
-                sessions.push(state);
-            }
-        }
+        let mut sessions: Vec<SessionState> = join_all(replies).await.into_iter().filter_map(|r| r.ok().flatten()).collect();
         sessions.sort_unstable_by_key(|s| s.shard_id);
         sessions
     }
@@ -224,12 +223,13 @@ impl ShardManager {
                 })
                 .unzip()
         };
-        for rx in replies {
-            let _ = tokio::time::timeout(Duration::from_secs(5), rx).await;
-        }
-        for task in tasks {
+        // One deadline for all shards; waiting on each in turn made shutdown take 5s per stuck shard.
+        let _ = tokio::time::timeout(SHUTDOWN_GRACE, join_all(replies)).await;
+        for task in &tasks {
             task.abort();
         }
+        // Awaiting the aborted tasks means none outlive shutdown, even one that ignored the request.
+        let _ = join_all(tasks).await;
     }
 
     pub fn set_event_names(&self, names: Option<HashSet<Box<str>>>) {
