@@ -118,5 +118,10 @@ and point it at an installed Visual Studio 2022:
 $env:CMAKE_GENERATOR = "Visual Studio 17 2022"; uv sync
 ```
 
+**`test_tls_mesh_and_link_with_ip_certificates` fails with `Can't open "Z:/extlib/.../openssl.cnf"`**
+(Windows). The test runs the first `openssl` on `PATH`, and Strawberry Perl's copy points at a
+config file that does not exist. Put Git's OpenSSL (`C:\Program Files\Git\usr\bin`) ahead of
+Strawberry on `PATH`, or set `OPENSSL_CONF` to any existing, possibly empty, file.
+
 **`Failed to spawn: ruff`** from pre-commit. The hooks use the ruff in `.venv`; run
 `just setup` first.
