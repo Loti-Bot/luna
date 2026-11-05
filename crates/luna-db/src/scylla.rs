@@ -7,6 +7,7 @@
 //! backends. Unique constraints besides the primary key, auto ids and multi-statement
 //! transactions have no Scylla equivalent and are refused.
 
+use std::borrow::Cow;
 use std::fmt::{Display, Write as _};
 use std::sync::Arc;
 
@@ -140,6 +141,51 @@ fn to_cql(value: &Value) -> Option<CqlValue> {
     })
 }
 
+/// CQL timestamps hold milliseconds. Every timestamp is cut to that on the way in, in records,
+/// updates and filters alike, so a record written with microseconds is found again by the
+/// same value and `create` returns what a later read returns.
+fn to_millis(value: &Value) -> Value {
+    match value {
+        Value::Timestamp(t) => chrono::DateTime::from_timestamp_millis(t.timestamp_millis()).map_or(Value::Null, Value::Timestamp),
+        other => other.clone(),
+    }
+}
+
+fn has_timestamps(model: &Model) -> bool {
+    model.fields.iter().any(|f| f.kind == Kind::Timestamp)
+}
+
+fn row_millis(row: &Row) -> Row {
+    row.iter().map(to_millis).collect()
+}
+
+fn changes_millis(changes: &[Change]) -> Vec<Change> {
+    changes
+        .iter()
+        .map(|c| match c {
+            Change::Set(f, v) => Change::Set(*f, to_millis(v)),
+            Change::Arith(..) => c.clone(),
+        })
+        .collect()
+}
+
+fn filter_millis(filter: &Filter) -> Filter {
+    match filter {
+        Filter::And(parts) => Filter::And(parts.iter().map(filter_millis).collect()),
+        Filter::Or(parts) => Filter::Or(parts.iter().map(filter_millis).collect()),
+        Filter::Not(inner) => Filter::Not(Box::new(filter_millis(inner))),
+        Filter::Compare { field, op, value } => Filter::Compare { field: *field, op: *op, value: to_millis(value) },
+        Filter::In { field, values, negated } => Filter::In { field: *field, values: values.iter().map(to_millis).collect(), negated: *negated },
+        Filter::All | Filter::Null { .. } | Filter::Text { .. } => filter.clone(),
+    }
+}
+
+/// Whether a record that reads `value` may hold nothing in the column: required fields added by
+/// `push()` are null on older rows, and `from_cql` reads those as the default.
+fn may_be_unset(model: &Model, field: usize, value: &Value) -> bool {
+    !model.fields[field].nullable && model.defaults[field].as_ref() == Some(value)
+}
+
 fn from_cql(model: &Model, field: usize, cell: Option<CqlValue>) -> Result<Value> {
     let f = &model.fields[field];
     let corrupt = || DbError::Backend(format!("{}.{} holds a value that does not match the model", model.name, f.name));
@@ -221,8 +267,14 @@ fn plan(model: &Model, filter: &Filter) -> Plan {
         }
     }
     if used.is_empty() {
-        // No partition restriction: fall back to one equality on a secondary index.
-        if let Some(i) = model.indexes.iter().find_map(|idx| eq(idx[0])) {
+        // No partition restriction: fall back to one equality on a secondary index. Not for a
+        // field's default, though: rows written before push() added the column hold null there,
+        // read as the default, and are missing from the index.
+        let unset_default = |i: usize| match parts[i] {
+            Filter::Compare { field, value, .. } => may_be_unset(model, *field, value),
+            _ => false,
+        };
+        if let Some(i) = model.indexes.iter().find_map(|idx| eq(idx[0]).filter(|&i| !unset_default(i))) {
             used.push(i);
         }
         single = false;
@@ -253,6 +305,54 @@ fn plan(model: &Model, filter: &Filter) -> Plan {
     out
 }
 
+/// Scylla's default `max_partition_key_restrictions_per_query`: a query naming more partitions
+/// than this is refused.
+const MAX_PARTITION_KEYS: usize = 100;
+
+fn distinct(values: &[Value]) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::with_capacity(values.len());
+    for v in values {
+        if !out.contains(v) {
+            out.push(v.clone());
+        }
+    }
+    out
+}
+
+/// Splits the largest top-level `IN` on a partition key column, when the plan would send more
+/// than [`MAX_PARTITION_KEYS`] partitions, into filters that each stay under the limit.
+/// The chunks hold distinct values, so the row sets are disjoint.
+fn split_partition_in(model: &Model, filter: &Filter) -> Option<Vec<Filter>> {
+    let parts = conjuncts(filter);
+    let mut widths = Vec::with_capacity(model.partition.len());
+    for &col in &model.partition {
+        let width = parts.iter().enumerate().find_map(|(i, p)| match p {
+            Filter::Compare { field, op: CmpOp::Eq, .. } if *field == col => Some((i, 1)),
+            Filter::In { field, values, negated: false } if *field == col && !values.is_empty() => Some((i, values.len())),
+            _ => None,
+        });
+        // Without a restriction on every partition column, the plan does not use them.
+        widths.push(width?);
+    }
+    let product = widths.iter().fold(1_usize, |acc, (_, n)| acc.saturating_mul(*n));
+    if product <= MAX_PARTITION_KEYS {
+        return None;
+    }
+    let &(at, width) = widths.iter().max_by_key(|(_, n)| *n)?;
+    let Filter::In { field, values, .. } = parts[at] else { return None };
+    let chunk = (MAX_PARTITION_KEYS / (product / width).max(1)).max(1);
+    Some(
+        distinct(values)
+            .chunks(chunk)
+            .map(|c| {
+                let mut each: Vec<Filter> = parts.iter().map(|p| (*p).clone()).collect();
+                each[at] = Filter::In { field: *field, values: c.to_vec(), negated: false };
+                Filter::and(each)
+            })
+            .collect(),
+    )
+}
+
 /// Rewrites a top-level `field IN (a, b)` on an indexed field into one filter per value.
 fn split_indexed_in(model: &Model, filter: &Filter) -> Option<Vec<Filter>> {
     let parts = conjuncts(filter);
@@ -260,18 +360,12 @@ fn split_indexed_in(model: &Model, filter: &Filter) -> Option<Vec<Filter>> {
         Filter::In { field, values, negated: false } if model.indexes.iter().any(|idx| idx[0] == *field) => Some((i, *field, values)),
         _ => None,
     })?;
-    let mut distinct: Vec<&Value> = Vec::with_capacity(values.len());
-    for v in values {
-        if !distinct.contains(&v) {
-            distinct.push(v);
-        }
-    }
     Some(
-        distinct
+        distinct(values)
             .into_iter()
             .map(|v| {
                 let mut each: Vec<Filter> = parts.iter().map(|p| (*p).clone()).collect();
-                each[at] = Filter::Compare { field, op: CmpOp::Eq, value: v.clone() };
+                each[at] = Filter::Compare { field, op: CmpOp::Eq, value: v };
                 Filter::and(each)
             })
             .collect(),
@@ -299,6 +393,14 @@ impl ScyllaStore {
         Ok(Self { session: CachingSession::from(session, 512), keyspace: target.keyspace, replication_factor: target.replication_factor })
     }
 
+    fn filter<'f>(model: &Model, filter: &'f Filter) -> Cow<'f, Filter> {
+        if has_timestamps(model) { Cow::Owned(filter_millis(filter)) } else { Cow::Borrowed(filter) }
+    }
+
+    fn changes<'c>(model: &Model, changes: &'c [Change]) -> Cow<'c, [Change]> {
+        if has_timestamps(model) { Cow::Owned(changes_millis(changes)) } else { Cow::Borrowed(changes) }
+    }
+
     fn table(&self, model: &Model) -> String {
         format!("{}.{}", quote(&self.keyspace), quote(&model.table))
     }
@@ -314,6 +416,13 @@ impl ScyllaStore {
     /// Streams the rows the plan selects and keeps those the whole filter matches. Stops early
     /// once `limit` rows matched, which callers only pass when the order needs no sorting.
     async fn scan(&self, model: &Model, filter: &Filter, limit: Option<usize>) -> Result<Vec<Row>> {
+        if let Some(split) = split_partition_in(model, filter) {
+            let mut out = Vec::new();
+            for f in split {
+                out.extend(Box::pin(self.scan(model, &f, None)).await?);
+            }
+            return Ok(out);
+        }
         let plan = plan(model, filter);
         if plan.clause.is_empty()
             && let Some(split) = split_indexed_in(model, filter)
@@ -397,7 +506,8 @@ impl ScyllaStore {
             let col = quote(&model.fields[f].column);
             if !conditions.iter().any(|existing: &String| existing.starts_with(&col)) {
                 values.push(to_cql(&current[f]));
-                conditions.push(format!("{col} = ?"));
+                // A default read from an unset column is stored as null, which `= ?` never matches.
+                conditions.push(if may_be_unset(model, f, &current[f]) { format!("{col} IN (?, null)") } else { format!("{col} = ?") });
             }
         }
         let condition = if conditions.is_empty() { "EXISTS".to_owned() } else { conditions.join(" AND ") };
@@ -439,6 +549,7 @@ impl ScyllaStore {
 #[async_trait]
 impl Executor for ScyllaStore {
     async fn find(&self, model: &Model, find: &Find) -> Result<Vec<Row>> {
+        let find = &Find { filter: Self::filter(model, &find.filter).into_owned(), ..find.clone() };
         let in_order = find.order.is_empty() && plan(model, &find.filter).single_partition;
         let limit = find.take.filter(|_| in_order).and_then(|t| usize::try_from(t.saturating_add(find.skip)).ok());
         let rows = self.scan(model, &find.filter, limit).await?;
@@ -446,8 +557,9 @@ impl Executor for ScyllaStore {
     }
 
     async fn count(&self, model: &Model, filter: &Filter) -> Result<u64> {
+        let filter = &*Self::filter(model, filter);
         let p = plan(model, filter);
-        if !p.exact {
+        if !p.exact || split_partition_in(model, filter).is_some() {
             return Ok(self.scan(model, filter, None).await?.len() as u64);
         }
         let cql = format!("SELECT COUNT(*) FROM {}{}", self.table(model), p.clause);
@@ -459,6 +571,7 @@ impl Executor for ScyllaStore {
     /// Without `skip_duplicates`, keys are checked up front so a batch with a duplicate writes
     /// nothing; a key created concurrently after the check still fails that one row.
     async fn insert(&self, model: &Model, rows: Vec<Row>, skip_duplicates: bool) -> Result<Vec<Row>> {
+        let rows: Vec<Row> = if has_timestamps(model) { rows.iter().map(row_millis).collect() } else { rows };
         let violation = || DbError::UniqueViolation { model: model.name.clone(), fields: model.names(model.primary_key()) };
         if !skip_duplicates && rows.len() > 1 {
             let mut seen = std::collections::HashSet::new();
@@ -481,6 +594,7 @@ impl Executor for ScyllaStore {
     }
 
     async fn update(&self, model: &Model, filter: &Filter, changes: &[Change], output: Output) -> Result<Affected> {
+        let (filter, changes) = (&*Self::filter(model, filter), &*Self::changes(model, changes));
         let mut affected = Affected::default();
         for row in self.scan(model, filter, None).await? {
             if let Some(new) = self.update_one(model, row, changes).await? {
@@ -494,6 +608,7 @@ impl Executor for ScyllaStore {
     }
 
     async fn delete(&self, model: &Model, filter: &Filter, output: Output) -> Result<Affected> {
+        let filter = &*Self::filter(model, filter);
         let mut affected = Affected::default();
         for row in self.scan(model, filter, None).await? {
             let mut values = Vec::new();
@@ -509,6 +624,8 @@ impl Executor for ScyllaStore {
     }
 
     async fn upsert(&self, model: &Model, _key: usize, create: Row, changes: &[Change]) -> Result<Row> {
+        let create = if has_timestamps(model) { row_millis(&create) } else { create };
+        let changes = &*Self::changes(model, changes);
         for _ in 0..CAS_ATTEMPTS {
             match self.get(model, &create).await? {
                 None => {
@@ -538,12 +655,16 @@ impl Store for ScyllaStore {
         check_schema(schema)?;
         let mut changes = Vec::new();
         if !self.keyspace_exists().await? {
-            self.ddl(format!(
+            let create = format!(
                 "CREATE KEYSPACE IF NOT EXISTS {} WITH replication = {{'class': 'NetworkTopologyStrategy', 'replication_factor': {}}}",
                 quote(&self.keyspace),
                 self.replication_factor
-            ))
-            .await?;
+            );
+            // Scylla 6 puts new keyspaces on tablets, which refuse the lightweight transactions
+            // every write here relies on. Cassandra and older Scylla do not know the option.
+            if self.ddl(format!("{create} AND tablets = {{'enabled': false}}")).await.is_err() {
+                self.ddl(create).await?;
+            }
             changes.push(format!("created keyspace {}", self.keyspace));
         }
         for model in &schema.models {
@@ -637,6 +758,52 @@ mod tests {
         let p = plan(m, &Filter::parse(m, Some(&json!({"guild_id": {"in": [1, 2]}}))).unwrap());
         assert_eq!(p.clause, r#" WHERE "guild_id" IN (?, ?)"#);
         assert!(!p.single_partition);
+    }
+
+    #[test]
+    fn splits_partition_key_lists_over_the_server_limit() {
+        let s = schema();
+        let m = s.model("Warn").unwrap();
+        let few = Filter::parse(m, Some(&json!({"guild_id": {"in": (0..100).collect::<Vec<_>>()}}))).unwrap();
+        assert!(split_partition_in(m, &few).is_none());
+        let ids: Vec<i64> = (0..250).chain(0..10).collect();
+        let many = Filter::parse(m, Some(&json!({"guild_id": {"in": ids}, "reason": "x"}))).unwrap();
+        let split = split_partition_in(m, &many).unwrap();
+        let sizes: Vec<usize> = split
+            .iter()
+            .map(|f| match conjuncts(f)[0] {
+                Filter::In { values, .. } => values.len(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(sizes, [100, 100, 50], "duplicates dropped, other conditions kept");
+        assert!(split.iter().all(|f| conjuncts(f).len() == 2));
+        let unplanned = Filter::parse(m, Some(&json!({"user_id": {"in": (0..500).collect::<Vec<_>>()}}))).unwrap();
+        assert!(split_partition_in(m, &unplanned).is_none(), "only lists the plan would send");
+    }
+
+    #[test]
+    fn a_default_is_not_looked_up_in_the_index() {
+        let s = Schema::from_json(
+            br#"{"models":[{"name":"P","table":"p","primary_key":["id"],"indexes":[["level"]],"fields":[
+                {"name":"id","column":"id","kind":"int"},
+                {"name":"level","column":"level","kind":"int","default":1}]}]}"#,
+        )
+        .unwrap();
+        let m = s.model("P").unwrap();
+        let p = plan(m, &Filter::parse(m, Some(&json!({"level": 5}))).unwrap());
+        assert_eq!(p.clause, r#" WHERE "level" = ?"#);
+        let p = plan(m, &Filter::parse(m, Some(&json!({"level": 1}))).unwrap());
+        assert!(p.clause.is_empty() && !p.exact, "rows from before push() hold null, not 1");
+    }
+
+    #[test]
+    fn timestamps_are_cut_to_milliseconds_in_filters_too() {
+        let s = schema();
+        let m = s.model("Warn").unwrap();
+        let f = Filter::parse(m, Some(&json!({"at": {"in": ["2026-01-01T00:00:00.123456Z"]}}))).unwrap();
+        let Filter::In { values, .. } = filter_millis(&f) else { panic!() };
+        assert_eq!(values[0].to_json(), json!("2026-01-01T00:00:00.123000Z"));
     }
 
     #[test]
