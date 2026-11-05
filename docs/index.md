@@ -13,7 +13,7 @@ limiting, cache, and snapshots run in Rust.
 - [Development mode](dev-mode.md): reload edited extensions without restarting the bot.
 - [Discord API coverage](coverage.md): compare typed REST wrappers with the documented HTTP API.
 - [Discord API reference mirror](https://github.com/discord/discord-api-docs): the source snapshot used
-  for coverage is published in the <a href="/_static/SOURCE.md">local source mirror</a>.
+  for coverage is published in the <a href="_static/SOURCE.md">local source mirror</a>.
 
 ```{toctree}
 :maxdepth: 1
