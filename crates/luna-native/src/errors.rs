@@ -30,6 +30,33 @@ pub fn rest(err: RestError) -> PyErr {
     }
 }
 
+/// Like [`rest`], with the same details also set as attributes so callers need not unpack
+/// `args`: `route` ("METHOD /template", never IDs or tokens) on every error, plus `retry_after`
+/// on `RequestsHalted` and `webhook_id` on `DeadWebhook`.
+pub fn rest_on(err: RestError, route: &str) -> PyErr {
+    let extra: Option<(&str, f64)> = match &err {
+        RestError::Halted(wait) => Some(("retry_after", wait.as_secs_f64())),
+        _ => None,
+    };
+    let webhook = match &err {
+        RestError::DeadWebhook(id) => Some(*id),
+        _ => None,
+    };
+    let py_err = rest(err);
+    Python::attach(|py| {
+        let value = py_err.value(py);
+        // setattr on a fresh exception instance cannot fail short of memory exhaustion, and a
+        // missing attribute is better than replacing the real error with that one.
+        let _ = value.setattr("route", route);
+        if let Some((name, v)) = extra {
+            let _ = value.setattr(name, v);
+        }
+        if let Some(id) = webhook {
+            let _ = value.setattr("webhook_id", id);
+        }
+    });
+    py_err
+}
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = m.py();
     m.add("LunaNativeError", py.get_type::<LunaNativeError>())?;
@@ -45,5 +72,17 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("DatabaseError", py.get_type::<DatabaseError>())?;
     m.add("MeshError", py.get_type::<MeshError>())?;
     m.add("MeshRemoteError", py.get_type::<MeshRemoteError>())?;
+    // Class-level defaults, so the attributes `rest_on` sets exist on every instance, including
+    // ones raised without a route or constructed in Python.
+    for ty in [
+        py.get_type::<RequestsHalted>(),
+        py.get_type::<TokenRejected>(),
+        py.get_type::<DeadWebhook>(),
+        py.get_type::<TransportError>(),
+    ] {
+        ty.setattr("route", py.None())?;
+    }
+    py.get_type::<RequestsHalted>().setattr("retry_after", 0.0)?;
+    py.get_type::<DeadWebhook>().setattr("webhook_id", py.None())?;
     Ok(())
 }
