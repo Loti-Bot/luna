@@ -35,7 +35,7 @@ pub fn plan(total_shards: u32, clusters: u32, max_concurrency: u32) -> Vec<Vec<u
 pub mod redis_backend {
     //! Coordination through Redis for bots whose shards run in several processes or hosts.
     //!
-    //! `rediss://` verifies the server certificate and hostname against WebPKI roots.
+    //! `rediss://` verifies the server certificate and hostname against `WebPKI` roots.
 
     use std::time::Duration;
 
