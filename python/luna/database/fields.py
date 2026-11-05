@@ -239,9 +239,11 @@ def related(
     offset: int = 0,
     include: Iterable[object] = (),
 ) -> Include:
-    """A relation to include, narrowed down. ``limit`` and ``offset`` count per record::
+    """A relation to include, narrowed down. ``limit`` and ``offset`` count per record.
 
-    related(Member.warnings, Warning.active == True, order_by=desc(Warning.id), limit=5)
+    ::
+
+        related(Member.warnings, Warning.active == True, order_by=desc(Warning.id), limit=5)
     """
     if not isinstance(field, RelationField):
         raise QueryError(f"related() takes a relation such as Member.warnings, got {field!r}")
