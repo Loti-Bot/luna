@@ -1,0 +1,87 @@
+name: Database backends
+
+# Runs the luna-db conformance suite and the Python database tests against every backend,
+# Postgres and Scylla included. Without this workflow those two only run where someone has a
+# server at hand, and their tests skip silently everywhere else.
+
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - ".github/workflows/db.yml"
+      - "Cargo.lock"
+      - "crates/luna-db/**"
+      - "crates/luna-native/**"
+      - "python/luna/database/**"
+      - "tests/test_database.py"
+      - "pyproject.toml"
+      - "uv.lock"
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: db-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # The servers come from crates/luna-db/compose.yaml, the same file used for local runs.
+  # Service containers cannot pass Scylla its command-line flags or Postgres its time zone.
+  COMPOSE_FILE: crates/luna-db/compose.yaml
+  LUNA_TEST_POSTGRES: postgres://luna:luna@127.0.0.1:54320/luna
+  LUNA_TEST_SCYLLA: scylla://127.0.0.1:59042/luna_test
+  # A missing or unreachable server fails the run instead of skipping its backend.
+  LUNA_REQUIRE_SERVERS: "1"
+
+jobs:
+  conformance:
+    name: Rust conformance (memory, JSON, SQLite, Postgres, Scylla)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # Scylla takes a minute to boot; start it before compiling and wait for it after.
+      - name: Start Postgres and Scylla
+        run: docker compose up -d
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build tests
+        run: cargo test -p luna-db --no-run
+      - name: Wait for the servers
+        run: docker compose up -d --wait --wait-timeout 300
+      - name: Test
+        run: cargo test -p luna-db -- --nocapture
+      - name: Server logs
+        if: failure()
+        run: docker compose logs --tail 200
+
+  python:
+    name: Python database tests (every backend)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Start Postgres and Scylla
+        run: docker compose up -d
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.13"
+      - name: Build the native extension
+        run: uv sync --locked
+      - name: Wait for the servers
+        run: docker compose up -d --wait --wait-timeout 300
+      - name: Test
+        run: uv run pytest tests/test_database.py -v -rs
+      - name: Server logs
+        if: failure()
+        run: docker compose logs --tail 200
