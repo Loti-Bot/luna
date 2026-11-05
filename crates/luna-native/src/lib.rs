@@ -62,5 +62,10 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(plan_clusters, m)?)?;
     m.add_function(wrap_pyfunction!(shard_for_guild, m)?)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
+    // Lets `luna doctor` flag a debug build, which is several times slower than release.
+    m.add(
+        "__build_profile__",
+        if cfg!(debug_assertions) { "debug" } else { "release" },
+    )?;
     Ok(())
 }
