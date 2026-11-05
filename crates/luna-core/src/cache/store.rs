@@ -243,6 +243,29 @@ impl<K: Eq + Hash + Copy, V> Store<K, V> {
         self.enforce_capacity(&mut map);
     }
 
+    /// Inserts many entries with the same result as calling [`Store::insert`] for each, but
+    /// takes the lock once per chunk. Entries for which `unchanged(old, new)` holds are left
+    /// as they are, like a caller that peeks before inserting.
+    pub fn insert_many(&self, entries: impl IntoIterator<Item = (K, V)>, now: u32, unchanged: impl Fn(&V, &V) -> bool) {
+        // Bounded so a 100k-member guild does not block readers for the whole batch.
+        const CHUNK: usize = 1024;
+        let mut entries = entries.into_iter().peekable();
+        while entries.peek().is_some() {
+            let mut map = self.map.write();
+            if !map.policy.enabled {
+                return;
+            }
+            for (key, value) in entries.by_ref().take(CHUNK) {
+                if map.slots.get(&key).is_some_and(|s| unchanged(&s.value, &value)) {
+                    continue;
+                }
+                let slot = Slot { value: Arc::new(value), touched: AtomicU32::new(now.min(PINNED - 1)), written: now };
+                map.insert(self.group, key, slot);
+                self.enforce_capacity(&mut map);
+            }
+        }
+    }
+
     /// Replaces an existing entry with `f(old)`. Missing entries are left missing.
     pub fn update(&self, key: &K, now: u32, f: impl FnOnce(&V) -> V) -> bool {
         let mut map = self.map.write();
