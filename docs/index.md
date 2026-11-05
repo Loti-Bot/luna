@@ -10,6 +10,7 @@ limiting, cache, and snapshots run in Rust.
 - [Logging, errors and metrics](observability.md): see what the Rust core is doing, and what each exception carries.
 - [Command line](cli.md): `luna new`, `luna doctor`, `luna commands diff|sync` and the supervisor.
 - [Jishaku](jishaku.md): the owner-only `jsk` debugging commands, and how to toggle them.
+- [Development mode](dev-mode.md): reload edited extensions without restarting the bot.
 - [Discord API coverage](coverage.md): compare typed REST wrappers with the documented HTTP API.
 - [Discord API reference mirror](https://github.com/discord/discord-api-docs): the source snapshot used
   for coverage is published in the <a href="/_static/SOURCE.md">local source mirror</a>.
@@ -23,6 +24,7 @@ observability
 cli
 jishaku
 testing
+dev-mode
 coverage
 ```
 
