@@ -123,7 +123,8 @@ pub fn decode(bytes: &[u8], max_bytes: u64, key: Option<&SnapshotKey>) -> Result
     let header = bytes.get(..HEADER_LEN).ok_or(SnapshotError::Corrupt)?;
     let Header { len, signed } = check_header(header, max_bytes)?;
     let body_end = usize::try_from(len).ok().and_then(|l| l.checked_add(HEADER_LEN)).ok_or(SnapshotError::Corrupt)?;
-    if bytes.len() != body_end + if signed { TAG_LEN } else { 0 } {
+    // `len` is only bounded by `max_bytes`, which callers may set to `u64::MAX`.
+    if Some(bytes.len()) != body_end.checked_add(if signed { TAG_LEN } else { 0 }) {
         return Err(SnapshotError::Corrupt);
     }
     if let Some(key) = key {
