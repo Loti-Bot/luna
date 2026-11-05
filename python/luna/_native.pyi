@@ -5,6 +5,7 @@ from os import PathLike
 from typing import Literal, final
 
 __version__: str
+__build_profile__: Literal["debug", "release"]
 
 class LunaNativeError(Exception): ...
 class RequestsHalted(LunaNativeError): ...
