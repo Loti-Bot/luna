@@ -458,3 +458,24 @@ def test_shard_ranges_are_compact_in_logs() -> None:
     assert _ranges([]) == "[]"
     assert _ranges([3]) == "3"
     assert _ranges([0, 1, 2, 5, 7, 8]) == "0-2,5,7-8"
+
+
+@pytest.mark.xfail(strict=True, reason="bug: autocomplete cuts choice names to 100 characters but not string values")
+def test_autocomplete_values_respect_discords_length_limit() -> None:
+    async def main() -> _Response:
+        async with FakeDiscord(discord(lambda _m, _p: (204, {}, b""))) as fake:
+            bot = make_bot(fake)
+
+            @bot.slash_command(description="Pick")
+            async def pick(ctx: Context[Bot], item: Annotated[str, Option(description="Item")]) -> None:
+                del ctx, item
+
+            @pick.autocomplete("item")
+            async def items(ctx: Context[Bot], current: str) -> list[Choice]:
+                del ctx
+                return [Choice("long", current * 150)]
+
+            await bot.process_interaction(autocomplete("a"))
+            return msgspec.json.decode(fake.bodies[0], type=_Response)
+
+    assert len(asyncio.run(main()).data.choices[0].value) <= 100
