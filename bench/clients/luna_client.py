@@ -6,12 +6,12 @@ import asyncio  # noqa: E402
 import sys  # noqa: E402
 from pathlib import Path  # noqa: E402
 
+import luna.runtime.bot as luna_bot  # noqa: E402
 from luna import Bot, CachePolicy, Context, Intents, Limit, RestConfig, ShardConfig  # noqa: E402
 from luna.events import MessageCreate, Ready  # noqa: E402
-import luna.runtime.bot as luna_bot  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).parent))
-from common import Run, args, rest_test, watchdog  # noqa: E402
+from common import Run, args, latency_summary, rest_test, watchdog  # noqa: E402
 
 run = Run(T0, args(), "luna")
 run.imported()
@@ -41,6 +41,25 @@ bot = Bot(
 )
 
 
+dispatch_ns: list[int] = []
+if a.latency:
+    # Time from a decoded gateway frame reaching Python until its listeners and commands are
+    # scheduled: the per-event cost Luna adds before user code runs. Only the stream after !mark
+    # counts, so startup GUILD_CREATEs do not mix into the distribution.
+    _on_dispatch = bot._on_dispatch  # noqa: SLF001
+    _ns = time.perf_counter_ns
+
+    async def _timed(ev):  # noqa: ANN001, ANN202
+        if run.out.get("mark_s") is None:
+            return await _on_dispatch(ev)
+        t = _ns()
+        await _on_dispatch(ev)
+        dispatch_ns.append(_ns() - t)
+        return None
+
+    bot._on_dispatch = _timed  # noqa: SLF001  # pyright: ignore[reportAttributeAccessIssue]
+
+
 @bot.listen(Ready)
 async def on_ready(_: Ready) -> None:
     run.ready()
@@ -54,12 +73,12 @@ if a.listen:
 
 
 @bot.command()
-async def ping(ctx: Context[Bot]) -> None:
+async def ping(ctx: Context[Bot]) -> None:  # noqa: ARG001 - commands receive their context
     run.pings += 1
 
 
 @bot.command()
-async def mark(ctx: Context[Bot]) -> None:
+async def mark(ctx: Context[Bot]) -> None:  # noqa: ARG001 - commands receive their context
     if not run.mark():
         return
     if a.rest:
@@ -69,7 +88,7 @@ async def mark(ctx: Context[Bot]) -> None:
 
 
 @bot.command()
-async def done(ctx: Context[Bot]) -> None:
+async def done(ctx: Context[Bot]) -> None:  # noqa: ARG001 - commands receive their context
     run.finish()
 
 
@@ -86,10 +105,13 @@ def counts() -> dict[str, int]:
 
 async def main() -> None:
     run.done = asyncio.Event()
-    _ = asyncio.create_task(watchdog(run))
+    watch = asyncio.create_task(watchdog(run))
     await bot.prepare()
     await bot.connect()
     _ = await run.done.wait()
+    if dispatch_ns:
+        run.out["dispatch"] = latency_summary(dispatch_ns)
+    _ = watch.cancel()
     run.emit(counts())
 
 
