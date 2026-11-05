@@ -312,8 +312,9 @@ impl Cache {
         Self { inner: Arc::new(CoreCache::new(policy.inner.clone())) }
     }
 
-    fn set_policy(&self, policy: &CachePolicy) {
-        self.inner.set_policy(policy.inner.clone());
+    fn set_policy(&self, py: Python<'_>, policy: &CachePolicy) {
+        let policy = policy.inner.clone();
+        py.detach(|| self.inner.set_policy(policy));
     }
 
     fn current_user(&self) -> Option<User> {
@@ -371,40 +372,47 @@ impl Cache {
         self.inner.guild_role_ids(guild_id).into_iter().filter_map(|id| self.inner.roles.get(&id, now)).map(|inner| Role { inner }).collect()
     }
 
-    fn guild_members(&self, guild_id: u64) -> Vec<Member> {
-        self.inner.members.group_values(guild_id).into_iter().map(|inner| Member { inner }).collect()
+    fn guild_members(&self, py: Python<'_>, guild_id: u64) -> Vec<Member> {
+        py.detach(|| self.inner.members.group_values(guild_id).into_iter().map(|inner| Member { inner }).collect())
     }
 
-    fn guild_emojis(&self, guild_id: u64) -> Vec<Emoji> {
-        self.inner.emojis.group_values(guild_id).into_iter().map(|inner| Emoji { inner }).collect()
+    fn guild_emojis(&self, py: Python<'_>, guild_id: u64) -> Vec<Emoji> {
+        py.detach(|| self.inner.emojis.group_values(guild_id).into_iter().map(|inner| Emoji { inner }).collect())
     }
 
-    fn channel_voice_states(&self, channel_id: u64) -> Vec<VoiceState> {
-        self.inner.voice_states.filter_values(|v| id(v.channel_id) == Some(channel_id)).into_iter().map(|inner| VoiceState { inner }).collect()
+    fn channel_voice_states(&self, py: Python<'_>, channel_id: u64) -> Vec<VoiceState> {
+        // Scans every voice state, so other Python threads run meanwhile.
+        py.detach(|| self.inner.voice_states.filter_values(|v| id(v.channel_id) == Some(channel_id)).into_iter().map(|inner| VoiceState { inner }).collect())
     }
 
     /// Feeds a dispatch by hand. Shards do this automatically.
-    fn apply(&self, event: &str, data: &str) -> PyResult<()> {
-        let raw = serde_json::value::RawValue::from_string(data.to_owned()).map_err(|e| PyValueError::new_err(e.to_string()))?;
-        self.inner.apply(event, &raw);
+    fn apply(&self, py: Python<'_>, event: &str, data: &str) -> PyResult<()> {
+        // A large GUILD_CREATE takes hundreds of milliseconds; other Python threads keep running.
+        // The text is validated where it lies instead of being copied into an owned RawValue.
+        py.detach(|| -> Result<(), String> {
+            let raw: &serde_json::value::RawValue = serde_json::from_str(data).map_err(|e| e.to_string())?;
+            self.inner.apply(event, raw);
+            Ok(())
+        })
+        .map_err(PyValueError::new_err)
+    }
+
+    fn sweep(&self, py: Python<'_>) -> usize {
+        py.detach(|| self.inner.sweep())
+    }
+
+    fn clear(&self, py: Python<'_>, resource: &str) -> PyResult<()> {
+        let kind = kind(resource)?;
+        py.detach(|| self.inner.clear(kind));
         Ok(())
     }
 
-    fn sweep(&self) -> usize {
-        self.inner.sweep()
+    fn clear_all(&self, py: Python<'_>) {
+        py.detach(|| self.inner.clear_all());
     }
 
-    fn clear(&self, resource: &str) -> PyResult<()> {
-        self.inner.clear(kind(resource)?);
-        Ok(())
-    }
-
-    fn clear_all(&self) {
-        self.inner.clear_all();
-    }
-
-    fn evict_guild(&self, guild_id: u64) {
-        self.inner.evict_guild(guild_id);
+    fn evict_guild(&self, py: Python<'_>, guild_id: u64) {
+        py.detach(|| self.inner.evict_guild(guild_id));
     }
 
     fn stats(&self) -> HashMap<&'static str, StoreStats> {
