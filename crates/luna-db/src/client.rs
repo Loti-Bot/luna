@@ -319,12 +319,18 @@ impl<'s> Include<'s> {
     /// Records of the target whose remote key is one of `keys`, and that pass the include's filter.
     fn by_keys(&self, keys: &[Vec<Value>]) -> Find {
         let by_key = match self.relation.remote.as_slice() {
-            [field] => Filter::In { field: *field, values: keys.iter().map(|k| k[0].clone()).collect(), negated: false },
+            [field] => {
+                Filter::In { field: *field, values: keys.iter().map(|k| k[0].clone()).collect(), negated: false }
+            }
             fields => Filter::Or(
                 keys.iter()
                     .map(|k| {
                         let parts = fields.iter().zip(k);
-                        Filter::and(parts.map(|(&f, v)| Filter::Compare { field: f, op: CmpOp::Eq, value: v.clone() }).collect())
+                        Filter::and(
+                            parts
+                                .map(|(&f, v)| Filter::Compare { field: f, op: CmpOp::Eq, value: v.clone() })
+                                .collect(),
+                        )
                     })
                     .collect(),
             ),
@@ -366,7 +372,13 @@ fn attach<'a>(exec: &'a dyn Executor, model: &'a Model, rows: &'a [Row], include
             for (row, record) in rows.iter().zip(out.iter_mut()) {
                 let mut items: Vec<Json> = KeyPart::key(row, &rel.local)
                     .and_then(|k| groups.get(&k))
-                    .map(|idx| idx.iter().skip(inc.skip).take(inc.take.unwrap_or(usize::MAX)).map(|&i| encoded[i].clone()).collect())
+                    .map(|idx| {
+                        idx.iter()
+                            .skip(inc.skip)
+                            .take(inc.take.unwrap_or(usize::MAX))
+                            .map(|&i| encoded[i].clone())
+                            .collect()
+                    })
                     .unwrap_or_default();
                 let value = if rel.many { Json::Array(items) } else { items.pop().unwrap_or(Json::Null) };
                 if let Json::Object(map) = record {

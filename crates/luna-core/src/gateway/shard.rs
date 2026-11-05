@@ -401,7 +401,8 @@ fn identify_payload(cfg: &ShardConfig) -> String {
 }
 
 fn resume_payload(cfg: &ShardConfig, s: &SessionState) -> String {
-    serde_json::json!({ "op": 6, "d": { "token": &*cfg.token, "session_id": s.session_id, "seq": s.sequence } }).to_string()
+    serde_json::json!({ "op": 6, "d": { "token": &*cfg.token, "session_id": s.session_id, "seq": s.sequence } })
+        .to_string()
 }
 
 async fn read_hello(ws: &mut Socket, inflater: &mut Option<TransportInflater>) -> Result<Duration, String> {
@@ -418,7 +419,8 @@ async fn read_hello(ws: &mut Socket, inflater: &mut Option<TransportInflater>) -
         };
         let frame: Frame<'_> = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
         if frame.op == 10 {
-            let hello: Hello = serde_json::from_str(frame.d.ok_or("hello without data")?.get()).map_err(|e| e.to_string())?;
+            let hello: Hello =
+                serde_json::from_str(frame.d.ok_or("hello without data")?.get()).map_err(|e| e.to_string())?;
             return Ok(Duration::from_millis(hello.heartbeat_interval.max(1000)));
         }
     }
@@ -445,8 +447,12 @@ async fn connect(cfg: &ShardConfig, session: &mut Option<SessionState>, ctx: &mu
     };
     ctx.status(id, ShardStatus::Connecting, None);
 
-    let ws_config = WebSocketConfig::default().max_message_size(Some(cfg.max_message_size)).max_frame_size(Some(cfg.max_message_size));
-    let ws = match timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async_with_config(url, Some(ws_config), false)).await {
+    let ws_config = WebSocketConfig::default()
+        .max_message_size(Some(cfg.max_message_size))
+        .max_frame_size(Some(cfg.max_message_size));
+    let ws = match timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async_with_config(url, Some(ws_config), false))
+        .await
+    {
         Ok(Ok((ws, _))) => ws,
         Ok(Err(e)) => {
             tracing::warn!(shard = id, error = %e, "gateway connect failed");
@@ -695,8 +701,14 @@ mod tests {
 
     #[test]
     fn builds_gateway_url() {
-        assert_eq!(gateway_url("wss://gateway.discord.gg", Compression::Zlib).unwrap(), "wss://gateway.discord.gg/?v=10&encoding=json&compress=zlib-stream");
-        assert_eq!(gateway_url("wss://x.discord.gg/", Compression::None).unwrap(), "wss://x.discord.gg/?v=10&encoding=json");
+        assert_eq!(
+            gateway_url("wss://gateway.discord.gg", Compression::Zlib).unwrap(),
+            "wss://gateway.discord.gg/?v=10&encoding=json&compress=zlib-stream"
+        );
+        assert_eq!(
+            gateway_url("wss://x.discord.gg/", Compression::None).unwrap(),
+            "wss://x.discord.gg/?v=10&encoding=json"
+        );
         assert!(gateway_url("ws://gateway.discord.gg", Compression::None).is_err());
         assert!(gateway_url("ws://127.0.0.1:9000", Compression::None).is_ok());
     }

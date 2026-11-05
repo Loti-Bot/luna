@@ -54,7 +54,9 @@ impl GlobalLimiter {
                 } else {
                     let full = w.granted.len() >= self.per_second as usize;
                     match w.granted.front() {
-                        Some(&oldest) if full && now.duration_since(oldest) < SECOND => Some(SECOND.saturating_sub(now.duration_since(oldest))),
+                        Some(&oldest) if full && now.duration_since(oldest) < SECOND => {
+                            Some(SECOND.saturating_sub(now.duration_since(oldest)))
+                        }
                         _ => {
                             if full {
                                 w.granted.pop_front();

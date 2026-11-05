@@ -4,9 +4,24 @@ use pyo3::prelude::*;
 use luna_core::http::RestError;
 
 pyo3::create_exception!(_native, LunaNativeError, PyException, "Base class for errors raised by the native core.");
-pyo3::create_exception!(_native, RequestsHalted, LunaNativeError, "Requests stopped to stay under Discord's invalid request limit.");
-pyo3::create_exception!(_native, TokenRejected, LunaNativeError, "Discord rejected the token; authenticated requests are disabled.");
-pyo3::create_exception!(_native, DeadWebhook, LunaNativeError, "The webhook returned 404 before and is not called again.");
+pyo3::create_exception!(
+    _native,
+    RequestsHalted,
+    LunaNativeError,
+    "Requests stopped to stay under Discord's invalid request limit."
+);
+pyo3::create_exception!(
+    _native,
+    TokenRejected,
+    LunaNativeError,
+    "Discord rejected the token; authenticated requests are disabled."
+);
+pyo3::create_exception!(
+    _native,
+    DeadWebhook,
+    LunaNativeError,
+    "The webhook returned 404 before and is not called again."
+);
 pyo3::create_exception!(_native, InvalidRoute, LunaNativeError, "A route template or parameter was rejected.");
 pyo3::create_exception!(_native, TransportError, LunaNativeError, "The request failed before Discord answered.");
 pyo3::create_exception!(_native, SnapshotError, LunaNativeError, "A snapshot could not be read or written.");
@@ -15,7 +30,12 @@ pyo3::create_exception!(_native, RedisError, LunaNativeError, "A Redis operation
 pyo3::create_exception!(_native, VoiceError, LunaNativeError, "A voice connection or track failed.");
 pyo3::create_exception!(_native, DatabaseError, LunaNativeError, "A luna.database operation failed.");
 pyo3::create_exception!(_native, MeshError, LunaNativeError, "A cluster mesh link or request failed.");
-pyo3::create_exception!(_native, MeshRemoteError, MeshError, "The cluster that handled a mesh request reported an error. Arguments: (message, cluster, text).");
+pyo3::create_exception!(
+    _native,
+    MeshRemoteError,
+    MeshError,
+    "The cluster that handled a mesh request reported an error. Arguments: (message, cluster, text)."
+);
 
 /// Halted and dead-webhook errors carry a second argument (seconds to wait, webhook id).
 pub fn rest(err: RestError) -> PyErr {

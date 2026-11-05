@@ -144,7 +144,11 @@ async fn filtered_events_still_update_cache_and_sequence() {
         ws.send(Message::Text(json!({"op": 10, "d": {"heartbeat_interval": 45000}}).to_string().into())).await.unwrap();
         let _identify = next_json(&mut ws).await;
         for (s, t, d) in [
-            (1, "READY", json!({"session_id": "s", "resume_gateway_url": resume_url, "user": {"id": "1", "username": "b"}})),
+            (
+                1,
+                "READY",
+                json!({"session_id": "s", "resume_gateway_url": resume_url, "user": {"id": "1", "username": "b"}}),
+            ),
             (2, "GUILD_CREATE", json!({"id": "100", "name": "g", "owner_id": "1"})),
             (3, "TYPING_START", json!({"channel_id": "1", "user_id": "2", "timestamp": 0})),
         ] {

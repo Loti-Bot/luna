@@ -372,7 +372,11 @@ impl<K: Eq + Hash + Copy, V> Store<K, V> {
         if !policy.enabled || Self::expired(&policy, written, now) {
             return;
         }
-        self.map.write().insert(self.group, key, Slot { value: Arc::new(value), touched: AtomicU32::new(now), written });
+        self.map.write().insert(
+            self.group,
+            key,
+            Slot { value: Arc::new(value), touched: AtomicU32::new(now), written },
+        );
     }
 
     pub(crate) fn finish_import(&self) {

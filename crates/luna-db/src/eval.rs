@@ -57,11 +57,8 @@ pub fn eval(filter: &Filter, row: &Row) -> Option<bool> {
         }
         Filter::Text { field, op, value, insensitive } => {
             let Value::Text(cell) = &row[*field] else { return None };
-            let (cell, value) = if *insensitive {
-                (cell.to_lowercase(), value.to_lowercase())
-            } else {
-                (cell.clone(), value.clone())
-            };
+            let (cell, value) =
+                if *insensitive { (cell.to_lowercase(), value.to_lowercase()) } else { (cell.clone(), value.clone()) };
             Some(match op {
                 TextOp::Equals => cell == value,
                 TextOp::Contains => cell.contains(&value),

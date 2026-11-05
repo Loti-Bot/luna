@@ -69,7 +69,12 @@ fn hello(id: u32, nonce: &[u8; NONCE]) -> Vec<u8> {
 }
 
 /// Runs the dialer side. Returns the listener's cluster id, which must be `expect`.
-pub(crate) async fn dial<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, secret: &[u8], me: u32, expect: u32) -> Result<(), MeshError> {
+pub(crate) async fn dial<S: AsyncRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    secret: &[u8],
+    me: u32,
+    expect: u32,
+) -> Result<(), MeshError> {
     let nonce_d = nonce();
     s.write_all(&hello(me, &nonce_d)).await?;
     s.flush().await?;
@@ -77,7 +82,9 @@ pub(crate) async fn dial<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, secret: &
     let mut proof = [0u8; MAC];
     s.read_exact(&mut proof).await?;
     let t = Transcript { dialer: me, listener, nonce_d, nonce_l };
-    t.mac(secret, b"luna-mesh/listener").verify_slice(&proof).map_err(|_| MeshError::Auth("peer does not hold the cluster secret"))?;
+    t.mac(secret, b"luna-mesh/listener")
+        .verify_slice(&proof)
+        .map_err(|_| MeshError::Auth("peer does not hold the cluster secret"))?;
     if listener != expect {
         return Err(MeshError::Auth("peer is a different cluster than the peer table says"));
     }
@@ -87,7 +94,11 @@ pub(crate) async fn dial<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, secret: &
 }
 
 /// Runs the listener side. Returns the authenticated dialer's cluster id.
-pub(crate) async fn accept<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, secret: &[u8], me: u32) -> Result<u32, MeshError> {
+pub(crate) async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    secret: &[u8],
+    me: u32,
+) -> Result<u32, MeshError> {
     let (dialer, nonce_d) = read_hello(s).await?;
     let nonce_l = nonce();
     let t = Transcript { dialer, listener: me, nonce_d, nonce_l };
@@ -97,7 +108,9 @@ pub(crate) async fn accept<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, secret:
     s.flush().await?;
     let mut proof = [0u8; MAC];
     s.read_exact(&mut proof).await?;
-    t.mac(secret, b"luna-mesh/dialer").verify_slice(&proof).map_err(|_| MeshError::Auth("peer does not hold the cluster secret"))?;
+    t.mac(secret, b"luna-mesh/dialer")
+        .verify_slice(&proof)
+        .map_err(|_| MeshError::Auth("peer does not hold the cluster secret"))?;
     Ok(dialer)
 }
 

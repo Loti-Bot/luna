@@ -83,7 +83,8 @@ impl Table {
             }
             for (k, fields) in model.keys.iter().enumerate() {
                 let Some(values) = KeyPart::key(&row, fields) else { continue };
-                let taken = if k == 0 { self.rows.contains_key(&values) } else { self.unique[k - 1].contains_key(&values) };
+                let taken =
+                    if k == 0 { self.rows.contains_key(&values) } else { self.unique[k - 1].contains_key(&values) };
                 if taken || !seen[k].insert(values) {
                     if skip_duplicates {
                         continue 'rows;
@@ -317,7 +318,10 @@ impl Store for MemoryStore {
     }
 
     async fn begin(&self) -> Result<Box<dyn Transaction>> {
-        Ok(Box::new(MemoryTransaction { shared: Arc::clone(&self.shared), state: Mutex::new(Some(TxState::default())) }))
+        Ok(Box::new(MemoryTransaction {
+            shared: Arc::clone(&self.shared),
+            state: Mutex::new(Some(TxState::default())),
+        }))
     }
 
     async fn close(&self) {
@@ -398,7 +402,9 @@ impl Transaction for MemoryTransaction {
             for (name, (base, _)) in &tx.tables {
                 let current = state.tables.get(name).map_or(0, |t| t.version);
                 if current != *base {
-                    return Err(DbError::Conflict(format!("{name} was changed by another write during the transaction")));
+                    return Err(DbError::Conflict(format!(
+                        "{name} was changed by another write during the transaction"
+                    )));
                 }
             }
             for (name, (base, mut table)) in tx.tables {
@@ -471,7 +477,12 @@ fn load_row(model: &Model, json: &Json) -> Result<Row> {
         .collect()
 }
 
-fn write_file(path: &Path, schema: &Schema, tables: &HashMap<String, Arc<Table>>, mut out: Map<String, Json>) -> Result<()> {
+fn write_file(
+    path: &Path,
+    schema: &Schema,
+    tables: &HashMap<String, Arc<Table>>,
+    mut out: Map<String, Json>,
+) -> Result<()> {
     for model in &schema.models {
         let Some(table) = tables.get(&model.name) else { continue };
         let rows: Vec<Json> = table.rows.values().map(|r| encode(model, r)).collect();

@@ -135,7 +135,12 @@ impl RestClient {
         req.form = form;
         req.files = files
             .into_iter()
-            .map(|(field, filename, data, content_type)| Attachment { field, filename, content_type, data: Bytes::from(data) })
+            .map(|(field, filename, data, content_type)| Attachment {
+                field,
+                filename,
+                content_type,
+                data: Bytes::from(data),
+            })
             .collect();
         req.reason = reason;
         req = match (bearer, authenticated) {
