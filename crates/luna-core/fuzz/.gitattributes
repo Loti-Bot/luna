@@ -1,0 +1,2 @@
+# Seeds are exact byte strings; line-ending conversion would change them.
+seeds/** binary
