@@ -101,7 +101,11 @@ def _url(backend: Backend, tmp_path: Path) -> str | None:
 def _run(backend: Backend, tmp_path: Path, test: Callable[[Db], Awaitable[None]]) -> None:
     url = _url(backend, tmp_path)
     if url is None:
-        pytest.skip(f"set LUNA_TEST_{backend.upper()} to run against {backend}")
+        reason = f"set LUNA_TEST_{backend.upper()} to run against {backend}"
+        # CI sets this so a missing server fails the run instead of skipping its backend.
+        if os.environ.get("LUNA_REQUIRE_SERVERS") == "1":
+            pytest.fail(reason)
+        pytest.skip(reason)
 
     async def main() -> None:
         async with Db(url) as db:
@@ -226,6 +230,27 @@ def test_include_loads_relations(backend: Backend, tmp_path: Path) -> None:
             _ = db.members.include(Guild.members)
         with pytest.raises(QueryError, match="a Member query got a condition on Guild"):
             _ = db.members.where(Guild.id == 1)
+
+    _run(backend, tmp_path, check)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_text_and_time_behave_the_same_on_every_backend(backend: Backend, tmp_path: Path) -> None:
+    async def check(db: Db) -> None:
+        names = ["Émile", "émile", "Zoë", "zed", "Ann"]
+        joined = datetime(2026, 3, 1, 12, 0, 0, 123456, tzinfo=UTC)
+        for user, name in enumerate(names, 1):
+            _ = await db.members.create(Member(guild_id=1, user_id=user, name=name, joined=joined))
+
+        ordered = await db.members.order_by(Member.name)
+        assert [m.name for m in ordered] == sorted(names), "code point order, whatever the server locale"
+        found = await db.members.where(contains(Member.name, "ÉMI", ignore_case=True))
+        assert [m.name for m in found] == ["Émile", "émile"], "case is ignored beyond ASCII"
+
+        member = await db.members.get_or_raise((1, 1))
+        # Scylla timestamps hold milliseconds; the others hold what Python does.
+        assert member.joined == (joined.replace(microsecond=123000) if backend == "scylla" else joined)
+        assert await db.members.where(Member.joined == joined).count() == len(names)
 
     _run(backend, tmp_path, check)
 
