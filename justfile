@@ -6,7 +6,10 @@ set windows-shell := ["powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractiv
 # Python paths ruff formats. README.md and docs/*.md are left out on purpose: ruff would
 # also reformat their code samples, which are aligned by hand.
 py := "python tests bench examples scripts docs/conf.py"
-maturin := 'uvx --from "maturin>=1.9,<2" maturin'
+
+# Passed to maturin through uv. uv records build settings with the install, so every uv
+# command must repeat them or uv rebuilds luna._native with the release profile.
+debug := "-C build-args=--profile=dev"
 
 # List the recipes.
 default:
@@ -16,17 +19,21 @@ default:
 setup:
     uv sync
 
-# Rebuild luna._native with the release profile (fat LTO, slow to build, fast to run).
+# Force a rebuild of luna._native with the release profile (fat LTO: slow to build, fast to run).
 build:
-    {{ maturin }} develop --uv --release
+    uv sync --reinstall-package luna
 
-# Rebuild luna._native with the dev profile: much faster to build, far slower at runtime.
+# Force a rebuild of luna._native with the dev profile: far faster to build, slower to run.
 build-debug:
-    {{ maturin }} develop --uv --profile dev
+    uv sync --reinstall-package luna {{ debug }}
 
-# Python tests. Extra arguments go to pytest: `just test -k rest -x`.
+# Python tests on a release build. Extra arguments go to pytest: `just test -k rest -x`.
 test *args:
     uv run pytest -q {{ args }}
+
+# Python tests on a dev-profile build, rebuilt in seconds after a Rust edit.
+test-debug *args:
+    uv run {{ debug }} pytest -q {{ args }}
 
 # Rust tests for the pure crates (luna-native has none; it is covered through pytest).
 test-rust *args:
