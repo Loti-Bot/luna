@@ -1,0 +1,47 @@
+# How much worse a quick-mode median may get before compare.py fails the check.
+# Each limit sits above the change seen when a commit is compared with itself; raise one only with
+# new noise measurements, not to get a single pull request through.
+#
+# Noise measured 2026-11-05 on a Windows 11 desktop that was also compiling about 20 Rust
+# worktrees, so these are pessimistic for a CI runner. Largest |change| between medians of
+# the same commit (two interleaved a/b runs of --reps 7, two standalone runs of 5 and 12 reps):
+#
+#                     interleaved a/b       separate invocations
+#                     (what CI does)        (run.py --quick twice)
+#   events_per_s           13.5%                 28.9%
+#   dispatch_p50_us         1.4%                  2.6%
+#   dispatch_p99_us         5.8%                 15.5%
+#   peak_rss_mb             1.4%                  4.9%
+#   cpu_s                   1.3%                 13.7%
+#
+# Wall-clock throughput follows machine load, so events_per_s only catches large slowdowns;
+# dispatch_p50_us and cpu_s catch the small ones.
+
+[metrics.events_per_s]
+better = "higher"
+max_regression_pct = 35
+unit = "ev/s"
+
+[metrics.dispatch_p50_us]
+better = "lower"
+max_regression_pct = 8
+min_delta = 1
+unit = "us"
+
+[metrics.dispatch_p99_us]
+better = "lower"
+max_regression_pct = 25
+min_delta = 10
+unit = "us"
+
+[metrics.peak_rss_mb]
+better = "lower"
+max_regression_pct = 8
+min_delta = 2
+unit = "MB"
+
+[metrics.cpu_s]
+better = "lower"
+max_regression_pct = 15
+min_delta = 0.1
+unit = "s"
