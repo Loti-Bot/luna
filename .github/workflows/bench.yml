@@ -1,0 +1,76 @@
+name: Bench
+
+# Runs the quick benchmark on the pull request's base and head in one job, so both builds see the
+# same runner, and posts the comparison as the job summary. Add the bench:skip label to skip it.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  quick:
+    # Label changes only matter when they are bench:skip itself (removing it should run the check).
+    if: >-
+      !contains(github.event.pull_request.labels.*.name, 'bench:skip') &&
+      (!contains(fromJSON('["labeled", "unlabeled"]'), github.event.action) || github.event.label.name == 'bench:skip')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: head
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.13"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            head -> target
+            base -> target
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Build base and head
+        run: |
+          for side in base head; do
+            (cd "$side" && uv sync --frozen && uv pip install psutil)
+          done
+
+      # The harness always comes from head: base only supplies the library under test, so a pull
+      # request that changes the harness compares both builds with the same harness.
+      - name: Quick benchmark
+        working-directory: head
+        run: >-
+          uv run --no-sync python bench/run.py --quick --reps 7
+          --python "base=$GITHUB_WORKSPACE/base/.venv/bin/python"
+          --python "head=$GITHUB_WORKSPACE/head/.venv/bin/python"
+
+      - name: Compare
+        working-directory: head
+        run: |
+          set +e
+          uv run --no-sync python bench/compare.py bench/out/quick/base.json bench/out/quick/head.json > compare.md
+          status=$?
+          cat compare.md
+          cat compare.md >> "$GITHUB_STEP_SUMMARY"
+          exit $status
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-quick
+          path: head/bench/out/quick/
+          if-no-files-found: ignore
