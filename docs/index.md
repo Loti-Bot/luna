@@ -20,6 +20,7 @@ quickstart
 database
 observability
 jishaku
+testing
 coverage
 ```
 
