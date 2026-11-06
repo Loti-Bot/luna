@@ -171,7 +171,11 @@ mod tests {
             let in_window = at[i..].iter().take_while(|u| u.duration_since(*t) < SECOND).count();
             assert!(in_window <= 5, "{in_window} requests within a second");
         }
-        assert_eq!(at.last().unwrap().duration_since(at[0]), Duration::from_secs(7), "40 requests at 5/s take 7 s after the first");
+        assert_eq!(
+            at.last().unwrap().duration_since(at[0]),
+            Duration::from_secs(7),
+            "40 requests at 5/s take 7 s after the first"
+        );
     }
 
     #[tokio::test(start_paused = true)]

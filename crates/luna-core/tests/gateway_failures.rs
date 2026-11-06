@@ -127,7 +127,10 @@ fn manager_with(url: &str, shard_ids: &[u32], shard_count: u32, gate: Arc<LocalI
 }
 
 fn gate(max_concurrency: u32, remaining: u32) -> Arc<LocalIdentifyGate> {
-    Arc::new(LocalIdentifyGate::new(SessionStartLimit { total: 1000, remaining, reset_after: Duration::from_secs(3600), max_concurrency }, 0))
+    Arc::new(LocalIdentifyGate::new(
+        SessionStartLimit { total: 1000, remaining, reset_after: Duration::from_secs(3600), max_concurrency },
+        0,
+    ))
 }
 
 fn manager(url: &str) -> Arc<ShardManager> {
@@ -154,7 +157,11 @@ fn events(manager: &Arc<ShardManager>) -> mpsc::UnboundedReceiver<ShardEvent> {
 }
 
 /// Waits for `status` on `shard` and returns its detail.
-async fn wait_status(events: &mut mpsc::UnboundedReceiver<ShardEvent>, shard: u32, status: ShardStatus) -> Option<String> {
+async fn wait_status(
+    events: &mut mpsc::UnboundedReceiver<ShardEvent>,
+    shard: u32,
+    status: ShardStatus,
+) -> Option<String> {
     let found = timeout(PATIENCE, async {
         while let Some(event) = events.recv().await {
             if let ShardEvent::Status { shard_id, status: s, detail } = event
@@ -226,7 +233,11 @@ async fn identifies_after_hello_then_heartbeats_on_interval() {
         let Inbound::Json(beat) = peer.recv().await else { panic!("expected a heartbeat") };
         assert_eq!(beat, json!({"op": 1, "d": 2}));
         let expected = first + INTERVAL * n;
-        assert!(hello_at.elapsed().abs_diff(expected) < SLACK, "beat {n} at {:?}, expected {expected:?}", hello_at.elapsed());
+        assert!(
+            hello_at.elapsed().abs_diff(expected) < SLACK,
+            "beat {n} at {:?}, expected {expected:?}",
+            hello_at.elapsed()
+        );
         peer.send(&json!({"op": 11})).await;
     }
 
@@ -355,8 +366,14 @@ async fn invalid_session_not_resumable_reidentifies_after_wait() {
     let identify = peer.expect_op(2).await;
     assert_eq!(identify["d"]["token"], TOKEN);
     let waited = sent_at.elapsed();
-    assert!(waited >= Duration::from_secs(1) && waited <= Duration::from_secs(5) + SLACK, "identified after {waited:?}");
-    assert!(timeout(Duration::from_secs(1), resume.listener.accept()).await.is_err(), "an invalidated session must not be resumed");
+    assert!(
+        waited >= Duration::from_secs(1) && waited <= Duration::from_secs(5) + SLACK,
+        "identified after {waited:?}"
+    );
+    assert!(
+        timeout(Duration::from_secs(1), resume.listener.accept()).await.is_err(),
+        "an invalidated session must not be resumed"
+    );
     manager.shutdown().await;
 }
 
@@ -541,7 +558,10 @@ async fn identify_buckets_hold_when_hello_is_slow() {
         times.sort_unstable();
         for pair in times.windows(2) {
             let gap = pair[1] - pair[0];
-            assert!(gap + Duration::from_millis(1) >= Duration::from_secs(5), "bucket {bucket} identified twice within {gap:?}");
+            assert!(
+                gap + Duration::from_millis(1) >= Duration::from_secs(5),
+                "bucket {bucket} identified twice within {gap:?}"
+            );
         }
     }
     manager.shutdown().await;
@@ -602,7 +622,9 @@ async fn send_limit_holds_across_reconnects() {
 
     assert_within_send_limit(&frames_first);
     assert_within_send_limit(&frames_second);
-    let sent = |frames: &[(Instant, Value)]| -> Vec<u64> { frames.iter().filter(|(_, v)| v["op"] == 3).map(|(_, v)| v["d"]["n"].as_u64().unwrap()).collect() };
+    let sent = |frames: &[(Instant, Value)]| -> Vec<u64> {
+        frames.iter().filter(|(_, v)| v["op"] == 3).map(|(_, v)| v["d"]["n"].as_u64().unwrap()).collect()
+    };
     let mut delivered = sent(&frames_first);
     let resumed = sent(&frames_second);
     assert!(!resumed.is_empty(), "commands queued at the reconnect were dropped");

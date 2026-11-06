@@ -16,7 +16,9 @@ use crate::errors::{MeshError, MeshRemoteError};
 fn err(e: CoreError) -> PyErr {
     match e {
         CoreError::Timeout => PyTimeoutError::new_err("mesh request timed out"),
-        CoreError::Remote { cluster, message } => MeshRemoteError::new_err((format!("cluster {cluster}: {message}"), cluster, message)),
+        CoreError::Remote { cluster, message } => {
+            MeshRemoteError::new_err((format!("cluster {cluster}: {message}"), cluster, message))
+        }
         CoreError::Config(m) => PyValueError::new_err(m),
         other => MeshError::new_err(other.to_string()),
     }
@@ -46,7 +48,13 @@ pub struct MeshMessage {
 impl From<Inbound> for MeshMessage {
     fn from(mut m: Inbound) -> Self {
         let replier = m.take_replier();
-        Self { source: m.source, is_request: replier.is_some(), topic: m.topic, body: m.body, replier: Mutex::new(replier) }
+        Self {
+            source: m.source,
+            is_request: replier.is_some(),
+            topic: m.topic,
+            body: m.body,
+            replier: Mutex::new(replier),
+        }
     }
 }
 
@@ -80,7 +88,13 @@ impl MeshMessage {
     }
 
     fn __repr__(&self) -> String {
-        format!("MeshMessage(source={}, topic={:?}, len={}, is_request={})", self.source, self.topic, self.body.len(), self.is_request)
+        format!(
+            "MeshMessage(source={}, topic={:?}, len={}, is_request={})",
+            self.source,
+            self.topic,
+            self.body.len(),
+            self.is_request
+        )
     }
 }
 
@@ -115,7 +129,15 @@ impl MeshNode {
             (None, None, None) => None,
             _ => return Err(PyValueError::new_err("TLS needs tls_cert, tls_key and tls_ca together")),
         };
-        let cfg = MeshConfig { bind_host: host, ports, tls, max_frame, link_buffer, inbound_buffer, ..MeshConfig::new(cluster_id, secret) };
+        let cfg = MeshConfig {
+            bind_host: host,
+            ports,
+            tls,
+            max_frame,
+            link_buffer,
+            inbound_buffer,
+            ..MeshConfig::new(cluster_id, secret)
+        };
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let inner = Mesh::bind(cfg).await.map_err(err)?;
             Ok(MeshNode { inner: Arc::new(inner) })
@@ -146,11 +168,21 @@ impl MeshNode {
     fn send<'py>(&self, py: Python<'py>, cluster: u32, topic: String, body: &[u8]) -> PyResult<Bound<'py, PyAny>> {
         let inner = Arc::clone(&self.inner);
         let body = body.to_vec();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move { inner.send(cluster, &topic, &body).await.map_err(err) })
+        pyo3_async_runtimes::tokio::future_into_py(
+            py,
+            async move { inner.send(cluster, &topic, &body).await.map_err(err) },
+        )
     }
 
     #[pyo3(signature = (cluster, topic, body, timeout = 10.0))]
-    fn request<'py>(&self, py: Python<'py>, cluster: u32, topic: String, body: &[u8], timeout: f64) -> PyResult<Bound<'py, PyAny>> {
+    fn request<'py>(
+        &self,
+        py: Python<'py>,
+        cluster: u32,
+        topic: String,
+        body: &[u8],
+        timeout: f64,
+    ) -> PyResult<Bound<'py, PyAny>> {
         let inner = Arc::clone(&self.inner);
         let body = body.to_vec();
         let timeout = duration(timeout)?;
@@ -163,7 +195,14 @@ impl MeshNode {
     /// Sends one request to every cluster in `clusters` concurrently. Each result is `(cluster,
     /// reply)` on success or `(cluster, exception)` on failure; the call itself never raises.
     #[pyo3(signature = (clusters, topic, body, timeout = 10.0))]
-    fn request_many<'py>(&self, py: Python<'py>, clusters: Vec<u32>, topic: String, body: &[u8], timeout: f64) -> PyResult<Bound<'py, PyAny>> {
+    fn request_many<'py>(
+        &self,
+        py: Python<'py>,
+        clusters: Vec<u32>,
+        topic: String,
+        body: &[u8],
+        timeout: f64,
+    ) -> PyResult<Bound<'py, PyAny>> {
         let inner = Arc::clone(&self.inner);
         let body = body.to_vec();
         let timeout = duration(timeout)?;

@@ -154,9 +154,7 @@ impl Track {
     fn watch(handle: TrackHandle) -> Result<Self, VoiceError> {
         let (tx, ended) = watch::channel(None);
         for event in [TrackEvent::End, TrackEvent::Error] {
-            handle
-                .add_event(Event::Track(event), EndNotifier(tx.clone()))
-                .map_err(|_| VoiceError::TrackGone)?;
+            handle.add_event(Event::Track(event), EndNotifier(tx.clone())).map_err(|_| VoiceError::TrackGone)?;
         }
         Ok(Self { handle, ended })
     }

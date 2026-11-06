@@ -9,10 +9,10 @@ use parking_lot::Mutex;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
-use super::identify::IdentifyGate;
-use super::inflate::Compression;
 use super::counts::{EventCount, EventCounts};
 use super::filter::{EventFilter, MessageRule};
+use super::identify::IdentifyGate;
+use super::inflate::Compression;
 use super::shard::{self, SessionState, ShardCommand, ShardConfig, ShardContext, ShardEvent, ShardInfo, ShardStatus};
 use crate::cache::Cache;
 
@@ -84,7 +84,11 @@ pub struct ShardManager {
 }
 
 impl ShardManager {
-    pub fn new(config: ManagerConfig, gate: Arc<dyn IdentifyGate>, cache: Option<Arc<Cache>>) -> Result<Arc<Self>, ManagerError> {
+    pub fn new(
+        config: ManagerConfig,
+        gate: Arc<dyn IdentifyGate>,
+        cache: Option<Arc<Cache>>,
+    ) -> Result<Arc<Self>, ManagerError> {
         crate::install_crypto_provider();
         if let Some(&id) = config.shard_ids.iter().find(|id| **id >= config.shard_count) {
             return Err(ManagerError::ShardOutOfRange { id, count: config.shard_count });
@@ -113,7 +117,11 @@ impl ShardManager {
         let mut by_shard: HashMap<u32, SessionState> = HashMap::new();
         for s in sessions {
             if s.shard_count != self.config.shard_count {
-                return Err(ManagerError::SessionMismatch { shard_id: s.shard_id, count: s.shard_count, expected: self.config.shard_count });
+                return Err(ManagerError::SessionMismatch {
+                    shard_id: s.shard_id,
+                    count: s.shard_count,
+                    expected: self.config.shard_count,
+                });
             }
             by_shard.insert(s.shard_id, s);
         }
@@ -183,7 +191,12 @@ impl ShardManager {
         let shards = self.shards.lock();
         let mut out: Vec<ShardSummary> = shards
             .iter()
-            .map(|(id, h)| ShardSummary { shard_id: *id, status: h.info.status(), latency: h.info.latency(), session: h.info.session() })
+            .map(|(id, h)| ShardSummary {
+                shard_id: *id,
+                status: h.info.status(),
+                latency: h.info.latency(),
+                session: h.info.session(),
+            })
             .collect();
         out.sort_unstable_by_key(|s| s.shard_id);
         out
@@ -205,7 +218,8 @@ impl ShardManager {
                 })
                 .collect()
         };
-        let mut sessions: Vec<SessionState> = join_all(replies).await.into_iter().filter_map(|r| r.ok().flatten()).collect();
+        let mut sessions: Vec<SessionState> =
+            join_all(replies).await.into_iter().filter_map(|r| r.ok().flatten()).collect();
         sessions.sort_unstable_by_key(|s| s.shard_id);
         sessions
     }
@@ -259,6 +273,9 @@ mod tests {
     #[test]
     fn guild_to_shard() {
         assert_eq!(shard_for_guild(41_771_983_423_143_937, 1), 0);
-        assert_eq!(shard_for_guild(41_771_983_423_143_937, 16), u32::try_from((41_771_983_423_143_937u64 >> 22) % 16).unwrap());
+        assert_eq!(
+            shard_for_guild(41_771_983_423_143_937, 16),
+            u32::try_from((41_771_983_423_143_937u64 >> 22) % 16).unwrap()
+        );
     }
 }

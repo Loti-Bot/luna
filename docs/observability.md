@@ -5,11 +5,11 @@
 The gateway, REST client, cache and cluster mesh run in Rust and report through Python's
 `logging`, so a bot needs nothing beyond its usual logging setup:
 
-```python
-import logging
-
-logging.basicConfig(level=logging.INFO)
-logging.getLogger("luna.core.gateway").setLevel(logging.DEBUG)
+```{literalinclude} snippets/observability.py
+:language: python
+:start-after: "# [docs:levels]"
+:end-before: "# [/docs:levels]"
+:dedent: 4
 ```
 
 Each Rust module logs under `luna.core.<area>`:
@@ -89,15 +89,11 @@ The REST errors from the native core (`RequestsHalted`, `TokenRejected`, `DeadWe
 `TransportError`) carry the same `route`. `RequestsHalted.retry_after` is how long until the
 budget recovers and `DeadWebhook.webhook_id` names the webhook.
 
-```python
-from luna.errors import Forbidden, RateLimited
-
-try:
-    await channel.send("hi")
-except Forbidden as e:
-    log.warning("missing permissions on %s (code %d, request %s)", e.route, e.code, e.request_id)
-except RateLimited as e:
-    log.warning("still rate limited on %s after retries; retry in %.1fs", e.route, e.retry_after)
+```{literalinclude} snippets/observability.py
+:language: python
+:start-after: "# [docs:errors]"
+:end-before: "# [/docs:errors]"
+:dedent: 8
 ```
 
 ## Metrics
@@ -105,14 +101,15 @@ except RateLimited as e:
 Pass any `luna.metrics.MetricsSink` to the bot. Luna ships `PrometheusSink`, `PostHogSink`,
 `CallbackSink` and, with the `otel` extra, an OpenTelemetry sink:
 
-```console
+```sh
 pip install 'luna[otel]'
 ```
 
-```python
-from luna.metrics.otel import OpenTelemetrySink
-
-sink = OpenTelemetrySink()  # the global meter and tracer providers
+```{literalinclude} snippets/observability.py
+:language: python
+:start-after: "# [docs:otel]"
+:end-before: "# [/docs:otel]"
+:dedent: 4
 ```
 
 Counters, gauges and histograms go to the meter provider; `event` calls become zero-length spans

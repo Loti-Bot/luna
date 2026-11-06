@@ -18,7 +18,8 @@ fuzz_target!(|data: &[u8]| {
             let before = r;
             let Ok(Some(frame)) = read(&mut r, max).await else { return };
             // Whatever parses must re-encode to exactly the bytes it was read from.
-            let wire = encode(frame.kind, frame.id, &frame.topic, &frame.body, max).expect("a frame that was read encodes");
+            let wire =
+                encode(frame.kind, frame.id, &frame.topic, &frame.body, max).expect("a frame that was read encodes");
             assert_eq!(&wire[..], &before[..before.len() - r.len()]);
         }
     });

@@ -211,7 +211,10 @@ impl ShardContext {
 
 #[derive(Debug)]
 enum Exit {
-    Reconnect { resume: bool, delay: Duration },
+    Reconnect {
+        resume: bool,
+        delay: Duration,
+    },
     /// The identify gate refused after the connection opened; wait this long and try again.
     Refused(GateError),
     Fatal(String),
@@ -234,7 +237,11 @@ fn backoff(failures: u32) -> Duration {
 /// Queues a user command for the current or next connection.
 fn enqueue(queue: &mut VecDeque<String>, payload: String, shard: u32) {
     if payload.len() > MAX_OUTGOING {
-        tracing::error!(shard, len = payload.len(), "gateway payload over 4096 bytes dropped; sending it would close the connection");
+        tracing::error!(
+            shard,
+            len = payload.len(),
+            "gateway payload over 4096 bytes dropped; sending it would close the connection"
+        );
     } else if queue.len() >= MAX_QUEUED {
         // A shard refused identifies for hours would otherwise grow this without bound.
         tracing::warn!(shard, "gateway command queue full; dropping command");
@@ -245,7 +252,12 @@ fn enqueue(queue: &mut VecDeque<String>, payload: String, shard: u32) {
 
 /// Runs `fut` while still answering commands, so freeze and shutdown never wait out a
 /// backoff, an identify refusal or a stalled handshake.
-async fn or_command<F: Future>(fut: F, ctx: &mut ShardContext, queue: &mut VecDeque<String>, shard: u32) -> Result<F::Output, Exit> {
+async fn or_command<F: Future>(
+    fut: F,
+    ctx: &mut ShardContext,
+    queue: &mut VecDeque<String>,
+    shard: u32,
+) -> Result<F::Output, Exit> {
     tokio::pin!(fut);
     loop {
         tokio::select! {
@@ -445,7 +457,8 @@ fn identify_payload(cfg: &ShardConfig) -> String {
 }
 
 fn resume_payload(cfg: &ShardConfig, s: &SessionState) -> String {
-    serde_json::json!({ "op": 6, "d": { "token": &*cfg.token, "session_id": s.session_id, "seq": s.sequence } }).to_string()
+    serde_json::json!({ "op": 6, "d": { "token": &*cfg.token, "session_id": s.session_id, "seq": s.sequence } })
+        .to_string()
 }
 
 async fn read_hello(ws: &mut Socket, inflater: &mut Option<TransportInflater>) -> Result<Duration, String> {
@@ -462,27 +475,36 @@ async fn read_hello(ws: &mut Socket, inflater: &mut Option<TransportInflater>) -
         };
         let frame: Frame<'_> = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
         if frame.op == 10 {
-            let hello: Hello = serde_json::from_str(frame.d.ok_or("hello without data")?.get()).map_err(|e| e.to_string())?;
+            let hello: Hello =
+                serde_json::from_str(frame.d.ok_or("hello without data")?.get()).map_err(|e| e.to_string())?;
             return Ok(Duration::from_millis(hello.heartbeat_interval.max(1000)));
         }
     }
 }
 
 /// Opens the websocket and waits for HELLO. `None` means the attempt failed and was logged.
-async fn handshake(cfg: &ShardConfig, url: String, inflater: &mut Option<TransportInflater>) -> Option<(Socket, Duration)> {
+async fn handshake(
+    cfg: &ShardConfig,
+    url: String,
+    inflater: &mut Option<TransportInflater>,
+) -> Option<(Socket, Duration)> {
     let id = cfg.shard_id;
-    let ws_config = WebSocketConfig::default().max_message_size(Some(cfg.max_message_size)).max_frame_size(Some(cfg.max_message_size));
-    let mut ws = match timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async_with_config(url, Some(ws_config), false)).await {
-        Ok(Ok((ws, _))) => ws,
-        Ok(Err(e)) => {
-            tracing::warn!(shard = id, error = %e, "gateway connect failed");
-            return None;
-        }
-        Err(_) => {
-            tracing::warn!(shard = id, "gateway connect timed out");
-            return None;
-        }
-    };
+    let ws_config = WebSocketConfig::default()
+        .max_message_size(Some(cfg.max_message_size))
+        .max_frame_size(Some(cfg.max_message_size));
+    let mut ws =
+        match timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async_with_config(url, Some(ws_config), false)).await
+        {
+            Ok(Ok((ws, _))) => ws,
+            Ok(Err(e)) => {
+                tracing::warn!(shard = id, error = %e, "gateway connect failed");
+                return None;
+            }
+            Err(_) => {
+                tracing::warn!(shard = id, "gateway connect timed out");
+                return None;
+            }
+        };
     match timeout(CONNECT_TIMEOUT, read_hello(&mut ws, inflater)).await {
         Ok(Ok(interval)) => Some((ws, interval)),
         Ok(Err(e)) => {
@@ -499,7 +521,12 @@ async fn handshake(cfg: &ShardConfig, url: String, inflater: &mut Option<Transpo
 /// One connection, from dialing to the exit that ends it. Also returns when the connection
 /// reached READY or RESUMED, if it did.
 #[expect(clippy::too_many_lines)]
-async fn connect(cfg: &ShardConfig, session: &mut Option<SessionState>, ctx: &mut ShardContext, queue: &mut VecDeque<String>) -> (Exit, Option<Instant>) {
+async fn connect(
+    cfg: &ShardConfig,
+    session: &mut Option<SessionState>,
+    ctx: &mut ShardContext,
+    queue: &mut VecDeque<String>,
+) -> (Exit, Option<Instant>) {
     let id = cfg.shard_id;
     let retry = |s: &Option<SessionState>| Exit::Reconnect { resume: s.is_some(), delay: Duration::from_secs(1) };
     let base = session.as_ref().map_or(&*cfg.gateway_url, |s| s.resume_url.as_str());
@@ -774,8 +801,14 @@ mod tests {
 
     #[test]
     fn builds_gateway_url() {
-        assert_eq!(gateway_url("wss://gateway.discord.gg", Compression::Zlib).unwrap(), "wss://gateway.discord.gg/?v=10&encoding=json&compress=zlib-stream");
-        assert_eq!(gateway_url("wss://x.discord.gg/", Compression::None).unwrap(), "wss://x.discord.gg/?v=10&encoding=json");
+        assert_eq!(
+            gateway_url("wss://gateway.discord.gg", Compression::Zlib).unwrap(),
+            "wss://gateway.discord.gg/?v=10&encoding=json&compress=zlib-stream"
+        );
+        assert_eq!(
+            gateway_url("wss://x.discord.gg/", Compression::None).unwrap(),
+            "wss://x.discord.gg/?v=10&encoding=json"
+        );
         assert!(gateway_url("ws://gateway.discord.gg", Compression::None).is_err());
         assert!(gateway_url("ws://127.0.0.1:9000", Compression::None).is_ok());
     }

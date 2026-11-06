@@ -72,10 +72,14 @@ impl LocalIdentifyGate {
         let now = Instant::now();
         if now >= d.reset_at {
             d.remaining = self.total;
-            d.reset_at = now + Duration::from_secs(86_400);
+            d.reset_at = now + Duration::from_hours(24);
         }
         if d.remaining <= self.reserve {
-            return Err(GateError::DailyLimit { remaining: d.remaining, reserve: self.reserve, reset_in: d.reset_at - now });
+            return Err(GateError::DailyLimit {
+                remaining: d.remaining,
+                reserve: self.reserve,
+                reset_in: d.reset_at - now,
+            });
         }
         d.remaining -= 1;
         Ok(())

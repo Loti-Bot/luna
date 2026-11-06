@@ -155,7 +155,8 @@ impl Model {
         if name.len() <= 63 {
             return name;
         }
-        let hash = name.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+        let hash =
+            name.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
         format!("{}_{hash:016x}", &name[..46])
     }
 
@@ -165,7 +166,9 @@ impl Model {
         }
         let mut out = Vec::with_capacity(names.len());
         for n in names {
-            let i = self.field(n).map_err(|_| DbError::schema(format!("{}: {what} names unknown field {n:?}", self.name)))?;
+            let i = self
+                .field(n)
+                .map_err(|_| DbError::schema(format!("{}: {what} names unknown field {n:?}", self.name)))?;
             if out.contains(&i) {
                 return Err(DbError::schema(format!("{}: {what} lists {n:?} twice", self.name)));
             }
@@ -181,7 +184,8 @@ impl Model {
         let mut columns = HashMap::new();
         for (i, f) in spec.fields.iter().enumerate() {
             check_identifier(&f.column, "column")?;
-            if by_name.insert(f.name.clone(), i).is_some() || columns.insert(f.column.to_ascii_lowercase(), i).is_some() {
+            if by_name.insert(f.name.clone(), i).is_some() || columns.insert(f.column.to_ascii_lowercase(), i).is_some()
+            {
                 return Err(DbError::schema(format!("{}: field {:?} is defined twice", spec.name, f.name)));
             }
         }
@@ -203,10 +207,17 @@ impl Model {
         for &i in &pk {
             let f = &model.fields[i];
             if f.nullable {
-                return Err(DbError::schema(format!("{}: primary key field {:?} cannot be optional", model.name, f.name)));
+                return Err(DbError::schema(format!(
+                    "{}: primary key field {:?} cannot be optional",
+                    model.name, f.name
+                )));
             }
             if matches!(f.kind, Kind::Float | Kind::Json) {
-                return Err(DbError::schema(format!("{}: a {} field cannot be part of a key", model.name, f.kind.name())));
+                return Err(DbError::schema(format!(
+                    "{}: a {} field cannot be part of a key",
+                    model.name,
+                    f.kind.name()
+                )));
             }
         }
         let autos: Vec<usize> = (0..model.fields.len()).filter(|&i| model.fields[i].auto).collect();
@@ -223,7 +234,8 @@ impl Model {
         model.keys.push(pk.clone());
         for names in &spec.unique {
             let key = model.resolve(names, "unique constraint")?;
-            if let Some(f) = key.iter().map(|&i| &model.fields[i]).find(|f| matches!(f.kind, Kind::Float | Kind::Json)) {
+            if let Some(f) = key.iter().map(|&i| &model.fields[i]).find(|f| matches!(f.kind, Kind::Float | Kind::Json))
+            {
                 return Err(DbError::schema(format!("{}: a {} field cannot be unique", model.name, f.kind.name())));
             }
             if !model.keys.contains(&key) {
@@ -241,7 +253,10 @@ impl Model {
         } else {
             let partition = model.resolve(&spec.partition_key, "partition key")?;
             if !pk.starts_with(&partition) {
-                return Err(DbError::schema(format!("{}: the partition key must be a prefix of the primary key", model.name)));
+                return Err(DbError::schema(format!(
+                    "{}: the partition key must be a prefix of the primary key",
+                    model.name
+                )));
             }
             partition
         };
@@ -303,7 +318,12 @@ impl Schema {
     }
 }
 
-fn resolve_relation(models: &[Model], by_name: &HashMap<String, usize>, owner: usize, spec: RelationSpec) -> Result<Relation> {
+fn resolve_relation(
+    models: &[Model],
+    by_name: &HashMap<String, usize>,
+    owner: usize,
+    spec: RelationSpec,
+) -> Result<Relation> {
     let model = &models[owner];
     let err = |msg: String| DbError::schema(format!("{}.{}: {msg}", model.name, spec.name));
     let &target = by_name
@@ -359,13 +379,17 @@ mod tests {
 
     #[test]
     fn rejects_unsafe_identifiers() {
-        let err = schema(r#"{"models":[{"name":"G","table":"g\"; drop table x","fields":[{"name":"id","column":"id","kind":"int"}],"primary_key":["id"]}]}"#);
+        let err = schema(
+            r#"{"models":[{"name":"G","table":"g\"; drop table x","fields":[{"name":"id","column":"id","kind":"int"}],"primary_key":["id"]}]}"#,
+        );
         assert!(matches!(err, Err(DbError::Schema(_))));
     }
 
     #[test]
     fn auto_must_be_the_whole_primary_key() {
-        let err = schema(r#"{"models":[{"name":"G","table":"g","fields":[{"name":"id","column":"id","kind":"int","auto":true},{"name":"x","column":"x","kind":"int"}],"primary_key":["id","x"]}]}"#);
+        let err = schema(
+            r#"{"models":[{"name":"G","table":"g","fields":[{"name":"id","column":"id","kind":"int","auto":true},{"name":"x","column":"x","kind":"int"}],"primary_key":["id","x"]}]}"#,
+        );
         assert!(matches!(err, Err(DbError::Schema(_))));
     }
 

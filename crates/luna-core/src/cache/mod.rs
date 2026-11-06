@@ -16,7 +16,9 @@ use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
-pub use models::{Channel, CompactString, Emoji, Guild, Id, ImageHash, Member, Message, Overwrite, Role, User, VoiceState};
+pub use models::{
+    Channel, CompactString, Emoji, Guild, Id, ImageHash, Member, Message, Overwrite, Role, User, VoiceState,
+};
 pub use policy::{CachePolicy, ResourcePolicy};
 pub use store::{Clock, FastMap, FastSet, Store, StoreStats};
 
@@ -33,8 +35,16 @@ pub enum ResourceKind {
 }
 
 impl ResourceKind {
-    pub const ALL: [Self; 8] =
-        [Self::Guilds, Self::Channels, Self::Roles, Self::Emojis, Self::Users, Self::Members, Self::Messages, Self::VoiceStates];
+    pub const ALL: [Self; 8] = [
+        Self::Guilds,
+        Self::Channels,
+        Self::Roles,
+        Self::Emojis,
+        Self::Users,
+        Self::Members,
+        Self::Messages,
+        Self::VoiceStates,
+    ];
 
     #[must_use]
     pub fn as_str(self) -> &'static str {
@@ -445,7 +455,8 @@ impl Cache {
                 let Some(m) = decode::<wire::WireMember>(event, data) else { return };
                 let Some(g) = m.guild_id.map(|g| g.0) else { return };
                 if event == "GUILD_MEMBER_ADD" {
-                    self.guilds.update(&g, now, |x| Guild { member_count: x.member_count.saturating_add(1), ..x.clone() });
+                    self.guilds
+                        .update(&g, now, |x| Guild { member_count: x.member_count.saturating_add(1), ..x.clone() });
                 }
                 self.put_member(m, g, None, now);
             }
@@ -453,7 +464,8 @@ impl Cache {
                 if let Some(r) = decode::<wire::MemberRemove>(event, data) {
                     let g = r.guild_id.0;
                     self.members.remove(&(g, r.user.id.0));
-                    self.guilds.update(&g, now, |x| Guild { member_count: x.member_count.saturating_sub(1), ..x.clone() });
+                    self.guilds
+                        .update(&g, now, |x| Guild { member_count: x.member_count.saturating_sub(1), ..x.clone() });
                 }
             }
             "GUILD_MEMBERS_CHUNK" => {
@@ -728,7 +740,10 @@ mod tests {
         }
         assert!(cache.messages.peek(&1).is_none());
         assert!(cache.messages.peek(&3).is_some());
-        cache.apply("MESSAGE_UPDATE", &raw(r#"{"id":"3","channel_id":"9","edited_timestamp":"2021-01-01T00:00:00+00:00"}"#));
+        cache.apply(
+            "MESSAGE_UPDATE",
+            &raw(r#"{"id":"3","channel_id":"9","edited_timestamp":"2021-01-01T00:00:00+00:00"}"#),
+        );
         let m = cache.messages.peek(&3).unwrap();
         assert_eq!(&*m.content, "m3");
         assert_eq!(m.edited_at, Some(1_609_459_200_000));
@@ -738,12 +753,16 @@ mod tests {
 
     #[test]
     fn member_guild_filter_and_content_stripping() {
-        let policy = CachePolicy { member_guilds: Some(HashSet::from([7])), message_content: false, ..CachePolicy::default() };
+        let policy =
+            CachePolicy { member_guilds: Some(HashSet::from([7])), message_content: false, ..CachePolicy::default() };
         let cache = Cache::new(policy);
         cache.apply("GUILD_CREATE", &raw(GUILD));
         assert!(cache.members.is_empty());
         assert!(cache.users.peek(&1).is_some(), "users are still cached");
-        cache.apply("MESSAGE_CREATE", &raw(r#"{"id":"1","channel_id":"9","author":{"id":"5","username":"u"},"content":"secret"}"#));
+        cache.apply(
+            "MESSAGE_CREATE",
+            &raw(r#"{"id":"1","channel_id":"9","author":{"id":"5","username":"u"},"content":"secret"}"#),
+        );
         assert_eq!(&*cache.messages.peek(&1).unwrap().content, "");
     }
 
@@ -823,7 +842,8 @@ mod tests {
             for c in [&batched, &single] {
                 c.apply("READY", &raw(r#"{"user":{"id":"2","username":"bot"}}"#));
             }
-            batched.apply("GUILD_MEMBERS_CHUNK", &raw(&format!(r#"{{"guild_id":"100","members":[{}]}}"#, list.join(","))));
+            batched
+                .apply("GUILD_MEMBERS_CHUNK", &raw(&format!(r#"{{"guild_id":"100","members":[{}]}}"#, list.join(","))));
             for id in ids {
                 single.apply("GUILD_MEMBER_ADD", &raw(&member_json(Some(100), id)));
             }
@@ -834,7 +854,11 @@ mod tests {
 
     #[test]
     fn batched_members_keep_unchanged_users_and_respect_caps() {
-        let policy = CachePolicy { users: ResourcePolicy::bounded(64), members: ResourcePolicy::bounded(64), ..CachePolicy::default() };
+        let policy = CachePolicy {
+            users: ResourcePolicy::bounded(64),
+            members: ResourcePolicy::bounded(64),
+            ..CachePolicy::default()
+        };
         let cache = Cache::new(policy);
         let list: Vec<String> = (1..=40).map(|id| member_json(None, id)).collect();
         let chunk = raw(&format!(r#"{{"guild_id":"100","members":[{}]}}"#, list.join(",")));
