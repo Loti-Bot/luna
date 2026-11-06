@@ -181,7 +181,11 @@ pub struct Inbound {
 
 impl std::fmt::Debug for Inbound {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Inbound").field("source", &self.source).field("topic", &self.topic).field("len", &self.body.len()).finish_non_exhaustive()
+        f.debug_struct("Inbound")
+            .field("source", &self.source)
+            .field("topic", &self.topic)
+            .field("len", &self.body.len())
+            .finish_non_exhaustive()
     }
 }
 
@@ -232,13 +236,18 @@ impl Replier {
     pub async fn send(self, result: Result<Bytes, String>) {
         match self.to {
             ReplyTo::Local(tx) => {
-                let _ = tx.send(result.map_err(|message| MeshError::Remote { cluster: self.source, message: truncate(message) }));
+                let _ = tx.send(
+                    result.map_err(|message| MeshError::Remote { cluster: self.source, message: truncate(message) }),
+                );
             }
             ReplyTo::Link(link) => {
                 let frame = match result {
-                    Ok(body) => frame::encode(Kind::Reply, self.id, "", &body, self.max_frame)
-                        .or_else(|e| frame::encode(Kind::Failure, self.id, "", e.to_string().as_bytes(), self.max_frame)),
-                    Err(message) => frame::encode(Kind::Failure, self.id, "", truncate(message).as_bytes(), self.max_frame),
+                    Ok(body) => frame::encode(Kind::Reply, self.id, "", &body, self.max_frame).or_else(|e| {
+                        frame::encode(Kind::Failure, self.id, "", e.to_string().as_bytes(), self.max_frame)
+                    }),
+                    Err(message) => {
+                        frame::encode(Kind::Failure, self.id, "", truncate(message).as_bytes(), self.max_frame)
+                    }
                 };
                 if let Ok(frame) = frame {
                     let _ = link.send(frame).await;
@@ -361,7 +370,8 @@ impl Mesh {
     pub async fn send(&self, to: u32, topic: &str, body: &[u8]) -> Result<(), MeshError> {
         self.ensure_open()?;
         if to == self.shared.me {
-            let inbound = Inbound { source: to, topic: topic.to_owned(), body: Bytes::copy_from_slice(body), replier: None };
+            let inbound =
+                Inbound { source: to, topic: topic.to_owned(), body: Bytes::copy_from_slice(body), replier: None };
             return self.shared.inbound.send(inbound).await.map_err(|_| MeshError::Closed);
         }
         let frame = frame::encode(Kind::Message, 0, topic, body, self.shared.max_frame)?;
@@ -374,7 +384,13 @@ impl Mesh {
     }
 
     /// Sends the same request to every cluster in `to` at once and collects each outcome.
-    pub async fn request_many(&self, to: &[u32], topic: &str, body: &[u8], timeout: Duration) -> Vec<(u32, Result<Bytes, MeshError>)> {
+    pub async fn request_many(
+        &self,
+        to: &[u32],
+        topic: &str,
+        body: &[u8],
+        timeout: Duration,
+    ) -> Vec<(u32, Result<Bytes, MeshError>)> {
         let calls = to.iter().map(|&id| async move { (id, self.request(id, topic, body, timeout).await) });
         futures_util::future::join_all(calls).await
     }
@@ -386,7 +402,12 @@ impl Mesh {
         let (tx, rx) = oneshot::channel();
         if to == shared.me {
             let replier = Replier { to: ReplyTo::Local(tx), id, source: to, max_frame: shared.max_frame };
-            let inbound = Inbound { source: to, topic: topic.to_owned(), body: Bytes::copy_from_slice(body), replier: Some(replier) };
+            let inbound = Inbound {
+                source: to,
+                topic: topic.to_owned(),
+                body: Bytes::copy_from_slice(body),
+                replier: Some(replier),
+            };
             shared.inbound.send(inbound).await.map_err(|_| MeshError::Closed)?;
             return rx.await.unwrap_or(Err(MeshError::LinkClosed(to)));
         }
@@ -480,7 +501,12 @@ async fn dial_peer(shared: &Arc<Shared>, peer: u32, addr: &str) -> Result<Arc<Li
         let sock = TcpStream::connect(addr).await?;
         sock.set_nodelay(true)?;
         let mut io: Box<dyn Io> = match &shared.tls {
-            Some(tls) => Box::new(tls.connector.connect(tls::server_name(addr)?, sock).await.map_err(|e| MeshError::Tls(e.to_string()))?),
+            Some(tls) => Box::new(
+                tls.connector
+                    .connect(tls::server_name(addr)?, sock)
+                    .await
+                    .map_err(|e| MeshError::Tls(e.to_string()))?,
+            ),
             None => Box::new(sock),
         };
         handshake::dial(&mut io, &shared.secret, shared.me, peer).await?;
@@ -539,14 +565,25 @@ fn spawn_link(shared: &Arc<Shared>, peer: u32, io: Box<dyn Io>) -> Option<Arc<Li
     }
     let (rd, wr) = tokio::io::split(io);
     let (tx, rx) = mpsc::channel(shared.link_buffer);
-    let link = Arc::new(Link { id: shared.next_link.fetch_add(1, Ordering::Relaxed), peer, tx, closed: watch::Sender::new(false) });
+    let link = Arc::new(Link {
+        id: shared.next_link.fetch_add(1, Ordering::Relaxed),
+        peer,
+        tx,
+        closed: watch::Sender::new(false),
+    });
     shared.links.lock().insert(link.id, Arc::clone(&link));
     tokio::spawn(write_loop(Arc::clone(&link), shared.shutdown.subscribe(), shared.ping_every, rx, wr));
     tokio::spawn(read_loop(Arc::clone(shared), Arc::clone(&link), rd));
     Some(link)
 }
 
-async fn write_loop<W: AsyncWrite + Unpin>(link: Arc<Link>, mut shutdown: watch::Receiver<bool>, ping_every: Duration, mut rx: mpsc::Receiver<Bytes>, wr: W) {
+async fn write_loop<W: AsyncWrite + Unpin>(
+    link: Arc<Link>,
+    mut shutdown: watch::Receiver<bool>,
+    ping_every: Duration,
+    mut rx: mpsc::Receiver<Bytes>,
+    wr: W,
+) {
     let ping = frame::encode(Kind::Ping, 0, "", &[], usize::MAX).unwrap_or_default();
     let mut closed = link.closed.subscribe();
     let mut w = BufWriter::with_capacity(64 * 1024, wr);
@@ -622,7 +659,12 @@ async fn on_frame(shared: &Shared, link: &Arc<Link>, f: frame::Frame) -> bool {
     match f.kind {
         Kind::Ping => true,
         Kind::Message | Kind::Request => {
-            let replier = (f.kind == Kind::Request).then(|| Replier { to: ReplyTo::Link(Arc::clone(link)), id: f.id, source: shared.me, max_frame: shared.max_frame });
+            let replier = (f.kind == Kind::Request).then(|| Replier {
+                to: ReplyTo::Link(Arc::clone(link)),
+                id: f.id,
+                source: shared.me,
+                max_frame: shared.max_frame,
+            });
             shared.inbound.send(Inbound { source: link.peer, topic: f.topic, body: f.body, replier }).await.is_ok()
         }
         Kind::Reply | Kind::Failure => {
@@ -635,7 +677,10 @@ async fn on_frame(shared: &Shared, link: &Arc<Link>, f: frame::Frame) -> bool {
                 let result = if f.kind == Kind::Reply {
                     Ok(f.body)
                 } else {
-                    Err(MeshError::Remote { cluster: link.peer, message: String::from_utf8_lossy(&f.body).into_owned() })
+                    Err(MeshError::Remote {
+                        cluster: link.peer,
+                        message: String::from_utf8_lossy(&f.body).into_owned(),
+                    })
                 };
                 let _ = p.tx.send(result);
             }
@@ -677,7 +722,11 @@ mod tests {
                         continue;
                     };
                     let body = String::from_utf8_lossy(&m.body).into_owned();
-                    let out = if m.topic == "fail" { Err("boom".to_owned()) } else { Ok(Bytes::from(format!("{}:{body}@{}", m.topic, node.cluster_id()))) };
+                    let out = if m.topic == "fail" {
+                        Err("boom".to_owned())
+                    } else {
+                        Ok(Bytes::from(format!("{}:{body}@{}", m.topic, node.cluster_id())))
+                    };
                     r.send(out).await;
                 }
             }
@@ -715,7 +764,8 @@ mod tests {
             assert_eq!(std::str::from_utf8(r).unwrap(), format!("n:{i}@{}", 1 + i % 2));
         }
         let all = nodes[1].request_many(&[0, 1, 2], "who", b"", t).await;
-        let got: Vec<_> = all.into_iter().map(|(id, r)| (id, String::from_utf8(r.unwrap().to_vec()).unwrap())).collect();
+        let got: Vec<_> =
+            all.into_iter().map(|(id, r)| (id, String::from_utf8(r.unwrap().to_vec()).unwrap())).collect();
         assert_eq!(got, vec![(0, "who:@0".into()), (1, "who:@1".into()), (2, "who:@2".into())]);
     }
 

@@ -7,7 +7,8 @@ use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
 use luna_core::gateway::{
-    IdentifyGate, LocalIdentifyGate, ManagerConfig, MessageRule, SessionStartLimit, SessionState as CoreSession, ShardEvent, ShardManager as Core,
+    IdentifyGate, LocalIdentifyGate, ManagerConfig, MessageRule, SessionStartLimit, SessionState as CoreSession,
+    ShardEvent, ShardManager as Core,
 };
 
 use crate::cache::Cache;
@@ -58,7 +59,10 @@ impl SessionState {
     }
 
     fn __repr__(&self) -> String {
-        format!("SessionState(shard={}/{}, sequence={})", self.inner.shard_id, self.inner.shard_count, self.inner.sequence)
+        format!(
+            "SessionState(shard={}/{}, sequence={})",
+            self.inner.shard_id, self.inner.shard_count, self.inner.sequence
+        )
     }
 }
 
@@ -94,12 +98,22 @@ impl GatewayEvent {
 impl From<ShardEvent> for GatewayEvent {
     fn from(e: ShardEvent) -> Self {
         match e {
-            ShardEvent::Dispatch { shard_id, name, seq, data } => {
-                Self { shard_id, is_dispatch: true, name: name.into(), sequence: Some(seq), detail: None, data: Some(data) }
-            }
-            ShardEvent::Status { shard_id, status, detail } => {
-                Self { shard_id, is_dispatch: false, name: status.as_str().to_owned(), sequence: None, detail, data: None }
-            }
+            ShardEvent::Dispatch { shard_id, name, seq, data } => Self {
+                shard_id,
+                is_dispatch: true,
+                name: name.into(),
+                sequence: Some(seq),
+                detail: None,
+                data: Some(data),
+            },
+            ShardEvent::Status { shard_id, status, detail } => Self {
+                shard_id,
+                is_dispatch: false,
+                name: status.as_str().to_owned(),
+                sequence: None,
+                detail,
+                data: None,
+            },
         }
     }
 }
@@ -155,7 +169,8 @@ impl ShardManager {
             return Err(PyValueError::new_err("large_threshold must be between 50 and 250"));
         }
         if let Some(p) = &presence {
-            serde_json::from_str::<serde_json::Value>(p).map_err(|e| PyValueError::new_err(format!("presence is not JSON: {e}")))?;
+            serde_json::from_str::<serde_json::Value>(p)
+                .map_err(|e| PyValueError::new_err(format!("presence is not JSON: {e}")))?;
         }
         if !session_start_reset_after.is_finite() || session_start_reset_after < 0.0 {
             return Err(PyValueError::new_err("session_start_reset_after must be a non-negative number of seconds"));
@@ -167,7 +182,11 @@ impl ShardManager {
             max_concurrency,
         };
         let gate: Arc<dyn IdentifyGate> = match redis {
-            Some(r) => Arc::new(luna_core::cluster::redis_backend::RedisIdentifyGate::new(r.inner.clone(), limit, identify_reserve)),
+            Some(r) => Arc::new(luna_core::cluster::redis_backend::RedisIdentifyGate::new(
+                r.inner.clone(),
+                limit,
+                identify_reserve,
+            )),
             None => Arc::new(LocalIdentifyGate::new(limit, identify_reserve)),
         };
         let compression = match (compress, compression) {
@@ -191,14 +210,17 @@ impl ShardManager {
             max_message_size,
             event_buffer,
         };
-        let inner = Core::new(config, gate, cache.map(|c| Arc::clone(&c.inner))).map_err(|e| GatewayError::new_err(e.to_string()))?;
+        let inner = Core::new(config, gate, cache.map(|c| Arc::clone(&c.inner)))
+            .map_err(|e| GatewayError::new_err(e.to_string()))?;
         Ok(Self { inner })
     }
 
     #[pyo3(signature = (sessions = Vec::new()))]
     fn start(&self, sessions: Vec<SessionState>) -> PyResult<()> {
         let _guard = pyo3_async_runtimes::tokio::get_runtime().enter();
-        self.inner.start(sessions.into_iter().map(|s| s.inner).collect()).map_err(|e| GatewayError::new_err(e.to_string()))
+        self.inner
+            .start(sessions.into_iter().map(|s| s.inner).collect())
+            .map_err(|e| GatewayError::new_err(e.to_string()))
     }
 
     /// Waits for at least one event. An empty list means every shard has stopped.

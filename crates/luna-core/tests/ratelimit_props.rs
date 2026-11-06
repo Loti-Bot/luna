@@ -19,7 +19,7 @@ proptest! {
     #[test]
     fn parse_seconds_is_total_and_capped(s in any::<String>()) {
         if let Some(d) = parse_seconds(&s) {
-            prop_assert!(d <= Duration::from_secs(86_400));
+            prop_assert!(d <= Duration::from_hours(24));
         }
     }
 
@@ -44,7 +44,7 @@ proptest! {
             }
         }
         let h = BucketHeaders::parse(&map);
-        prop_assert!(h.reset_after.is_none_or(|d| d <= Duration::from_secs(86_400)));
+        prop_assert!(h.reset_after.is_none_or(|d| d <= Duration::from_hours(24)));
     }
 
     #[test]
@@ -70,5 +70,5 @@ fn negative_zero_and_specials() {
     for bad in ["NaN", "inf", "-inf", "-1", "", "1s", "0x10"] {
         assert_eq!(parse_seconds(bad), None, "{bad}");
     }
-    assert_eq!(parse_seconds("1e300"), Some(Duration::from_secs(86_400)));
+    assert_eq!(parse_seconds("1e300"), Some(Duration::from_hours(24)));
 }

@@ -120,9 +120,18 @@ fn snapshot_data() -> SnapshotData {
     let cache = Cache::new(CachePolicy::default());
     let raw = |v: serde_json::Value| RawValue::from_string(v.to_string()).unwrap();
     cache.apply("GUILD_CREATE", &raw(guild()));
-    cache.apply("MESSAGE_CREATE", &raw(json!({"id": "9", "channel_id": "81384788765712384", "guild_id": "81384788765712384",
-        "author": {"id": "53905483156684800", "username": "a"}, "content": "hi", "embeds": [], "attachments": []})));
-    let session = SessionState { shard_id: 0, shard_count: 1, session_id: "abc".into(), resume_url: "wss://gateway".into(), sequence: 42 };
+    cache.apply(
+        "MESSAGE_CREATE",
+        &raw(json!({"id": "9", "channel_id": "81384788765712384", "guild_id": "81384788765712384",
+        "author": {"id": "53905483156684800", "username": "a"}, "content": "hi", "embeds": [], "attachments": []})),
+    );
+    let session = SessionState {
+        shard_id: 0,
+        shard_count: 1,
+        session_id: "abc".into(),
+        resume_url: "wss://gateway".into(),
+        sequence: 42,
+    };
     SnapshotData::new(1, vec![session], cache.dump())
 }
 
@@ -152,11 +161,19 @@ fn main() {
     for (selector, name, body) in [
         (2u8, "guild_create", guild()),
         (0, "ready", json!({"user": {"id": "1", "username": "luna", "bot": true, "discriminator": "0"}})),
-        (15, "message_create", json!({"id": "9", "channel_id": "2", "guild_id": "3", "author": {"id": "4"},
-            "member": {"roles": ["5"], "joined_at": "2020-01-01T00:00:00Z"}, "content": "x", "edited_timestamp": null})),
+        (
+            15,
+            "message_create",
+            json!({"id": "9", "channel_id": "2", "guild_id": "3", "author": {"id": "4"},
+            "member": {"roles": ["5"], "joined_at": "2020-01-01T00:00:00Z"}, "content": "x", "edited_timestamp": null}),
+        ),
         (18, "message_delete_bulk", json!({"ids": ["1", "2", 3], "channel_id": "2"})),
-        (19, "voice_state_update", json!({"guild_id": "1", "channel_id": "2", "user_id": "3", "session_id": "s",
-            "member": {"user": {"id": "3"}, "roles": []}})),
+        (
+            19,
+            "voice_state_update",
+            json!({"guild_id": "1", "channel_id": "2", "user_id": "3", "session_id": "s",
+            "member": {"user": {"id": "3"}, "roles": []}}),
+        ),
         (14, "members_chunk", json!({"guild_id": "1", "members": [{"user": {"id": "2"}, "roles": ["3"]}]})),
     ] {
         let mut seed = vec![selector];

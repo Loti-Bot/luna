@@ -91,7 +91,8 @@ impl Guild {
             .iter()
             .enumerate()
             .map(|(m, uid)| {
-                let roles: Vec<u64> = if self.role_ids.is_empty() { vec![] } else { vec![self.role_ids[m % self.role_ids.len()]] };
+                let roles: Vec<u64> =
+                    if self.role_ids.is_empty() { vec![] } else { vec![self.role_ids[m % self.role_ids.len()]] };
                 member(*uid, m as u64, &roles)
             })
             .collect();
