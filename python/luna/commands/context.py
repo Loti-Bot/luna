@@ -7,10 +7,12 @@ returns the created :class:`~luna.models.Message`.
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Sequence
 from typing import Literal, Protocol, overload
 
 from luna._native import Cache
+from luna.errors import HTTPException
 from luna.models import (
     UNSET,
     ActionRow,
@@ -264,7 +266,9 @@ class Context[BotT: BotLike]:
     async def defer(self, *, ephemeral: bool = False) -> None:
         """Acknowledges an interaction so it can take up to 15 minutes; shows typing for prefix commands."""
         if self.interaction is None:
-            await self._bot.rest.trigger_typing(self.channel_id)
+            # Typing is only a hint; a channel that denies it must not fail the command.
+            with contextlib.suppress(HTTPException):
+                await self._bot.rest.trigger_typing(self.channel_id)
             return
         if self._deferred or self._responded:
             return
