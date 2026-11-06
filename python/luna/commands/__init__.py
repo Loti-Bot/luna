@@ -6,6 +6,7 @@ from luna.commands.core import (
     BucketType,
     Check,
     Command,
+    ContextMenu,
     Cooldown,
     Group,
     bot_has_permissions,
@@ -18,7 +19,10 @@ from luna.commands.core import (
     hybrid_command,
     hybrid_group,
     is_owner,
+    message_command,
     slash_command,
+    user_command,
+    user_installable,
 )
 from luna.commands.errors import (
     BadArgument,
@@ -51,6 +55,7 @@ __all__ = (
     "CommandOnCooldown",
     "CommandTree",
     "Context",
+    "ContextMenu",
     "Converter",
     "Cooldown",
     "Group",
@@ -72,5 +77,8 @@ __all__ = (
     "hybrid_group",
     "is_owner",
     "listen",
+    "message_command",
     "slash_command",
+    "user_command",
+    "user_installable",
 )
