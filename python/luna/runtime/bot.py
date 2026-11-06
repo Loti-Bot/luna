@@ -43,6 +43,7 @@ from luna.commands import (
     CommandInvokeError,
     CommandTree,
     Context,
+    ContextMenu,
     Group,
 )
 from luna.commands import (
@@ -76,7 +77,7 @@ from luna.events import (
     ShardStatus,
 )
 from luna.metrics import MetricsSink, MultiSink, NullSink
-from luna.models import AllowedMentions, Interaction, InteractionOption
+from luna.models import AllowedMentions, Interaction, InteractionOption, User
 from luna.models._state import bind
 from luna.rest import HTTPClient, Route
 from luna.runtime.config import Presence, RestConfig, ShardConfig, SnapshotConfig, WatchdogConfig
@@ -1082,25 +1083,35 @@ class Bot:
             return
         if interaction.type not in {Interaction.APPLICATION_COMMAND, Interaction.AUTOCOMPLETE}:
             return
+        menu = self.tree.resolve_menu(data) if data.type in {ContextMenu.USER, ContextMenu.MESSAGE} else None
+        if menu is not None:
+            menu_ctx = self._interaction_context(menu, interaction, author, interaction.channel_id)
+            await self._invoke(menu, menu_ctx, lambda: menu.parse_target(data))
+            return
         resolved = self.tree.resolve_slash(data)
         if resolved is None:
             return
         cmd, options = resolved
-        ctx: Context[Self] = Context(
+        ctx = self._interaction_context(cmd, interaction, author, interaction.channel_id)
+        if interaction.type == Interaction.AUTOCOMPLETE:
+            await self._autocomplete(cmd, ctx, interaction, options)
+            return
+        await self._invoke(cmd, ctx, lambda: cmd.parse_options(ctx, options, data.resolved))
+
+    def _interaction_context(
+        self, cmd: Command, interaction: Interaction, author: User, channel_id: int
+    ) -> Context[Self]:
+        return Context(
             self,
             cmd,
             kind="slash",
             author=author,
             member=interaction.member,
             guild_id=interaction.guild_id,
-            channel_id=interaction.channel_id,
+            channel_id=channel_id,
             interaction=interaction,
             invoked_with=cmd.qualified_name,
         )
-        if interaction.type == Interaction.AUTOCOMPLETE:
-            await self._autocomplete(cmd, ctx, interaction, options)
-            return
-        await self._invoke(cmd, ctx, lambda: cmd.parse_options(ctx, options, data.resolved))
 
     async def _autocomplete(
         self, cmd: Command, ctx: Context[Self], interaction: Interaction, options: Sequence[InteractionOption]
