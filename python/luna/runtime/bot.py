@@ -131,6 +131,11 @@ def _env_ints(name: str) -> list[int] | None:
     return [int(v) for v in raw.split(",") if v.strip()]
 
 
+def _may_be_command(message: MessageCreate, prefixes: tuple[str, ...]) -> bool:
+    """The checks :meth:`Bot.process_message` starts with, cheap enough to run before spawning a task."""
+    return not message.author.bot and message.webhook_id is None and message.content.startswith(prefixes)
+
+
 class Bot:
     """A Discord bot.
 
@@ -1012,7 +1017,10 @@ class Bot:
         event.shard_id = ev.shard_id
         await self.dispatch(event)
         if isinstance(event, MessageCreate) and (self._prefix is not None or self.mention_prefix):
-            await self._spawn(self.process_message(event), "command")
+            # With static prefixes, plain chat is ruled out here instead of in a task per message.
+            prefixes = self._static_sorted_prefixes()
+            if prefixes is None or _may_be_command(event, prefixes):
+                await self._spawn(self.process_message(event), "command")
         elif isinstance(event, InteractionCreate):
             await self._spawn(self.process_interaction(event), "interaction")
 
@@ -1020,7 +1028,10 @@ class Bot:
         if message.author.bot or message.webhook_id is not None or not message.content:
             return
         content = message.content
-        prefix = next((p for p in await self._sorted_prefixes(message) if content.startswith(p)), None)
+        prefixes = self._static_sorted_prefixes()
+        if prefixes is None:
+            prefixes = tuple(p for p in sorted(await self.get_prefixes(message), key=len, reverse=True) if p)
+        prefix = next((p for p in prefixes if content.startswith(p)), None)
         if prefix is None:
             return
         view = StringView(content[len(prefix) :])
@@ -1042,15 +1053,22 @@ class Bot:
         )
         await self._invoke(cmd, ctx, lambda: cmd.parse_text(ctx, view))
 
-    async def _sorted_prefixes(self, message: MessageCreate) -> tuple[str, ...]:
-        """Prefixes longest first. Static ones are sorted once, not on every message."""
-        static = self._prefix is None or isinstance(self._prefix, Sequence)
-        if not static or type(self).get_prefixes is not Bot.get_prefixes:
-            return tuple(p for p in sorted(await self.get_prefixes(message), key=len, reverse=True) if p)
+    def _static_sorted_prefixes(self) -> tuple[str, ...] | None:
+        """Prefixes longest first, sorted once and reused while they stay the same.
+
+        ``None`` when they can change per message: a prefix resolver, or a subclass that
+        overrides :meth:`get_prefixes`. Mirrors :meth:`get_prefixes` for the static case.
+        """
+        prefix = self._prefix
+        if not (prefix is None or isinstance(prefix, Sequence)) or type(self).get_prefixes is not Bot.get_prefixes:
+            return None
         me = self._cache.current_user() if self.mention_prefix and self._application_id is not None else None
-        key = (self._prefix, self.mention_prefix, me.id if me is not None else None)
+        key = (prefix, self.mention_prefix, me.id if me is not None else None)
         if key != self._prefix_key:
-            self._prefix_sorted = tuple(p for p in sorted(await self.get_prefixes(message), key=len, reverse=True) if p)
+            found: list[str] = [prefix] if isinstance(prefix, str) else list(prefix or ())
+            if me is not None:
+                found.extend((f"<@{me.id}> ", f"<@!{me.id}> "))
+            self._prefix_sorted = tuple(p for p in sorted(found, key=len, reverse=True) if p)
             self._prefix_key = key
         return self._prefix_sorted
 
