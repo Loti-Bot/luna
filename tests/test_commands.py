@@ -7,7 +7,7 @@ from typing import Annotated, Literal
 import msgspec
 import pytest
 
-from luna import Permissions
+from luna import Bot, Permissions
 from luna.commands import (
     BadArgument,
     BucketType,
@@ -29,6 +29,9 @@ from luna.commands import (
     hybrid_group,
     is_owner,
     listen,
+    message_command,
+    user_command,
+    user_installable,
 )
 from luna.commands.app import build_payloads, payloads_equal
 from luna.commands.view import StringView
@@ -36,9 +39,11 @@ from luna.events import MessageCreate
 from luna.models import (
     IS_COMPONENTS_V2,
     Container,
+    Interaction,
     InteractionData,
     InteractionOption,
     Member,
+    Message,
     Resolved,
     TextDisplay,
     User,
@@ -254,6 +259,64 @@ def test_annotated_optional_parameters() -> None:
     assert not limit.required
     assert limit.option.min_value == 1
     assert other.option.description == "x"
+
+
+def test_menus_and_user_installs_in_payloads() -> None:
+    @user_installable()
+    @user_command("View Avatar")
+    async def view_avatar(_ctx: Context[FakeBot], _user: User) -> None: ...
+
+    @message_command("Quote", guild_only=True)
+    async def quote(_ctx: Context[FakeBot], _message: Message) -> None: ...
+
+    @hybrid_command(description="Ping")
+    async def ping(_ctx: Context[FakeBot]) -> None: ...
+
+    payloads = build_payloads([view_avatar, quote, ping])[None]
+    by_name = {p.name: p for p in payloads}
+    assert (by_name["View Avatar"].type, by_name["View Avatar"].description) == (2, "")
+    assert by_name["View Avatar"].integration_types == [0, 1]
+    assert by_name["View Avatar"].contexts == [0, 1, 2]
+    assert (by_name["Quote"].type, by_name["Quote"].contexts) == (3, [0])
+    assert by_name["ping"].integration_types == [0]
+    assert payloads_equal(payloads, msgspec.json.encode(payloads))
+    assert view_avatar.hidden
+    assert not view_avatar.prefix
+
+
+def test_menus_receive_their_target() -> None:
+    seen: list[object] = []
+
+    @user_command("Inspect")
+    async def inspect_user(_ctx: Context[Bot], user: User) -> None:
+        seen.append(user)
+
+    @message_command("Inspect")
+    async def inspect_message(_ctx: Context[Bot], target: Message) -> None:
+        seen.append(target.content)
+
+    def used_on(kind: int, target_id: int, resolved: Resolved) -> Interaction:
+        data = InteractionData(name="Inspect", type=kind, target_id=target_id, resolved=resolved)
+        return Interaction(
+            id=1,
+            application_id=1,
+            type=Interaction.APPLICATION_COMMAND,
+            token="t",
+            data=data,
+            channel_id=5,
+            user=AUTHOR,
+        )
+
+    async def main() -> None:
+        bot = Bot("token")
+        _ = bot.add_command(inspect_user)
+        _ = bot.add_command(inspect_message)
+        target = message("hello")
+        await bot.process_interaction(used_on(2, AUTHOR.id, Resolved(users={AUTHOR.id: AUTHOR})))
+        await bot.process_interaction(used_on(3, target.id, Resolved(messages={target.id: target})))
+        assert seen == [AUTHOR, "hello"]
+
+    asyncio.run(main())
 
 
 def test_slash_names_are_validated() -> None:

@@ -569,6 +569,7 @@ luna.commands
   CommandOnCooldown = luna.commands.errors.CommandOnCooldown
   CommandTree = luna.commands.tree.CommandTree
   Context = luna.commands.context.Context
+  ContextMenu = luna.commands.core.ContextMenu
   Converter = luna.commands.params.Converter
   Cooldown = luna.commands.core.Cooldown
   Group = luna.commands.core.Group
@@ -590,13 +591,17 @@ luna.commands
   hybrid_group = luna.commands.core.hybrid_group
   is_owner = luna.commands.core.is_owner
   listen = luna.commands.cog.listen
+  message_command = luna.commands.core.message_command
   slash_command = luna.commands.core.slash_command
+  user_command = luna.commands.core.user_command
+  user_installable = luna.commands.core.user_installable
 
 luna.commands.app
-  class ApplicationCommandPayload(*, name: str, description: str, type: int = 1, options: list[luna.commands.app.CommandOptionPayload] = <factory>, default_member_permissions: str | None = None, nsfw: bool = False, contexts: list[int] | None = None)
+  class ApplicationCommandPayload(*, name: str, description: str, type: int = 1, options: list[luna.commands.app.CommandOptionPayload] = <factory>, default_member_permissions: str | None = None, nsfw: bool = False, contexts: list[int] | None = None, integration_types: list[int] | None = None)
     contexts: field
     default_member_permissions: field
     description: field
+    integration_types: field
     name: field
     nsfw: field
     options: field
@@ -687,6 +692,22 @@ luna.commands.core
     qualified_name: property
     run_checks(self, ctx: 'AnyContext') -> 'None'
     slash_description: property
+  class ContextMenu(callback: 'Callback', *, type: 'int', name: 'str', guild_ids: 'Sequence[int] | None' = None, nsfw: 'bool' = False, default_member_permissions: 'Permissions | None' = None, guild_only: 'bool' = False) -> 'None'
+    MESSAGE: int
+    USER: int
+    autocomplete(self, param: 'str') -> 'Callable[[Completer], Completer]'
+    bind(self, instance: 'object') -> 'Self'
+    complete(self, ctx: 'AnyContext', option: 'str', current: 'str') -> 'Sequence[Choice]'
+    completes(self, p: 'Parameter') -> 'bool'
+    error(self, handler: 'ErrorHandler') -> 'ErrorHandler'
+    invoke(self, ctx: 'AnyContext', args: 'Sequence[object]', kwargs: 'dict[str, object]') -> 'None'
+    parameters: property
+    parse_options(self, ctx: 'AnyContext', options: 'Sequence[InteractionOption]', resolved: 'Resolved | None') -> 'tuple[list[object], dict[str, object]]'
+    parse_target(self, data: 'InteractionData') -> 'tuple[list[object], dict[str, object]]'
+    parse_text(self, ctx: 'AnyContext', view: 'StringView') -> 'tuple[list[object], dict[str, object]]'
+    qualified_name: property
+    run_checks(self, ctx: 'AnyContext') -> 'None'
+    slash_description: property
   class Cooldown(rate: 'int', per: 'float', bucket: 'BucketType' = <BucketType.USER: 'user'>, max_buckets: 'int' = 10000, _windows: 'OrderedDict[tuple[int, int], list[float]]' = <factory>) -> None
     bucket: field
     hit(self, ctx: 'AnyContext', now: 'float | None' = None) -> 'float | None'
@@ -712,14 +733,17 @@ luna.commands.core
     unique_children(self) -> 'list[Command]'
   def bot_has_permissions(permissions: 'Permissions') -> 'Callable[[C], C]'
   def check(predicate: 'Check') -> 'Callable[[C], C]'
-  def command(name: 'str | None' = None, *, description: 'str' = '', aliases: 'Sequence[str]' = (), guild_ids: 'Sequence[int] | None' = None, hidden: 'bool' = False) -> 'Callable[[Callback], Command]'
+  def command(name: 'str | None' = None, *, description: 'str' = '', aliases: 'Sequence[str]' = (), guild_ids: 'Sequence[int] | None' = None, hidden: 'bool' = False, guild_only: 'bool' = False) -> 'Callable[[Callback], Command]'
   def cooldown(rate: 'int', per: 'float', bucket: 'BucketType' = <BucketType.USER: 'user'>) -> 'Callable[[C], C]'
   def group(name: 'str | None' = None, *, description: 'str' = '', aliases: 'Sequence[str]' = (), invoke_without_command: 'bool' = False, guild_ids: 'Sequence[int] | None' = None) -> 'Callable[[Callback], Group]'
   def guild_only() -> 'Callable[[C], C]'
   def has_permissions(permissions: 'Permissions') -> 'Callable[[C], C]'
   def hybrid_command(name: 'str | None' = None, *, description: 'str' = '', aliases: 'Sequence[str]' = (), guild_ids: 'Sequence[int] | None' = None, nsfw: 'bool' = False, default_member_permissions: 'Permissions | None' = None, guild_only: 'bool' = False) -> 'Callable[[Callback], Command]'
   def hybrid_group(name: 'str | None' = None, *, description: 'str' = '', aliases: 'Sequence[str]' = (), invoke_without_command: 'bool' = False, guild_ids: 'Sequence[int] | None' = None, default_member_permissions: 'Permissions | None' = None, guild_only: 'bool' = False) -> 'Callable[[Callback], Group]'
+  def message_command(name: 'str', *, guild_ids: 'Sequence[int] | None' = None, default_member_permissions: 'Permissions | None' = None, guild_only: 'bool' = False) -> 'Callable[[Callback], ContextMenu]'
   def slash_command(name: 'str | None' = None, *, description: 'str' = '', guild_ids: 'Sequence[int] | None' = None, nsfw: 'bool' = False, default_member_permissions: 'Permissions | None' = None, guild_only: 'bool' = False) -> 'Callable[[Callback], Command]'
+  def user_command(name: 'str', *, guild_ids: 'Sequence[int] | None' = None, default_member_permissions: 'Permissions | None' = None, guild_only: 'bool' = False) -> 'Callable[[Callback], ContextMenu]'
+  def user_installable() -> 'Callable[[C], C]'
 
 luna.commands.errors
   class BadArgument(parameter: 'str', message: 'str') -> 'None'
@@ -785,6 +809,7 @@ luna.commands.tree
     add(self, cmd: 'Command') -> 'None'
     case_insensitive: field
     remove(self, cmd: 'Command') -> 'None'
+    resolve_menu(self, data: 'InteractionData') -> 'ContextMenu | None'
     resolve_prefix(self, view: 'StringView') -> 'tuple[Command, str] | None'
     resolve_slash(self, data: 'InteractionData') -> 'tuple[Command, Sequence[InteractionOption]] | None'
     walk(self) -> 'Iterator[Command]'
@@ -2751,10 +2776,11 @@ luna.models.interaction
     components: field
     custom_id: field
     title: field
-  class Resolved(*, users: dict[int, luna.models.user.User] = <factory>, members: dict[int, luna.models.member.Member] = <factory>, roles: dict[int, luna.models.role.Role] = <factory>, channels: dict[int, luna.models.channel.PartialChannel] = <factory>, attachments: dict[int, luna.models.message.Attachment] = <factory>)
+  class Resolved(*, users: dict[int, luna.models.user.User] = <factory>, members: dict[int, luna.models.member.Member] = <factory>, roles: dict[int, luna.models.role.Role] = <factory>, channels: dict[int, luna.models.channel.PartialChannel] = <factory>, attachments: dict[int, luna.models.message.Attachment] = <factory>, messages: dict[int, luna.models.message.Message] = <factory>)
     attachments: field
     channels: field
     members: field
+    messages: field
     roles: field
     users: field
   class SubmittedComponent(*, type: int, id: int | None = None, custom_id: str | None = None, value: str | None = None, values: list[str] = <factory>, component: luna.models.interaction.SubmittedComponent | None = None, components: list[luna.models.interaction.SubmittedComponent] = <factory>)

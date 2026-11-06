@@ -43,6 +43,7 @@ from luna.commands import (
     CommandInvokeError,
     CommandTree,
     Context,
+    ContextMenu,
     Group,
 )
 from luna.commands import (
@@ -76,7 +77,7 @@ from luna.events import (
     ShardStatus,
 )
 from luna.metrics import MetricsSink, MultiSink, NullSink
-from luna.models import AllowedMentions, Interaction, InteractionOption
+from luna.models import AllowedMentions, Interaction, InteractionOption, User
 from luna.models._state import bind
 from luna.rest import HTTPClient, Route
 from luna.runtime.config import Presence, RestConfig, ShardConfig, SnapshotConfig, WatchdogConfig
@@ -129,6 +130,11 @@ def _env_ints(name: str) -> list[int] | None:
     if not raw:
         return None
     return [int(v) for v in raw.split(",") if v.strip()]
+
+
+def _may_be_command(message: MessageCreate, prefixes: tuple[str, ...]) -> bool:
+    """The checks :meth:`Bot.process_message` starts with, cheap enough to run before spawning a task."""
+    return not message.author.bot and message.webhook_id is None and message.content.startswith(prefixes)
 
 
 class Bot:
@@ -1012,7 +1018,10 @@ class Bot:
         event.shard_id = ev.shard_id
         await self.dispatch(event)
         if isinstance(event, MessageCreate) and (self._prefix is not None or self.mention_prefix):
-            await self._spawn(self.process_message(event), "command")
+            # With static prefixes, plain chat is ruled out here instead of in a task per message.
+            prefixes = self._static_sorted_prefixes()
+            if prefixes is None or _may_be_command(event, prefixes):
+                await self._spawn(self.process_message(event), "command")
         elif isinstance(event, InteractionCreate):
             await self._spawn(self.process_interaction(event), "interaction")
 
@@ -1020,7 +1029,10 @@ class Bot:
         if message.author.bot or message.webhook_id is not None or not message.content:
             return
         content = message.content
-        prefix = next((p for p in await self._sorted_prefixes(message) if content.startswith(p)), None)
+        prefixes = self._static_sorted_prefixes()
+        if prefixes is None:
+            prefixes = tuple(p for p in sorted(await self.get_prefixes(message), key=len, reverse=True) if p)
+        prefix = next((p for p in prefixes if content.startswith(p)), None)
         if prefix is None:
             return
         view = StringView(content[len(prefix) :])
@@ -1042,15 +1054,22 @@ class Bot:
         )
         await self._invoke(cmd, ctx, lambda: cmd.parse_text(ctx, view))
 
-    async def _sorted_prefixes(self, message: MessageCreate) -> tuple[str, ...]:
-        """Prefixes longest first. Static ones are sorted once, not on every message."""
-        static = self._prefix is None or isinstance(self._prefix, Sequence)
-        if not static or type(self).get_prefixes is not Bot.get_prefixes:
-            return tuple(p for p in sorted(await self.get_prefixes(message), key=len, reverse=True) if p)
+    def _static_sorted_prefixes(self) -> tuple[str, ...] | None:
+        """Prefixes longest first, sorted once and reused while they stay the same.
+
+        ``None`` when they can change per message: a prefix resolver, or a subclass that
+        overrides :meth:`get_prefixes`. Mirrors :meth:`get_prefixes` for the static case.
+        """
+        prefix = self._prefix
+        if not (prefix is None or isinstance(prefix, Sequence)) or type(self).get_prefixes is not Bot.get_prefixes:
+            return None
         me = self._cache.current_user() if self.mention_prefix and self._application_id is not None else None
-        key = (self._prefix, self.mention_prefix, me.id if me is not None else None)
+        key = (prefix, self.mention_prefix, me.id if me is not None else None)
         if key != self._prefix_key:
-            self._prefix_sorted = tuple(p for p in sorted(await self.get_prefixes(message), key=len, reverse=True) if p)
+            found: list[str] = [prefix] if isinstance(prefix, str) else list(prefix or ())
+            if me is not None:
+                found.extend((f"<@{me.id}> ", f"<@!{me.id}> "))
+            self._prefix_sorted = tuple(p for p in sorted(found, key=len, reverse=True) if p)
             self._prefix_key = key
         return self._prefix_sorted
 
@@ -1064,25 +1083,35 @@ class Bot:
             return
         if interaction.type not in {Interaction.APPLICATION_COMMAND, Interaction.AUTOCOMPLETE}:
             return
+        menu = self.tree.resolve_menu(data) if data.type in {ContextMenu.USER, ContextMenu.MESSAGE} else None
+        if menu is not None:
+            menu_ctx = self._interaction_context(menu, interaction, author, interaction.channel_id)
+            await self._invoke(menu, menu_ctx, lambda: menu.parse_target(data))
+            return
         resolved = self.tree.resolve_slash(data)
         if resolved is None:
             return
         cmd, options = resolved
-        ctx: Context[Self] = Context(
+        ctx = self._interaction_context(cmd, interaction, author, interaction.channel_id)
+        if interaction.type == Interaction.AUTOCOMPLETE:
+            await self._autocomplete(cmd, ctx, interaction, options)
+            return
+        await self._invoke(cmd, ctx, lambda: cmd.parse_options(ctx, options, data.resolved))
+
+    def _interaction_context(
+        self, cmd: Command, interaction: Interaction, author: User, channel_id: int
+    ) -> Context[Self]:
+        return Context(
             self,
             cmd,
             kind="slash",
             author=author,
             member=interaction.member,
             guild_id=interaction.guild_id,
-            channel_id=interaction.channel_id,
+            channel_id=channel_id,
             interaction=interaction,
             invoked_with=cmd.qualified_name,
         )
-        if interaction.type == Interaction.AUTOCOMPLETE:
-            await self._autocomplete(cmd, ctx, interaction, options)
-            return
-        await self._invoke(cmd, ctx, lambda: cmd.parse_options(ctx, options, data.resolved))
 
     async def _autocomplete(
         self, cmd: Command, ctx: Context[Self], interaction: Interaction, options: Sequence[InteractionOption]
