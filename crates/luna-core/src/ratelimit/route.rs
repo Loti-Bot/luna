@@ -31,6 +31,8 @@ pub struct Route {
     pub method: Method,
     pub template: Box<str>,
     pub path: String,
+    /// `METHOD template`, built once because every bucket lookup reads it.
+    key: Box<str>,
     major: String,
     /// Set for `/webhooks/{webhook_id}/...` routes, used to stop retrying deleted webhooks.
     pub webhook_id: Option<u64>,
@@ -88,13 +90,14 @@ impl Route {
             .then(|| params.iter().find(|(k, _)| *k == "webhook_id").and_then(|(_, v)| v.parse().ok()))
             .flatten();
 
-        Ok(Self { method, template: template.into(), path, major, webhook_id })
+        let key = format!("{method} {template}").into_boxed_str();
+        Ok(Self { method, template: template.into(), path, key, major, webhook_id })
     }
 
     /// Key used before Discord has told us the bucket hash for this route.
     #[must_use]
-    pub fn route_key(&self) -> String {
-        format!("{} {}", self.method, self.template)
+    pub fn route_key(&self) -> &str {
+        &self.key
     }
 
     #[must_use]
