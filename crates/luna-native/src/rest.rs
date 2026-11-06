@@ -146,7 +146,12 @@ impl RestClient {
             .into_iter()
             // Borrows the Python bytes object instead of copying it: attachments run to many
             // megabytes, and retries reuse the same buffer.
-            .map(|(field, filename, data, content_type)| Attachment { field, filename, content_type, data: Bytes::from_owner(data) })
+            .map(|(field, filename, data, content_type)| Attachment {
+                field,
+                filename,
+                content_type,
+                data: Bytes::from_owner(data),
+            })
             .collect();
         req.reason = reason;
         req = match (bearer, authenticated) {
@@ -163,7 +168,7 @@ impl RestClient {
         for (name, value) in &headers {
             req = req.with_header(name, value).map_err(errors::rest)?;
         }
-        let route_key = req.route.route_key();
+        let route_key = req.route.route_key().to_owned();
         let client = Arc::clone(&self.inner);
         self.completer.spawn(py, async move { client.execute(req).await }, move |py, result| {
             let r = result.map_err(|e| errors::rest_on(e, &route_key))?;
