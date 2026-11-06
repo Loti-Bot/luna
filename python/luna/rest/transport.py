@@ -78,7 +78,10 @@ class Transport:
         for routes that carry a token in the path.
         """
         body = json if isinstance(json, bytes) or json is None else _encoder.encode(json)
-        named = files.items() if isinstance(files, Mapping) else ((f"files[{i}]", f) for i, f in enumerate(files))
+        attachments: list[tuple[str, str, bytes, str | None]] = []
+        if files:
+            named = files.items() if isinstance(files, Mapping) else ((f"files[{i}]", f) for i, f in enumerate(files))
+            attachments = [(field, f.filename, f.data, f.content_type) for field, f in named]
         response = await self._native.request(
             route.method,
             route.template,
@@ -86,7 +89,7 @@ class Transport:
             query=query,
             json=body,
             form=form,
-            files=[(field, f.filename, f.data, f.content_type) for field, f in named],
+            files=attachments,
             reason=reason,
             authenticated=authenticated,
             bearer=self._bearer if authenticated else None,
