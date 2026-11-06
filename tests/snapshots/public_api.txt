@@ -26,6 +26,7 @@ luna
   commands = module luna.commands
   database = module luna.database
   events = module luna.events
+  log = module luna.log
   metrics = module luna.metrics
   models = module luna.models
   native_version: str
@@ -146,6 +147,64 @@ luna.cache
     unbounded() -> 'Self'
   Resource: TypeAliasType
 
+luna.cli
+  main = luna.cli.main.main
+  run = luna.cli.main.run
+
+luna.cli.doctor
+  class ApplicationFlags(*values)
+    GATEWAY_GUILD_MEMBERS: ApplicationFlags
+    GATEWAY_GUILD_MEMBERS_LIMITED: ApplicationFlags
+    GATEWAY_MESSAGE_CONTENT: ApplicationFlags
+    GATEWAY_MESSAGE_CONTENT_LIMITED: ApplicationFlags
+    GATEWAY_PRESENCE: ApplicationFlags
+    GATEWAY_PRESENCE_LIMITED: ApplicationFlags
+  class Check(status: 'Status', name: 'str', detail: 'str') -> None
+    detail: field
+    name: field
+    status: field
+  def offline_checks() -> 'list[Check]'
+  def online_checks(token: 'str', *, requested: 'Intents | None' = None, base_url: 'str | None' = None) -> 'list[Check]'
+  def privileged_enabled(flags: 'int') -> 'Intents'
+  def render(checks: 'list[Check]') -> 'list[str]'
+
+luna.cli.env
+  class TokenMissingError(...)
+  def load_env_file(path: 'Path') -> 'list[str]'
+  def read_token(token_file: 'Path | None' = None, env: 'str' = 'DISCORD_TOKEN') -> 'str'
+
+luna.cli.loader
+  class BotLoadError(...)
+  DEFAULT_SPEC: str
+  def load_bot(spec: 'str') -> 'Bot'
+
+luna.cli.main
+  def main(argv: 'Sequence[str] | None' = None) -> 'int'
+
+luna.cli.scaffold
+  class ScaffoldError(...)
+  TEMPLATES: dict
+  def project_name(directory: 'Path') -> 'str'
+  def scaffold(directory: 'Path', *, name: 'str | None' = None, luna_path: 'Path | None' = None) -> 'list[Path]'
+
+luna.cli.sync
+  class CommandChange(name: 'str', type: 'int', fields: 'tuple[str, ...]') -> None
+    fields: field
+    name: field
+    type: field
+  class ScopeDiff(guild_id: 'int | None', local: 'list[ApplicationCommandPayload]', remote_count: 'int', in_sync: 'bool', added: 'list[CommandChange]' = <factory>, removed: 'list[CommandChange]' = <factory>, changed: 'list[CommandChange]' = <factory>) -> None
+    added: field
+    changed: field
+    guild_id: field
+    in_sync: field
+    label: property
+    local: field
+    remote_count: field
+    removed: field
+  def apply(bot: 'Bot', diffs: 'list[ScopeDiff]', *, guild_id: 'int | None' = None) -> 'list[ScopeDiff]'
+  def format_diff(diffs: 'list[ScopeDiff]') -> 'list[str]'
+  def plan(bot: 'Bot', guild_id: 'int | None' = None) -> 'list[ScopeDiff]'
+
 luna.cluster
   AutoScalePolicy = luna.cluster.autoscale.AutoScalePolicy
   AutoScaler = luna.cluster.autoscale.AutoScaler
@@ -153,19 +212,23 @@ luna.cluster
   ClusterHandler = luna.cluster.mesh.ClusterHandler
   ClusterMessage = luna.cluster.mesh.ClusterMessage
   ClusterSpec = luna.cluster.supervisor.ClusterSpec
+  Health = luna.cluster.supervisor.Health
   MeshSettings = luna.cluster.mesh.MeshSettings
   NodeAgent = luna.cluster.node.NodeAgent
+  NodeHealth = luna.cluster.supervisor.NodeHealth
   ScaleDecision = luna.cluster.autoscale.ScaleDecision
   Supervisor = luna.cluster.supervisor.Supervisor
   Worker = luna.cluster.supervisor.Worker
   WorkerBot = luna.cluster.worker.WorkerBot
+  WorkerHealth = luna.cluster.supervisor.WorkerHealth
   WorkerProcess = luna.cluster.supervisor.WorkerProcess
   peers_from = luna.cluster.mesh.peers_from
   run_worker = luna.cluster.worker.run_worker
   supervised = luna.cluster.worker.supervised
 
 luna.cluster.autoscale
-  class AutoScalePolicy(interval: 'float' = 1800.0, shards_per_cluster: 'int | None' = None, headroom: 'float' = 0.0, min_shards: 'int' = 1, max_shards: 'int | None' = None, scale_down: 'bool' = False, cooldown: 'float' = 3600.0, identify_reserve: 'int' = 10) -> None
+  class AutoScalePolicy(interval: 'float' = 1800.0, shards_per_cluster: 'int | None' = None, headroom: 'float' = 0.0, min_shards: 'int' = 1, max_shards: 'int | None' = None, scale_down: 'bool' = False, scale_down_margin: 'float' = 0.25, confirm_down: 'int' = 3, cooldown: 'float' = 3600.0, identify_reserve: 'int' = 10) -> None
+    confirm_down: field
     cooldown: field
     headroom: field
     identify_reserve: field
@@ -173,6 +236,7 @@ luna.cluster.autoscale
     max_shards: field
     min_shards: field
     scale_down: field
+    scale_down_margin: field
     shards_per_cluster: field
   class AutoScaler(supervisor: 'Scalable', fetch: 'Callable[[], Awaitable[GatewayBot]]', policy: 'AutoScalePolicy | None' = None) -> 'None'
     check(self, *, force: 'bool' = False) -> 'ScaleDecision | None'
@@ -270,8 +334,9 @@ luna.cluster.mesh
   def peers_from(entries: 'Sequence[tuple[int, str, Sequence[int]]]', shard_count: 'int') -> 'Peers'
 
 luna.cluster.node
-  class NodeAgent(host: 'str', port: 'int', secret: 'bytes', command: 'Sequence[str]', name: 'str' = <factory>, capacity: 'int' = <factory>, mesh: 'MeshSettings | None' = None, ssl: '_ssl.SSLContext | None' = None, server_hostname: 'str | None' = None, handoff_dir: 'Path' = <factory>, env: 'Mapping[str, str]' = <factory>, workers: 'dict[str, _Worker]' = <factory>, _stopping: 'bool' = False) -> None
+  class NodeAgent(host: 'str', port: 'int', secret: 'bytes', command: 'Sequence[str]', name: 'str' = <factory>, capacity: 'int' = <factory>, mesh: 'MeshSettings | None' = None, ssl: '_ssl.SSLContext | None' = None, server_hostname: 'str | None' = None, handoff_dir: 'Path' = <factory>, env: 'Mapping[str, str]' = <factory>, close_grace: 'float' = 10.0, workers: 'dict[str, _Worker]' = <factory>, _stopping: 'bool' = False) -> None
     capacity: field
+    close_grace: field
     command: field
     env: field
     handoff_dir: field
@@ -290,13 +355,17 @@ luna.cluster.node
   def main() -> 'None'
 
 luna.cluster.protocol
-  class Booted(pid: int, mesh: str | None = None)
+  class Booted(pid: int, mesh: str | None = None, features: list[str] = <factory>)
+    features: field
     mesh: field
     pid: field
   class Command(id: int, name: str, args: list[str] = <factory>)
     args: field
     id: field
     name: field
+  DISPATCH_ACK: str
+  class DispatchSet(enabled: bool)
+    enabled: field
   class Freeze(snapshot: str | None = None)
     snapshot: field
   class Frozen(sessions: list[str])
@@ -314,7 +383,8 @@ luna.cluster.protocol
     id: field
     ok: field
     text: field
-  class SetDispatch(enabled: bool)
+  class SetDispatch(enabled: bool, ack: bool = False)
+    ack: field
     enabled: field
   class Shutdown()
   class Start(sessions: list[str] = <factory>, dispatch: bool = True, snapshot: str | None = None)
@@ -328,28 +398,44 @@ luna.cluster.protocol
   def decode_supervisor(line: 'bytes') -> 'SupervisorMessage'
   def decode_worker(line: 'bytes') -> 'WorkerMessage'
   def encode(message: 'WorkerMessage | SupervisorMessage') -> 'bytes'
+  def spawn_worker(command: 'Sequence[str]', env: 'Mapping[str, str]') -> 'asyncio.subprocess.Process'
 
 luna.cluster.supervisor
   class ClusterSpec(cluster_id: 'int', shard_ids: 'tuple[int, ...]', shard_count: 'int') -> None
     cluster_id: field
     shard_count: field
     shard_ids: field
+  class Health(ready: 'bool', busy: 'bool', stopping: 'bool', shard_count: 'int', nodes: 'tuple[NodeHealth, ...]', workers: 'tuple[WorkerHealth, ...]', resharding: 'tuple[WorkerHealth, ...]' = ()) -> None
+    busy: field
+    nodes: field
+    ready: field
+    resharding: field
+    shard_count: field
+    stopping: field
+    workers: field
   class LocalNode(command: 'Sequence[str]', env: 'Mapping[str, str]', mesh: 'MeshSettings', capacity: 'int') -> 'None'
     alive: property
     spawn(self, spec: 'ClusterSpec', generation: 'int', env: 'Mapping[str, str]') -> 'Worker'
   class Node(name: 'str', capacity: 'int') -> 'None'
     alive: property
     spawn(self, spec: 'ClusterSpec', generation: 'int', env: 'Mapping[str, str]') -> 'Worker'
+  class NodeHealth(name: 'str', capacity: 'int', alive: 'bool', clusters: 'int') -> None
+    alive: field
+    capacity: field
+    clusters: field
+    name: field
   class RemoteNode(name: 'str', capacity: 'int', link: 'Link[NodeMessage, SupervisorOrder]') -> 'None'
     alive: property
     serve(self) -> 'None'
     spawn(self, spec: 'ClusterSpec', generation: 'int', env: 'Mapping[str, str]') -> 'Worker'
-  class RemoteWorker(spec: 'ClusterSpec', generation: 'int', node: 'str', inbox: 'asyncio.Queue[WorkerMessage | None]' = <factory>, mesh: 'str | None' = None, lost_at: 'float | None' = None, key: 'str' = '', remote: 'RemoteNode | None' = None, remote_pid: 'int | None' = None, code: 'int | None' = None, done: 'asyncio.Event' = <factory>) -> None
+  class RemoteWorker(spec: 'ClusterSpec', generation: 'int', node: 'str', inbox: 'asyncio.Queue[WorkerMessage | None]' = <factory>, mesh: 'str | None' = None, lost_at: 'float | None' = None, phase: 'WorkerPhase' = 'spawned', features: 'frozenset[str]' = frozenset(), ready_shards: 'tuple[int, ...]' = (), spawned_at: 'float' = <factory>, start_sent_at: 'float | None' = None, exited_at: 'float | None' = None, key: 'str' = '', remote: 'RemoteNode | None' = None, remote_pid: 'int | None' = None, code: 'int | None' = None, done: 'asyncio.Event' = <factory>) -> None
     code: field
     deliver(self, message: 'WorkerMessage | None') -> 'None'
     done: field
     exited(self) -> 'None'
+    exited_at: field
     expect(self, kind: 'type[M]', within: 'float') -> 'M'
+    features: field
     finish(self, code: 'int', *, lost: 'bool' = False) -> 'None'
     generation: field
     inbox: field
@@ -359,29 +445,37 @@ luna.cluster.supervisor
     mark_lost(self) -> 'None'
     mesh: field
     node: field
+    phase: field
     pid: property
+    ready_shards: field
     remote: field
     remote_pid: field
     returncode: property
     send(self, message: 'SupervisorMessage') -> 'None'
+    send_start(self, message: 'Start') -> 'None'
+    spawned_at: field
     spec: field
+    start_sent_at: field
     wait(self, within: 'float') -> 'None'
-  class Supervisor(command: 'Sequence[str]', *, clusters: 'int', shard_count: 'int', max_concurrency: 'int' = 1, env: 'Mapping[str, str] | None' = None, boot_timeout: 'float' = 120.0, ready_timeout: 'float' = 600.0, handoff_dir: 'Path | None' = None, secret: 'bytes | None' = None, local_capacity: 'int | None' = None, mesh: 'MeshSettings | None' = None, node_grace: 'float' = 15.0) -> 'None'
+  class Supervisor(command: 'Sequence[str]', *, clusters: 'int', shard_count: 'int', max_concurrency: 'int' = 1, env: 'Mapping[str, str] | None' = None, boot_timeout: 'float' = 120.0, ready_timeout: 'float' = 600.0, handoff_dir: 'Path | None' = None, secret: 'bytes | None' = None, local_capacity: 'int | None' = None, mesh: 'MeshSettings | None' = None, node_grace: 'float' = 15.0, handoff_timeout: 'float' = 600.0, drain_timeout: 'float' = 60.0, restart_delay: 'float' = 1.0, max_restart_delay: 'float' = 60.0) -> 'None'
     capacity(self) -> 'int'
     forward(self, name: 'str', args: 'Sequence[str]' = (), *, cluster: 'int | None' = None, within: 'float' = 60.0) -> 'dict[int, Reply]'
+    health(self) -> 'Health'
     listen(self, host: 'str', port: 'int', *, ssl: '_ssl.SSLContext | None' = None) -> 'tuple[str, int]'
     plan(self, shard_count: 'int | None' = None, clusters: 'int | None' = None) -> 'list[ClusterSpec]'
     reshard(self, shard_count: 'int', clusters: 'int | None' = None) -> 'bool'
-    rolling_restart(self) -> 'None'
+    rolling_restart(self) -> 'bool'
     start(self) -> 'None'
     status(self) -> 'list[str]'
     stop(self) -> 'None'
     wait_for_capacity(self, clusters: 'int | None' = None) -> 'None'
     watch(self) -> 'None'
-  class Worker(spec: 'ClusterSpec', generation: 'int', node: 'str', inbox: 'asyncio.Queue[WorkerMessage | None]' = <factory>, mesh: 'str | None' = None, lost_at: 'float | None' = None) -> None
+  class Worker(spec: 'ClusterSpec', generation: 'int', node: 'str', inbox: 'asyncio.Queue[WorkerMessage | None]' = <factory>, mesh: 'str | None' = None, lost_at: 'float | None' = None, phase: 'WorkerPhase' = 'spawned', features: 'frozenset[str]' = frozenset(), ready_shards: 'tuple[int, ...]' = (), spawned_at: 'float' = <factory>, start_sent_at: 'float | None' = None, exited_at: 'float | None' = None) -> None
     deliver(self, message: 'WorkerMessage | None') -> 'None'
     exited(self) -> 'None'
+    exited_at: field
     expect(self, kind: 'type[M]', within: 'float') -> 'M'
+    features: field
     generation: field
     inbox: field
     kill(self) -> 'None'
@@ -389,16 +483,36 @@ luna.cluster.supervisor
     mark_lost(self) -> 'None'
     mesh: field
     node: field
+    phase: field
     pid: property
+    ready_shards: field
     returncode: property
     send(self, message: 'SupervisorMessage') -> 'None'
+    send_start(self, message: 'Start') -> 'None'
+    spawned_at: field
     spec: field
+    start_sent_at: field
     wait(self, within: 'float') -> 'None'
   class WorkerError(...)
-  class WorkerProcess(spec: 'ClusterSpec', generation: 'int', node: 'str', inbox: 'asyncio.Queue[WorkerMessage | None]' = <factory>, mesh: 'str | None' = None, lost_at: 'float | None' = None, process: 'asyncio.subprocess.Process | None' = None, reader: 'asyncio.Task[None] | None' = None) -> None
+  class WorkerHealth(cluster_id: 'int', generation: 'int', node: 'str', pid: 'int | None', phase: "WorkerPhase | Literal['lost']", shard_ids: 'tuple[int, ...]', ready_shards: 'tuple[int, ...]', mesh: 'str | None', restarts: 'int', last_exit: 'int | None', restart_in: 'float | None') -> None
+    cluster_id: field
+    generation: field
+    last_exit: field
+    mesh: field
+    node: field
+    phase: field
+    pid: field
+    ready_shards: field
+    restart_in: field
+    restarts: field
+    shard_ids: field
+  WorkerPhase: TypeAliasType
+  class WorkerProcess(spec: 'ClusterSpec', generation: 'int', node: 'str', inbox: 'asyncio.Queue[WorkerMessage | None]' = <factory>, mesh: 'str | None' = None, lost_at: 'float | None' = None, phase: 'WorkerPhase' = 'spawned', features: 'frozenset[str]' = frozenset(), ready_shards: 'tuple[int, ...]' = (), spawned_at: 'float' = <factory>, start_sent_at: 'float | None' = None, exited_at: 'float | None' = None, process: 'asyncio.subprocess.Process | None' = None, reader: 'asyncio.Task[None] | None' = None) -> None
     deliver(self, message: 'WorkerMessage | None') -> 'None'
     exited(self) -> 'None'
+    exited_at: field
     expect(self, kind: 'type[M]', within: 'float') -> 'M'
+    features: field
     generation: field
     inbox: field
     kill(self) -> 'None'
@@ -406,13 +520,18 @@ luna.cluster.supervisor
     mark_lost(self) -> 'None'
     mesh: field
     node: field
+    phase: field
     pid: property
     process: field
     read_loop(self) -> 'None'
     reader: field
+    ready_shards: field
     returncode: property
     send(self, message: 'SupervisorMessage') -> 'None'
+    send_start(self, message: 'Start') -> 'None'
+    spawned_at: field
     spec: field
+    start_sent_at: field
     wait(self, within: 'float') -> 'None'
 
 luna.cluster.worker
@@ -809,23 +928,43 @@ luna.database.model
   def relation_target(cls: 'type[Model]', name: 'str') -> 'type[Model]'
   def relations(cls: 'type[Model]') -> 'dict[str, type[Model]]'
 
+luna.dev
+  DevMode = luna.dev.mode.DevMode
+  enable_dev_mode = luna.dev.mode.enable_dev_mode
+
+luna.dev.mode
+  class DevMode(bot: 'Bot', *, guild_id: 'int | None' = None, interval: 'float' = 0.5, debounce: 'float' = 0.3, clock: 'Callable[[], float]' = <built-in function monotonic>) -> 'None'
+    check(self) -> 'list[str]'
+    reload(self, name: 'str') -> 'bool'
+    running: property
+    start(self) -> 'None'
+    stop(self) -> 'None'
+  def enable_dev_mode(bot: 'Bot', *, guild_id: 'int | None' = None, enabled: 'bool | None' = None, interval: 'float' = 0.5, debounce: 'float' = 0.3) -> 'DevMode | None'
+
+luna.dev.watch
+  Signature: TypeAliasType
+  def drop_bytecode(paths: 'list[Path]') -> 'None'
+  def signature(paths: 'list[Path]') -> 'Signature'
+  def source_paths(module: 'ModuleType') -> 'list[Path]'
+
 luna.errors
-  class BadRequest(status: 'int', body: 'bytes') -> 'None'
+  class BadRequest(status: 'int', body: 'bytes', *, route: 'str | None' = None, request_id: 'str | None' = None) -> 'None'
   class ClusterRequestError(cluster: 'int', text: 'str') -> 'None'
   class ClusterTimeout(cluster: 'int', text: 'str') -> 'None'
   class DatabaseError(message: 'str', model: 'str | None' = None) -> 'None'
   class DatabaseUnavailable(message: 'str', model: 'str | None' = None) -> 'None'
   class DeadWebhook(...)
-  class DiscordServerError(status: 'int', body: 'bytes') -> 'None'
-  class Forbidden(status: 'int', body: 'bytes') -> 'None'
+  class DiscordServerError(status: 'int', body: 'bytes', *, route: 'str | None' = None, request_id: 'str | None' = None) -> 'None'
+  class Forbidden(status: 'int', body: 'bytes', *, route: 'str | None' = None, request_id: 'str | None' = None) -> 'None'
   class GatewayError(...)
-  class HTTPException(status: 'int', body: 'bytes') -> 'None'
+  class HTTPException(status: 'int', body: 'bytes', *, route: 'str | None' = None, request_id: 'str | None' = None) -> 'None'
   class InvalidRoute(...)
   class LunaError(...)
   class LunaNativeError(...)
-  class NotFound(status: 'int', body: 'bytes') -> 'None'
+  class MeshError(...)
+  class NotFound(status: 'int', body: 'bytes', *, route: 'str | None' = None, request_id: 'str | None' = None) -> 'None'
   class QueryError(message: 'str', model: 'str | None' = None) -> 'None'
-  class RateLimited(status: 'int', body: 'bytes', retry_after: 'float') -> 'None'
+  class RateLimited(status: 'int', body: 'bytes', retry_after: 'float', *, route: 'str | None' = None, request_id: 'str | None' = None) -> 'None'
   class RecordNotFound(message: 'str', model: 'str | None' = None) -> 'None'
   class RedisError(...)
   class RequestsHalted(...)
@@ -836,7 +975,7 @@ luna.errors
   class TransactionClosed(message: 'str', model: 'str | None' = None) -> 'None'
   class TransactionConflict(message: 'str', model: 'str | None' = None) -> 'None'
   class TransportError(...)
-  class Unauthorized(status: 'int', body: 'bytes') -> 'None'
+  class Unauthorized(status: 'int', body: 'bytes', *, route: 'str | None' = None, request_id: 'str | None' = None) -> 'None'
   class UniqueViolation(message: 'str', model: 'str | None' = None, fields: 'tuple[str, ...]' = ()) -> 'None'
   class UnsupportedOperation(message: 'str', model: 'str | None' = None) -> 'None'
   class VoiceError(...)
@@ -1429,6 +1568,15 @@ luna.jishaku.shell
   def run_shell(command: 'str', *, time_limit: 'float', on_output: 'Callable[[str], Awaitable[None]] | None' = None) -> 'ShellResult'
   def shell_argv(command: 'str') -> 'list[str]'
 
+luna.log
+  CORE_LOGGER: str
+  TRACE: int
+  def flush() -> 'None'
+  def install() -> 'None'
+  def refresh() -> 'None'
+  def stats() -> 'LogStats'
+  def uninstall() -> 'None'
+
 luna.metrics
   CallbackSink = luna.metrics.base.CallbackSink
   Labels = luna.metrics.base.Labels
@@ -1479,6 +1627,15 @@ luna.metrics.base
     observe(self, name: 'str', value: 'float', labels: 'Labels | None' = None) -> 'None'
     start(self) -> 'None'
   Properties: TypeAliasType
+
+luna.metrics.otel
+  class OpenTelemetrySink(*, meter_provider: 'otel_metrics.MeterProvider | None' = None, tracer_provider: 'otel_trace.TracerProvider | None' = None, name: 'str' = 'luna') -> 'None'
+    close(self) -> 'None'
+    event(self, name: 'str', properties: 'Properties', distinct_id: 'str | None' = None) -> 'None'
+    gauge(self, name: 'str', value: 'float', labels: 'Labels | None' = None) -> 'None'
+    increment(self, name: 'str', value: 'float' = 1.0, labels: 'Labels | None' = None) -> 'None'
+    observe(self, name: 'str', value: 'float', labels: 'Labels | None' = None) -> 'None'
+    start(self) -> 'None'
 
 luna.metrics.posthog
   class PostHogSink(api_key: 'str', *, host: 'str' = 'https://us.i.posthog.com', default_distinct_id: 'str' = 'luna-bot', batch_size: 'int' = 100, flush_interval: 'float' = 10.0, max_buffer: 'int' = 10000, timeout: 'float' = 10.0) -> 'None'
@@ -4473,6 +4630,185 @@ luna.tasks.stores
     run_at: field
     shard: field
   def shard_for(guild_id: 'int', shard_count: 'int') -> 'int'
+
+luna.testing
+  APPLICATION_ID: int
+  AUTHOR_ID: int
+  BASIC_PERMISSIONS = luna.models.permissions.BASIC_PERMISSIONS
+  BotHarness = luna.testing.harness.BotHarness
+  CHANNEL_ID: int
+  Choice = luna.testing.records.Choice
+  Factory = luna.testing.factories.Factory
+  FakeBot = luna.testing.fakes.FakeBot
+  FakeDiscord = luna.testing.fakes.FakeDiscord
+  FakeDiscordAPI = luna.testing.harness.FakeDiscordAPI
+  Followup = luna.testing.records.Followup
+  GUILD_ID: int
+  InteractionReply = luna.testing.records.InteractionReply
+  MessageEdit = luna.testing.records.MessageEdit
+  OWNER_ID: int
+  OptionValue = luna.testing.factories.OptionValue
+  OtherRequest = luna.testing.records.OtherRequest
+  Outcome = luna.testing.harness.Outcome
+  Record = luna.testing.records.Record
+  Reply = luna.testing.fakes.Reply
+  ResponseEdit = luna.testing.records.ResponseEdit
+  SentMessage = luna.testing.records.SentMessage
+  UnhandledError = luna.testing.harness.UnhandledError
+  not_found = luna.testing.fakes.not_found
+
+luna.testing.factories
+  APPLICATION_ID: int
+  AUTHOR_ID: int
+  BASIC_PERMISSIONS = luna.models.permissions.BASIC_PERMISSIONS
+  CHANNEL_ID: int
+  class Factory(*, author: 'User | None' = None, guild_id: 'int' = 500000000000000001, channel_id: 'int' = 400000000000000001) -> 'None'
+    author: field
+    autocomplete(self, name: 'str', focused: 'str', current: 'str' = '', options: 'Mapping[str, OptionValue] | None' = None, *, author: 'User | None' = None, dm: 'bool' = False) -> 'InteractionCreate'
+    bot_message(self, content: 'str' = '', *, channel_id: 'int | None' = None) -> 'Message'
+    bot_user: field
+    channel(self, name: 'str' = 'general', *, id: 'int | None' = None, type: 'int' = 0, guild_id: 'int | None' = None, dm: 'bool' = False) -> 'Channel'
+    channel_id: field
+    component(self, custom_id: 'str', *, values: 'Sequence[str]' = (), component_type: 'int' = 2, message: 'Message | None' = None, author: 'User | None' = None, dm: 'bool' = False) -> 'InteractionCreate'
+    guild(self, name: 'str' = 'Test Guild', *, id: 'int | None' = None, owner_id: 'int | None' = None) -> 'Guild'
+    guild_id: field
+    interaction(self, kind: 'int', data: 'InteractionData', *, author: 'User | None' = None, permissions: 'Permissions | int' = <Permissions.ADD_REACTIONS|VIEW_CHANNEL|SEND_MESSAGES|SEND_TTS_MESSAGES|EMBED_LINKS|ATTACH_FILES|READ_MESSAGE_HISTORY|USE_EXTERNAL_EMOJIS: 384064>, app_permissions: 'Permissions | int' = <Permissions.ADD_REACTIONS|VIEW_CHANNEL|SEND_MESSAGES|SEND_TTS_MESSAGES|EMBED_LINKS|ATTACH_FILES|READ_MESSAGE_HISTORY|USE_EXTERNAL_EMOJIS: 384064>, message: 'Message | None' = None, dm: 'bool' = False) -> 'InteractionCreate'
+    member(self, user: 'User | None' = None, *, nick: 'str | None' = None, roles: 'Sequence[int]' = (), permissions: 'Permissions | int | None' = None, guild_id: 'int | None' = None) -> 'Member'
+    message(self, content: 'str' = '', *, author: 'User | None' = None, member: 'Member | None' = None, channel_id: 'int | None' = None, mentions: 'Sequence[User]' = (), dm: 'bool' = False, id: 'int | None' = None) -> 'MessageCreate'
+    owner: field
+    slash(self, name: 'str', options: 'Mapping[str, OptionValue] | Sequence[InteractionOption]' = (), *, resolved: 'Resolved | None' = None, author: 'User | None' = None, permissions: 'Permissions | int' = <Permissions.ADD_REACTIONS|VIEW_CHANNEL|SEND_MESSAGES|SEND_TTS_MESSAGES|EMBED_LINKS|ATTACH_FILES|READ_MESSAGE_HISTORY|USE_EXTERNAL_EMOJIS: 384064>, dm: 'bool' = False) -> 'InteractionCreate'
+    snowflake(self) -> 'int'
+    user(self, username: 'str' = 'user', *, id: 'int | None' = None, global_name: 'str | None' = None, bot: 'bool' = False) -> 'User'
+  GUILD_ID: int
+  OWNER_ID: int
+  OptionValue: TypeAliasType
+
+luna.testing.fakes
+  class FakeBot(base_url: 'str' = 'http://127.0.0.1:9/api/v10', *, application_id: 'int' = 1, owner_ids: 'frozenset[int]' = frozenset({200000000000000002})) -> 'None'
+    allowed_mentions: property
+    application_id: property
+    cache: property
+    owner_ids: property
+    rest: property
+  class FakeDiscord(handler: 'Callable[[str, str], Reply]' = <function not_found>, requests: 'list[tuple[str, str, dict[str, str]]]' = <factory>, bodies: 'list[bytes]' = <factory>, server: 'asyncio.Server | None' = None) -> None
+    base_url: property
+    handler(method: 'str', path: 'str') -> 'Reply'
+    owns(self, task: 'asyncio.Task[object]') -> 'bool'
+    respond(self, method: 'str', path: 'str', headers: 'dict[str, str]', body: 'bytes') -> 'Reply'
+    rest_config: property
+    server: NoneType
+  Reply: TypeAliasType
+  def not_found(method: 'str', path: 'str') -> 'Reply'
+
+luna.testing.harness
+  class BotHarness(make_bot: 'Callable[[RestConfig], B]', *, factory: 'Factory | None' = None, strict: 'bool' = True, timeout: 'float' = 5.0) -> 'None'
+    autocomplete(self, name: 'str', focused: 'str', current: 'str' = '', options: 'Mapping[str, OptionValue] | None' = None, *, author: 'User | None' = None) -> 'Outcome'
+    bot: property
+    click(self, custom_id: 'str', *, values: 'Sequence[str]' = (), message: 'Message | None' = None, author: 'User | None' = None) -> 'Outcome'
+    discord: field
+    dispatch(self, event: 'Event') -> 'Outcome'
+    factory: field
+    inject(self, event: 'MessageCreate | InteractionCreate') -> 'Outcome'
+    records: property
+    send(self, content: 'str', *, author: 'User | None' = None, dm: 'bool' = False) -> 'Outcome'
+    slash(self, name: 'str', options: 'Mapping[str, OptionValue] | Sequence[InteractionOption]' = (), *, author: 'User | None' = None, permissions: 'Permissions | int' = <Permissions.ADD_REACTIONS|VIEW_CHANNEL|SEND_MESSAGES|SEND_TTS_MESSAGES|EMBED_LINKS|ATTACH_FILES|READ_MESSAGE_HISTORY|USE_EXTERNAL_EMOJIS: 384064>, dm: 'bool' = False) -> 'Outcome'
+    strict: field
+    timeout: field
+  class FakeDiscordAPI(handler: 'Callable[[str, str], Reply]' = <function not_found>, requests: 'list[tuple[str, str, dict[str, str]]]' = <factory>, bodies: 'list[bytes]' = <factory>, server: 'asyncio.Server | None' = None, factory: 'Factory' = <factory>, records: 'list[Record]' = <factory>, stubs: 'dict[tuple[str, str], Reply]' = <factory>, origins: 'dict[str, _Origin]' = <factory>) -> None
+    base_url: property
+    handler(method: 'str', path: 'str') -> 'Reply'
+    owns(self, task: 'asyncio.Task[object]') -> 'bool'
+    remember(self, interaction: 'InteractionCreate') -> 'None'
+    respond(self, method: 'str', path: 'str', headers: 'dict[str, str]', body: 'bytes') -> 'Reply'
+    rest_config: property
+    server: NoneType
+    stub(self, method: 'str', path: 'str', body: 'msgspec.Struct | bytes' = b'', *, status: 'int' = 200) -> 'None'
+  class Outcome(records: 'tuple[Record, ...]', errors: 'tuple[BaseException, ...]' = ()) -> None
+    choices: property
+    edits: property
+    errors: field
+    followups: property
+    messages: property
+    of(self, kind: 'type[R]') -> 'list[R]'
+    records: field
+    replies: property
+    reply: property
+    texts: property
+  class UnhandledError(...)
+
+luna.testing.pytest_plugin
+  def luna_factory() -> 'Factory'
+  def luna_harness(luna_make_bot: 'Callable[[RestConfig], Bot]', luna_factory: 'Factory') -> 'BotHarness[Bot]'
+  def luna_make_bot() -> 'Callable[[RestConfig], Bot]'
+
+luna.testing.records
+  class Choice(name: str, value: str | int | float)
+    name: field
+    value: field
+  class Followup(body: 'MessagePayload', token: 'str', message_id: 'int', files: 'tuple[str, ...]' = ()) -> None
+    body: field
+    components: property
+    content: property
+    custom_ids(self) -> 'list[str]'
+    embeds: property
+    ephemeral: property
+    files: field
+    message_id: field
+    token: field
+  class InteractionReply(interaction_id: 'int', token: 'str', type: 'int', message: 'MessagePayload | None' = None, modal: 'ModalPayload | None' = None, choices: 'tuple[Choice, ...]' = (), files: 'tuple[str, ...]' = ()) -> None
+    AUTOCOMPLETE_RESULT: int
+    DEFERRED_MESSAGE: int
+    DEFERRED_UPDATE: int
+    MESSAGE: int
+    MODAL: int
+    UPDATE_MESSAGE: int
+    choices: field
+    content: property
+    custom_ids(self) -> 'list[str]'
+    deferred: property
+    ephemeral: property
+    files: field
+    interaction_id: field
+    message: field
+    modal: field
+    token: field
+    type: field
+  class MessageEdit(body: 'MessagePayload', channel_id: 'int', message_id: 'int', files: 'tuple[str, ...]' = ()) -> None
+    body: field
+    channel_id: field
+    components: property
+    content: property
+    custom_ids(self) -> 'list[str]'
+    embeds: property
+    ephemeral: property
+    files: field
+    message_id: field
+  class OtherRequest(method: 'str', path: 'str', body: 'bytes') -> None
+    body: field
+    method: field
+    path: field
+  Record: TypeAliasType
+  class ResponseEdit(body: 'MessagePayload', token: 'str', message_id: 'int | None', files: 'tuple[str, ...]' = ()) -> None
+    body: field
+    components: property
+    content: property
+    custom_ids(self) -> 'list[str]'
+    embeds: property
+    ephemeral: property
+    files: field
+    message_id: field
+    token: field
+  class SentMessage(body: 'MessagePayload', channel_id: 'int', message_id: 'int', files: 'tuple[str, ...]' = ()) -> None
+    body: field
+    channel_id: field
+    components: property
+    content: property
+    custom_ids(self) -> 'list[str]'
+    embeds: property
+    ephemeral: property
+    files: field
+    message_id: field
+    reply_to: property
 
 luna.views
   class ButtonStyle(*values)

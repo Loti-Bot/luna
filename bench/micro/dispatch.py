@@ -1,4 +1,4 @@
-# ruff: noqa: INP001, SLF001
+# ruff: noqa: SLF001
 # pyright: reportPrivateUsage=false
 # Drives Bot internals directly: the point is to time _on_dispatch without a gateway.
 """Python-side cost of one gateway dispatch: decode, listener fan-out, prefix check, tasks.

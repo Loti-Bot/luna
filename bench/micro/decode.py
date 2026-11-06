@@ -1,4 +1,3 @@
-# ruff: noqa: INP001
 """Per-event decode cost of the gateway models, without the gateway.
 
 uv run python bench/micro/decode.py

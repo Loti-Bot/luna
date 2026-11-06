@@ -45,7 +45,7 @@ def test_runs_workers_answers_commands_and_stops_cleanly() -> None:
     lines = result.stdout.splitlines()
     assert any(line.startswith("cluster 0 ") and "shards [0, 1]" in line for line in lines)
     assert any(line.startswith("cluster 1 ") and "shards [2, 3]" in line for line in lines)
-    assert lines.count("commands: restart | reshard N | scale | status | stop") == 1
+    assert lines.count("commands: restart | reshard N | scale | status | health | stop") == 1
     assert len([line for line in lines if line.startswith("cluster 0 ")]) == 1, "nothing runs after stop"
 
 

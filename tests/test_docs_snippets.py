@@ -10,12 +10,14 @@ from __future__ import annotations
 
 import asyncio
 import io
+import logging
 import re
 import sys
 from contextlib import redirect_stdout
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
+from typing import override
 
 import msgspec
 import pytest
@@ -27,15 +29,18 @@ from docs.snippets import (
     database_intro,
     database_models,
     database_queries,
+    dev_mode,
     extension,
     jishaku,
     metrics,
+    observability,
     quickstart,
     rest,
     tasks,
     views,
     voice,
 )
+from docs.snippets import testing as testing_page
 
 from luna import Bot, Cog, Intents
 from luna.cluster import __main__ as supervisor_cli
@@ -44,8 +49,11 @@ from luna.commands import BadArgument, Command, CommandTree, Context, Group
 from luna.commands.app import build_payloads
 from luna.commands.view import StringView
 from luna.errors import LunaError
+from luna.metrics import MetricsSink
 from luna.metrics.base import Measurement
 from luna.models import Button, Section, User
+from luna.runtime.config import RestConfig
+from luna.testing import BotHarness
 from tests.fakes import AUTHOR, FakeBot, FakeDiscord, message
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -515,3 +523,69 @@ def test_quickstart_bot_adds_its_cog() -> None:
         assert set(bot.cogs) == {"General"}
 
     asyncio.run(main())
+
+
+def test_testing_page_example_passes() -> None:
+    testing_page.test_shop()
+
+
+def test_dev_mode_example_loads_extensions_then_enables_hot_reload(monkeypatch: pytest.MonkeyPatch) -> None:
+    loaded: list[str] = []
+    enabled: list[int | None] = []
+
+    async def load(name: str) -> None:
+        loaded.append(name)
+
+    def enable(_bot: Bot, *, guild_id: int | None = None) -> None:
+        enabled.append(guild_id)
+
+    async def main() -> None:
+        bot = dev_mode.MyBot("token", prefix="!")
+        monkeypatch.setattr(bot, "load_extension", load)
+        monkeypatch.setattr(dev_mode, "enable_dev_mode", enable)
+        await bot.setup_hook()
+
+    asyncio.run(main())
+    assert loaded == ["mybot.cogs.music", "mybot.cogs.admin"]
+    assert enabled == [123456789012345678]
+
+
+def test_logging_example_raises_only_the_gateway_logger(monkeypatch: pytest.MonkeyPatch) -> None:
+    configured: list[object] = []
+
+    def basic_config(**kwargs: object) -> None:
+        configured.append(kwargs.get("level"))
+
+    gateway = logging.getLogger("luna.core.gateway")
+    monkeypatch.setattr(logging, "basicConfig", basic_config)
+    monkeypatch.setattr(gateway, "level", gateway.level)
+    observability.configure_logging()
+    assert configured == [logging.INFO]
+    assert gateway.level == logging.DEBUG
+
+
+class _GreeterBot(Bot):
+    @override
+    async def setup_hook(self) -> None:
+        await self.add_cog(observability.Greeter())
+
+
+def test_error_example_logs_route_and_discord_code(caplog: pytest.LogCaptureFixture) -> None:
+    def make(rest: RestConfig) -> Bot:
+        return _GreeterBot("token", prefix="!", rest=rest)
+
+    async def main() -> None:
+        async with BotHarness(make) as h:
+            denied = b'{"code": 50013, "message": "Missing Permissions"}'
+            h.discord.stub("POST", f"/channels/{h.factory.channel_id}/messages", denied, status=403)
+            _ = await h.send("!hi")
+
+    with caplog.at_level(logging.WARNING, logger=observability.__name__):
+        asyncio.run(main())
+    assert "missing permissions on POST /channels/" in caplog.text
+    assert "(code 50013, request " in caplog.text
+
+
+def test_otel_example_builds_a_metrics_sink() -> None:
+    sink: MetricsSink = observability.make_sink()
+    sink.increment("docs.example")

@@ -1,4 +1,3 @@
-# ruff: noqa: INP001, S311
 """Gateway payloads shaped like the ones bench/gen.py replays, encoded once for the micro benchmarks."""
 
 from __future__ import annotations
