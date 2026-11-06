@@ -39,7 +39,10 @@ fn serve(node: &Arc<Mesh>) -> JoinHandle<Vec<Bytes>> {
             }
             for mut m in batch {
                 match m.take_replier() {
-                    Some(r) => r.send(Ok(Bytes::from(format!("{}@{}", String::from_utf8_lossy(&m.body), node.cluster_id())))).await,
+                    Some(r) => {
+                        r.send(Ok(Bytes::from(format!("{}@{}", String::from_utf8_lossy(&m.body), node.cluster_id()))))
+                            .await;
+                    }
                     None => messages.push(m.body),
                 }
             }
@@ -81,7 +84,11 @@ impl Proxy {
     }
 }
 
-async fn pump(mut from: tokio::net::tcp::OwnedReadHalf, mut to: tokio::net::tcp::OwnedWriteHalf, mut gate: watch::Receiver<bool>) {
+async fn pump(
+    mut from: tokio::net::tcp::OwnedReadHalf,
+    mut to: tokio::net::tcp::OwnedWriteHalf,
+    mut gate: watch::Receiver<bool>,
+) {
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         if gate.wait_for(|open| *open).await.is_err() {
@@ -277,6 +284,10 @@ async fn a_peer_restarted_on_the_same_port_is_redialed() {
 
 #[tokio::test]
 async fn rejects_an_idle_limit_not_longer_than_the_ping_interval() {
-    let cfg = MeshConfig { ping_every: Duration::from_secs(1), idle_limit: Duration::from_secs(1), ..MeshConfig::new(0, SECRET.to_vec()) };
+    let cfg = MeshConfig {
+        ping_every: Duration::from_secs(1),
+        idle_limit: Duration::from_secs(1),
+        ..MeshConfig::new(0, SECRET.to_vec())
+    };
     assert!(matches!(Mesh::bind(cfg).await, Err(MeshError::Config(_))));
 }

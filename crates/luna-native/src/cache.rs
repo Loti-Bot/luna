@@ -18,7 +18,9 @@ impl ResourcePolicy {
     #[new]
     fn new(enabled: bool, max_entries: Option<usize>, ttl: Option<f64>) -> PyResult<Self> {
         let ttl = match ttl {
-            Some(t) if !t.is_finite() || t <= 0.0 => return Err(PyValueError::new_err("ttl must be a positive number of seconds")),
+            Some(t) if !t.is_finite() || t <= 0.0 => {
+                return Err(PyValueError::new_err("ttl must be a positive number of seconds"));
+            }
             Some(t) => Some(Duration::from_secs_f64(t)),
             None => None,
         };
@@ -364,12 +366,22 @@ impl Cache {
 
     fn guild_channels(&self, guild_id: u64) -> Vec<Channel> {
         let now = self.inner.now();
-        self.inner.guild_channel_ids(guild_id).into_iter().filter_map(|id| self.inner.channels.get(&id, now)).map(|inner| Channel { inner }).collect()
+        self.inner
+            .guild_channel_ids(guild_id)
+            .into_iter()
+            .filter_map(|id| self.inner.channels.get(&id, now))
+            .map(|inner| Channel { inner })
+            .collect()
     }
 
     fn guild_roles(&self, guild_id: u64) -> Vec<Role> {
         let now = self.inner.now();
-        self.inner.guild_role_ids(guild_id).into_iter().filter_map(|id| self.inner.roles.get(&id, now)).map(|inner| Role { inner }).collect()
+        self.inner
+            .guild_role_ids(guild_id)
+            .into_iter()
+            .filter_map(|id| self.inner.roles.get(&id, now))
+            .map(|inner| Role { inner })
+            .collect()
     }
 
     fn guild_members(&self, py: Python<'_>, guild_id: u64) -> Vec<Member> {
@@ -382,7 +394,14 @@ impl Cache {
 
     fn channel_voice_states(&self, py: Python<'_>, channel_id: u64) -> Vec<VoiceState> {
         // Scans every voice state, so other Python threads run meanwhile.
-        py.detach(|| self.inner.voice_states.filter_values(|v| id(v.channel_id) == Some(channel_id)).into_iter().map(|inner| VoiceState { inner }).collect())
+        py.detach(|| {
+            self.inner
+                .voice_states
+                .filter_values(|v| id(v.channel_id) == Some(channel_id))
+                .into_iter()
+                .map(|inner| VoiceState { inner })
+                .collect()
+        })
     }
 
     /// Feeds a dispatch by hand. Shards do this automatically.
@@ -419,7 +438,9 @@ impl Cache {
         self.inner
             .stats()
             .into_iter()
-            .map(|(k, s)| (k.as_str(), StoreStats { len: s.len, hits: s.hits, misses: s.misses, evictions: s.evictions }))
+            .map(|(k, s)| {
+                (k.as_str(), StoreStats { len: s.len, hits: s.hits, misses: s.misses, evictions: s.evictions })
+            })
             .collect()
     }
 }

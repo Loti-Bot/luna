@@ -102,7 +102,9 @@ pub async fn read<R: AsyncRead + Unpin>(r: &mut R, max_frame: usize) -> Result<O
     if topic_len > MAX_TOPIC || HEADER + topic_len > len {
         return Err(MeshError::Protocol("topic length out of range"));
     }
-    let topic = std::str::from_utf8(&buf[HEADER..HEADER + topic_len]).map_err(|_| MeshError::Protocol("topic is not UTF-8"))?.to_owned();
+    let topic = std::str::from_utf8(&buf[HEADER..HEADER + topic_len])
+        .map_err(|_| MeshError::Protocol("topic is not UTF-8"))?
+        .to_owned();
     let body = buf.split_off(HEADER + topic_len);
     Ok(Some(Frame { kind, id, topic, body }))
 }

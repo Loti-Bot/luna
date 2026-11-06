@@ -231,7 +231,8 @@ impl Buckets {
     pub async fn acquire(&self, route: &Route) -> Ticket {
         let (key, hashed) = self.key(route);
         let bucket = self.bucket(key);
-        let ticket = |g: Grant| Ticket { bucket: Arc::clone(&bucket), hashed, discovering: g.discovering, window: g.window };
+        let ticket =
+            |g: Grant| Ticket { bucket: Arc::clone(&bucket), hashed, discovering: g.discovering, window: g.window };
         {
             let mut state = bucket.state.lock();
             if state.waiters == 0
@@ -360,7 +361,7 @@ mod tests {
         assert_eq!(parse_seconds("0.001"), Some(Duration::from_millis(1)));
         assert_eq!(parse_seconds("64.57"), Some(Duration::from_millis(64_570)));
         assert_eq!(seconds(0.123), Some(Duration::from_millis(123)));
-        assert_eq!(seconds(1e12), Some(Duration::from_secs(86_400)));
+        assert_eq!(seconds(1e12), Some(Duration::from_hours(24)));
         assert_eq!(seconds(f64::INFINITY), None);
     }
 

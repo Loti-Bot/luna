@@ -7,22 +7,16 @@ running process instead. Shards stay connected and the cache stays warm.
 
 ## Turning it on
 
-```python
-from luna import Bot
-from luna.dev import enable_dev_mode
-
-
-class MyBot(Bot):
-    async def setup_hook(self) -> None:
-        await self.load_extension("mybot.cogs.music")
-        await self.load_extension("mybot.cogs.admin")
-        enable_dev_mode(self, guild_id=123456789012345678)
+```{literalinclude} snippets/dev_mode.py
+:language: python
+:start-after: "# [docs:enable]"
+:end-before: "# [/docs:enable]"
 ```
 
 Then run the bot with `LUNA_DEV=1`:
 
-```console
-$ LUNA_DEV=1 python -m mybot
+```sh
+LUNA_DEV=1 python -m mybot
 ```
 
 `enable_dev_mode` does nothing unless `LUNA_DEV` is `1`, `true`, `yes` or `on`, so the call can
