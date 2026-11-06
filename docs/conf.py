@@ -1,5 +1,4 @@
 # Sphinx loads this file by path; it is not part of a package.
-# ruff: noqa: INP001
 from __future__ import annotations
 
 import inspect
@@ -36,7 +35,7 @@ def _native_from_stub() -> None:
 _native_from_stub()
 
 project = "Luna"
-copyright = "Loti-Bot"  # noqa: A001 - Sphinx reads this name
+copyright = "Loti-Bot"
 author = "Loti-Bot"
 
 extensions = ["myst_parser", "sphinx.ext.autodoc", "sphinx.ext.napoleon", "sphinx.ext.viewcode"]

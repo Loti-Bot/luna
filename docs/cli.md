@@ -21,11 +21,11 @@ already set in the shell win over the file, the same as `uv run --env-file`.
 
 ## `luna new`
 
-```console
-$ luna new my-bot
-$ cd my-bot
-$ cp .env.example .env        # paste the token into .env
-$ uv run --env-file .env python bot.py
+```sh
+luna new my-bot
+cd my-bot
+cp .env.example .env        # paste the token into .env
+uv run --env-file .env python bot.py
 ```
 
 The directory must be empty or missing. It gets:
@@ -66,14 +66,14 @@ The exit status is 1 when any check fails, so `luna doctor --online` works as a 
 
 ## `luna commands`
 
-```console
-$ luna commands diff
+```text
+luna commands diff
 global: 2 local, 2 on Discord
   + hello
   - old
   ~ ping: description
 guild 55: in sync (1 command)
-$ luna commands sync
+luna commands sync
 ```
 
 `--bot MODULE[:ATTRIBUTE]` says where the bot is; the default is `bot:create_bot`. The attribute
@@ -100,9 +100,9 @@ a guild with no local commands is cleared by `sync --guild`.
 
 Everything after the subcommand goes to the cluster CLIs unchanged:
 
-```console
-$ luna supervisor --clusters 4 -- python bot.py
-$ luna node --connect supervisor.internal:7400 --capacity 8 -- python bot.py
+```sh
+luna supervisor --clusters 4 -- python bot.py
+luna node --connect supervisor.internal:7400 --capacity 8 -- python bot.py
 ```
 
 `luna-supervisor` and `luna-node` remain as aliases.
