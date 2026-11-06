@@ -2,13 +2,19 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use pyo3::IntoPyObjectExt;
 use pyo3::prelude::*;
+use pyo3::pybacked::PyBackedBytes;
 use pyo3::types::PyBytes;
 
 use luna_core::http::{Attachment, Auth, RestClient as CoreClient, RestConfig, RestRequest};
 use luna_core::ratelimit::{InvalidRequestConfig, Route};
 
 use crate::errors;
+
+mod complete;
+
+use complete::Completer;
 
 #[pyclass(frozen, module = "luna._native")]
 pub struct RestResponse {
@@ -54,6 +60,7 @@ pub struct RestStats {
 #[pyclass(frozen, module = "luna._native")]
 pub struct RestClient {
     inner: Arc<CoreClient>,
+    completer: Completer,
 }
 
 #[pymethods]
@@ -101,7 +108,7 @@ impl RestClient {
         config.halt_on_unauthorized = halt_on_unauthorized;
         let _guard = pyo3_async_runtimes::tokio::get_runtime().enter();
         let inner = CoreClient::new(config).map_err(errors::rest)?;
-        Ok(Self { inner })
+        Ok(Self { inner, completer: Completer::default() })
     }
 
     /// `files` holds `(field, filename, data, content_type)`. `bearer` sends the request with a
@@ -121,7 +128,7 @@ impl RestClient {
         query: Vec<(String, String)>,
         json: Option<Vec<u8>>,
         form: Vec<(String, String)>,
-        files: Vec<(String, String, Vec<u8>, Option<String>)>,
+        files: Vec<(String, String, PyBackedBytes, Option<String>)>,
         reason: Option<String>,
         authenticated: bool,
         bearer: Option<String>,
@@ -135,7 +142,9 @@ impl RestClient {
         req.form = form;
         req.files = files
             .into_iter()
-            .map(|(field, filename, data, content_type)| Attachment { field, filename, content_type, data: Bytes::from(data) })
+            // Borrows the Python bytes object instead of copying it: attachments run to many
+            // megabytes, and retries reuse the same buffer.
+            .map(|(field, filename, data, content_type)| Attachment { field, filename, content_type, data: Bytes::from_owner(data) })
             .collect();
         req.reason = reason;
         req = match (bearer, authenticated) {
@@ -153,9 +162,9 @@ impl RestClient {
             req = req.with_header(name, value).map_err(errors::rest)?;
         }
         let client = Arc::clone(&self.inner);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let r = client.execute(req).await.map_err(errors::rest)?;
-            Ok(RestResponse { status: r.status, body: r.body, retry_after: r.retry_after.map(|d| d.as_secs_f64()) })
+        self.completer.spawn(py, async move { client.execute(req).await }, |py, result| {
+            let r = result.map_err(errors::rest)?;
+            RestResponse { status: r.status, body: r.body, retry_after: r.retry_after.map(|d| d.as_secs_f64()) }.into_py_any(py)
         })
     }
 
