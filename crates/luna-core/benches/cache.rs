@@ -27,10 +27,14 @@ fn guild_create(c: &mut Criterion) {
         let payload = raw(Guild::new(1, members, 50, 40).create());
         group.throughput(Throughput::Bytes(payload.get().len() as u64));
         group.bench_function(format!("{}k_members", members / 1000), |b| {
-            b.iter_batched(|| Cache::new(CachePolicy::default()), |cache| {
-                cache.apply("GUILD_CREATE", &payload);
-                cache
-            }, BatchSize::PerIteration);
+            b.iter_batched(
+                || Cache::new(CachePolicy::default()),
+                |cache| {
+                    cache.apply("GUILD_CREATE", &payload);
+                    cache
+                },
+                BatchSize::PerIteration,
+            );
         });
     }
     group.finish();

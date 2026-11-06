@@ -45,7 +45,8 @@ impl Tls {
     pub(crate) fn load(files: &TlsFiles) -> Result<Self, MeshError> {
         crate::install_crypto_provider();
         let chain = certs(&files.cert)?;
-        let key = PrivateKeyDer::from_pem_file(&files.key).map_err(|e| MeshError::Config(format!("{}: {e}", files.key.display())))?;
+        let key = PrivateKeyDer::from_pem_file(&files.key)
+            .map_err(|e| MeshError::Config(format!("{}: {e}", files.key.display())))?;
         let server = rustls::ServerConfig::builder()
             .with_no_client_auth()
             .with_single_cert(chain, key)
@@ -65,5 +66,6 @@ pub(crate) fn server_name(addr: &str) -> Result<ServerName<'static>, MeshError> 
         Some((h, _)) => h.trim_start_matches('[').trim_end_matches(']'),
         None => addr,
     };
-    ServerName::try_from(host.to_owned()).map_err(|_| MeshError::Config(format!("{host:?} is not a valid TLS server name")))
+    ServerName::try_from(host.to_owned())
+        .map_err(|_| MeshError::Config(format!("{host:?} is not a valid TLS server name")))
 }

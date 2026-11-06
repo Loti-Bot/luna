@@ -62,14 +62,17 @@ pub struct SnapshotData {
 impl SnapshotData {
     #[must_use]
     pub fn new(shard_count: u32, sessions: Vec<SessionState>, cache: CacheDump) -> Self {
-        let created_unix_ms =
-            SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+        let created_unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
         Self { created_unix_ms, shard_count, sessions, cache }
     }
 
     #[must_use]
     pub fn age_ms(&self) -> i64 {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
         now.saturating_sub(self.created_unix_ms)
     }
 }
@@ -227,7 +230,13 @@ mod tests {
         let cache = Cache::new(CachePolicy::default());
         let g = RawValue::from_string(r#"{"id":"1","name":"g","owner_id":"2"}"#.into()).unwrap();
         cache.apply("GUILD_CREATE", &g);
-        let session = SessionState { shard_id: 0, shard_count: 1, session_id: "s".into(), resume_url: "wss://x".into(), sequence: 42 };
+        let session = SessionState {
+            shard_id: 0,
+            shard_count: 1,
+            session_id: "s".into(),
+            resume_url: "wss://x".into(),
+            sequence: 42,
+        };
         SnapshotData::new(1, vec![session], cache.dump())
     }
 

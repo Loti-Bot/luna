@@ -29,8 +29,11 @@ fn key(raw: Option<Vec<u8>>) -> PyResult<Option<SnapshotKey>> {
 fn restore(cache: &luna_core::cache::Cache, data: SnapshotData, max_session_age: f64) -> SnapshotInfo {
     #[expect(clippy::cast_precision_loss)]
     let age = data.age_ms() as f64 / 1000.0;
-    let sessions =
-        if age <= max_session_age { data.sessions.into_iter().map(|inner| SessionState { inner }).collect() } else { Vec::new() };
+    let sessions = if age <= max_session_age {
+        data.sessions.into_iter().map(|inner| SessionState { inner }).collect()
+    } else {
+        Vec::new()
+    };
     let shard_count = data.shard_count;
     cache.restore(data.cache);
     SnapshotInfo { sessions, shard_count, age }
@@ -55,9 +58,9 @@ pub fn save_snapshot<'py>(
         tokio::task::spawn_blocking(move || {
             snapshot::save(&path, &SnapshotData::new(shard_count, sessions, cache.dump()), key.as_ref())
         })
-            .await
-            .map_err(|e| SnapshotError::new_err(e.to_string()))?
-            .map_err(err)
+        .await
+        .map_err(|e| SnapshotError::new_err(e.to_string()))?
+        .map_err(err)
     })
 }
 
@@ -78,9 +81,9 @@ pub fn load_snapshot<'py>(
         tokio::task::spawn_blocking(move || {
             snapshot::load(&path, max_bytes, key.as_ref()).map(|d| restore(&cache, d, max_session_age))
         })
-            .await
-            .map_err(|e| SnapshotError::new_err(e.to_string()))?
-            .map_err(err)
+        .await
+        .map_err(|e| SnapshotError::new_err(e.to_string()))?
+        .map_err(err)
     })
 }
 

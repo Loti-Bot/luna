@@ -7,8 +7,8 @@
 
 use std::collections::VecDeque;
 use std::fmt::{self, Write as _};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use parking_lot::{Condvar, Mutex, RwLock};
@@ -16,7 +16,7 @@ use pyo3::prelude::*;
 use tracing::field::{Field, Visit};
 use tracing::level_filters::LevelFilter;
 use tracing::subscriber::{Interest, Subscriber};
-use tracing::{span, Event, Level, Metadata};
+use tracing::{Event, Level, Metadata, span};
 
 /// Enough for a reconnect storm across many shards; past this, events are counted and dropped
 /// rather than letting a stalled Python side grow memory without bound.

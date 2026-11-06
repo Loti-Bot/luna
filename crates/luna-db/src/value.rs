@@ -201,7 +201,10 @@ mod tests {
         assert!(Value::from_json(&field(Kind::Text, false), &serde_json::json!("a\u{0}b")).is_err());
         assert!(Value::from_json(&field(Kind::Json, false), &serde_json::json!({"k": ["\u{0}"]})).is_err());
         assert!(Value::from_json(&field(Kind::Json, false), &serde_json::json!({"\u{0}": 1})).is_err());
-        assert!(Value::from_json(&field(Kind::Bytes, false), &serde_json::json!("AA==")).is_ok(), "bytes may hold zeros");
+        assert!(
+            Value::from_json(&field(Kind::Bytes, false), &serde_json::json!("AA==")).is_ok(),
+            "bytes may hold zeros"
+        );
     }
 
     #[test]

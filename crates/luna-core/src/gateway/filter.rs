@@ -53,7 +53,8 @@ impl MessageRule {
             return false;
         }
         let Some(prefixes) = &self.prefixes else { return true };
-        prefixes.iter().any(|p| !p.is_empty() && content.starts_with(&**p)) || (self.mention && mentions(content, self_id))
+        prefixes.iter().any(|p| !p.is_empty() && content.starts_with(&**p))
+            || (self.mention && mentions(content, self_id))
     }
 }
 
@@ -78,7 +79,12 @@ pub struct EventFilter {
 
 impl Default for EventFilter {
     fn default() -> Self {
-        Self { names: RwLock::new(None), dispatch: AtomicBool::new(true), messages: RwLock::new(None), self_id: AtomicU64::new(0) }
+        Self {
+            names: RwLock::new(None),
+            dispatch: AtomicBool::new(true),
+            messages: RwLock::new(None),
+            self_id: AtomicU64::new(0),
+        }
     }
 }
 
@@ -112,7 +118,8 @@ impl EventFilter {
         if !self.dispatch_enabled() || !self.names.read().as_ref().is_none_or(|n| n.contains(name)) {
             return false;
         }
-        name != MESSAGE_CREATE || self.messages.read().as_ref().is_none_or(|rule| rule.accepts(data, self.self_id.load(Ordering::Relaxed)))
+        name != MESSAGE_CREATE
+            || self.messages.read().as_ref().is_none_or(|rule| rule.accepts(data, self.self_id.load(Ordering::Relaxed)))
     }
 }
 
@@ -125,7 +132,8 @@ mod tests {
     }
 
     fn message(content: &str, bot: bool) -> Box<RawValue> {
-        raw(&serde_json::json!({"id": "1", "channel_id": "2", "content": content, "author": {"id": "3", "bot": bot}}).to_string())
+        raw(&serde_json::json!({"id": "1", "channel_id": "2", "content": content, "author": {"id": "3", "bot": bot}})
+            .to_string())
     }
 
     fn rule(prefixes: &[&str], mention: bool) -> MessageRule {

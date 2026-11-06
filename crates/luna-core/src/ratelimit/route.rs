@@ -62,10 +62,8 @@ impl Route {
             path.push_str(&rest[..open]);
             let close = rest[open..].find('}').ok_or_else(|| RouteError::Template(template.to_owned()))? + open;
             let name = &rest[open + 1..close];
-            let idx = params
-                .iter()
-                .position(|(k, _)| *k == name)
-                .ok_or_else(|| RouteError::MissingParam(name.to_owned()))?;
+            let idx =
+                params.iter().position(|(k, _)| *k == name).ok_or_else(|| RouteError::MissingParam(name.to_owned()))?;
             used[idx] = true;
             let value = params[idx].1;
             if value.is_empty() || value == "." || value == ".." {
@@ -114,7 +112,8 @@ impl Route {
     /// Interaction callbacks and follow-ups are not bound by the global rate limit.
     #[must_use]
     pub fn exempt_from_global(&self) -> bool {
-        self.template.starts_with("/interactions/") || self.template.starts_with("/webhooks/{application_id}/{interaction_token}")
+        self.template.starts_with("/interactions/")
+            || self.template.starts_with("/webhooks/{application_id}/{interaction_token}")
     }
 }
 
@@ -179,7 +178,12 @@ mod tests {
         )
         .unwrap();
         assert!(r.exempt_from_global());
-        let w = Route::new("POST", "/webhooks/{webhook_id}/{webhook_token}", &[("webhook_id", "9"), ("webhook_token", "t")]).unwrap();
+        let w = Route::new(
+            "POST",
+            "/webhooks/{webhook_id}/{webhook_token}",
+            &[("webhook_id", "9"), ("webhook_token", "t")],
+        )
+        .unwrap();
         assert!(!w.exempt_from_global());
         assert_eq!(w.webhook_id, Some(9));
     }
