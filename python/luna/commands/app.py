@@ -7,7 +7,7 @@ from collections.abc import Iterable
 import msgspec
 from msgspec import UNSET, UnsetType
 
-from luna.commands.core import Command, Group
+from luna.commands.core import Command, ContextMenu, Group
 from luna.commands.params import Choice, OptionType, Parameter
 from luna.models.permissions import Permissions
 
@@ -15,6 +15,8 @@ __all__ = ("ApplicationCommandPayload", "CommandOptionPayload", "build_payloads"
 
 _GUILD_ONLY_CONTEXTS = [0]
 _ALL_CONTEXTS = [0, 1, 2]
+_GUILD_INSTALL = [0]
+_GUILD_AND_USER_INSTALL = [0, 1]
 
 
 class ChoicePayload(msgspec.Struct, omit_defaults=True):
@@ -45,6 +47,7 @@ class ApplicationCommandPayload(msgspec.Struct, omit_defaults=True, kw_only=True
     default_member_permissions: str | None = None
     nsfw: bool = False
     contexts: list[int] | None = None
+    integration_types: list[int] | None = None
 
 
 def _choices(choices: tuple[Choice, ...]) -> list[ChoicePayload] | UnsetType:
@@ -117,13 +120,17 @@ def _visible_to(cmd: Command) -> Permissions | None:
 
 def to_payload(cmd: Command) -> ApplicationCommandPayload:
     perms = _visible_to(cmd)
+    menu = isinstance(cmd, ContextMenu)
     return ApplicationCommandPayload(
         name=cmd.name,
-        description=cmd.slash_description,
-        options=_options(cmd),
+        # Discord requires an empty description on menus.
+        description="" if menu else cmd.slash_description,
+        type=cmd.type if menu else 1,
+        options=[] if menu else _options(cmd),
         default_member_permissions=str(perms.value) if perms is not None else None,
         nsfw=cmd.nsfw,
         contexts=_GUILD_ONLY_CONTEXTS if cmd.guild_only else _ALL_CONTEXTS,
+        integration_types=_GUILD_AND_USER_INSTALL if cmd.user_install else _GUILD_INSTALL,
     )
 
 
@@ -131,7 +138,7 @@ def build_payloads(commands: Iterable[Command]) -> dict[int | None, list[Applica
     """Payloads per scope: ``None`` is global, an int is a guild id."""
     scopes: dict[int | None, list[ApplicationCommandPayload]] = {}
     for cmd in commands:
-        if not cmd.slash or cmd.parent is not None:
+        if not (cmd.slash or isinstance(cmd, ContextMenu)) or cmd.parent is not None:
             continue
         payload = to_payload(cmd)
         for scope in cmd.guild_ids or (None,):

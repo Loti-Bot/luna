@@ -294,7 +294,9 @@ def test_doctor_cli_never_prints_the_token(monkeypatch: pytest.MonkeyPatch, caps
 def _remote_commands() -> bytes:
     # What Discord returns: the payload plus ids and versions the comparison ignores.
     def plain(name: str, description: str) -> dict[str, object]:
-        payload = ApplicationCommandPayload(name=name, description=description, contexts=_ALL_CONTEXTS)
+        payload = ApplicationCommandPayload(
+            name=name, description=description, contexts=_ALL_CONTEXTS, integration_types=[0]
+        )
         return msgspec.json.decode(msgspec.json.encode(payload), type=dict[str, object])
 
     ping, old = plain("ping", "Old text"), plain("old", "Gone")

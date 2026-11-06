@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
 
-from luna.commands.core import Command, Group
+from luna.commands.core import Command, ContextMenu, Group
 from luna.commands.params import OptionType
 from luna.commands.view import StringView
 from luna.models import InteractionData, InteractionOption
@@ -11,19 +11,21 @@ __all__ = ("CommandTree",)
 
 
 class CommandTree:
-    """Lookup tables for prefix names (and aliases) and slash names."""
+    """Lookup tables for prefix names (and aliases), slash names and menu names."""
 
-    __slots__: tuple[str, ...] = ("_commands", "_prefix", "_slash", "case_insensitive")
+    __slots__: tuple[str, ...] = ("_commands", "_menus", "_prefix", "_slash", "case_insensitive")
 
     case_insensitive: bool
     _prefix: dict[str, Command]
     _slash: dict[str, Command]
+    _menus: dict[tuple[int, str], ContextMenu]
     _commands: list[Command]
 
     def __init__(self, *, case_insensitive: bool = True) -> None:
         self.case_insensitive = case_insensitive
         self._prefix = {}
         self._slash = {}
+        self._menus = {}
         self._commands = []
 
     def _key(self, name: str) -> str:
@@ -42,11 +44,17 @@ class CommandTree:
                 msg = f"a slash command named {cmd.name!r} already exists"
                 raise ValueError(msg)
             self._slash[cmd.name] = cmd
+        if isinstance(cmd, ContextMenu):
+            if (cmd.type, cmd.name) in self._menus:
+                msg = f"a menu named {cmd.name!r} already exists"
+                raise ValueError(msg)
+            self._menus[cmd.type, cmd.name] = cmd
         self._commands.append(cmd)
 
     def remove(self, cmd: Command) -> None:
         self._prefix = {k: v for k, v in self._prefix.items() if v is not cmd}
         self._slash = {k: v for k, v in self._slash.items() if v is not cmd}
+        self._menus = {k: v for k, v in self._menus.items() if v is not cmd}
         self._commands = [c for c in self._commands if c is not cmd]
 
     def __iter__(self) -> Iterator[Command]:
@@ -77,6 +85,9 @@ class CommandTree:
             cmd = child
             invoked = f"{invoked} {nxt}"
         return cmd, invoked
+
+    def resolve_menu(self, data: InteractionData) -> ContextMenu | None:
+        return self._menus.get((data.type or 0, data.name))
 
     def resolve_slash(self, data: InteractionData) -> tuple[Command, Sequence[InteractionOption]] | None:
         cmd = self._slash.get(data.name)

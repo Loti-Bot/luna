@@ -8,10 +8,11 @@ from collections.abc import Awaitable, Callable, Sequence
 from copy import copy
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import TYPE_CHECKING, Protocol, Self, cast, override
+from typing import TYPE_CHECKING, ClassVar, Protocol, Self, cast, override
 
 from luna._introspect import parameters as raw_parameters
 from luna.commands.errors import (
+    BadArgument,
     CheckFailure,
     CommandError,
     CommandOnCooldown,
@@ -22,7 +23,7 @@ from luna.commands.errors import (
 )
 from luna.commands.params import Choice, OptionType, Parameter, resolve_parameter
 from luna.commands.view import StringView
-from luna.models import InteractionOption, Resolved
+from luna.models import InteractionData, InteractionOption, Resolved
 from luna.models.permissions import Permissions
 
 if TYPE_CHECKING:
@@ -32,6 +33,7 @@ __all__ = (
     "BucketType",
     "Check",
     "Command",
+    "ContextMenu",
     "Cooldown",
     "Group",
     "bot_has_permissions",
@@ -43,7 +45,10 @@ __all__ = (
     "has_permissions",
     "hybrid_command",
     "hybrid_group",
+    "message_command",
     "slash_command",
+    "user_command",
+    "user_installable",
 )
 
 type AnyContext = Context[BotLike]
@@ -61,6 +66,7 @@ class _CogCheck(Protocol):
 
 _SLASH_NAME = re.compile(r"[-_\w]{1,32}")
 _DEFAULT_DESCRIPTION = "No description provided."
+_MAX_MENU_NAME = 32
 
 
 def validate_slash_name(name: str) -> None:
@@ -131,6 +137,7 @@ class Command:
     nsfw: bool
     default_member_permissions: Permissions | None
     guild_only: bool
+    user_install: bool
     hidden: bool
     checks: list[Check]
     cooldown: Cooldown | None
@@ -170,6 +177,7 @@ class Command:
         self.nsfw = nsfw
         self.default_member_permissions = default_member_permissions
         self.guild_only = guild_only
+        self.user_install = False
         self.hidden = hidden
         self.checks = []
         self.cooldown = None
@@ -421,6 +429,57 @@ class Group(Command):
         return bound
 
 
+class ContextMenu(Command):
+    """An entry in the Apps menu of a user (``USER``) or a message (``MESSAGE``).
+
+    The callback takes ``ctx`` and the target, a :class:`~luna.models.User` or a
+    :class:`~luna.models.Message`. The name shows as written, spaces and capitals included.
+    Menus never run from text and stay out of help listings.
+    """
+
+    USER: ClassVar[int] = 2
+    MESSAGE: ClassVar[int] = 3
+
+    type: int
+
+    def __init__(
+        self,
+        callback: Callback,
+        *,
+        type: int,  # noqa: A002 - Discord's name for the command type
+        name: str,
+        guild_ids: Sequence[int] | None = None,
+        nsfw: bool = False,
+        default_member_permissions: Permissions | None = None,
+        guild_only: bool = False,
+    ) -> None:
+        if not 1 <= len(name) <= _MAX_MENU_NAME:
+            msg = f"context menu name {name!r} must be 1-32 characters"
+            raise ValueError(msg)
+        super().__init__(
+            callback,
+            name=name,
+            prefix=False,
+            guild_ids=guild_ids,
+            nsfw=nsfw,
+            default_member_permissions=default_member_permissions,
+            guild_only=guild_only,
+            hidden=True,
+        )
+        self.type = type
+        self._parameters: tuple[Parameter, ...] | None = ()
+
+    async def parse_target(self, data: InteractionData) -> tuple[list[object], dict[str, object]]:
+        resolved = data.resolved
+        target_id = data.target_id
+        found: object | None = None
+        if resolved is not None and target_id is not None:
+            found = (resolved.users if self.type == ContextMenu.USER else resolved.messages).get(target_id)
+        if found is None:
+            raise BadArgument("target", "Discord didn't send what this menu was used on")
+        return [found], {}
+
+
 def command(
     name: str | None = None,
     *,
@@ -428,11 +487,20 @@ def command(
     aliases: Sequence[str] = (),
     guild_ids: Sequence[int] | None = None,
     hidden: bool = False,
+    guild_only: bool = False,
 ) -> Callable[[Callback], Command]:
     """A prefix-only command."""
 
     def decorator(fn: Callback) -> Command:
-        return Command(fn, name=name, description=description, aliases=aliases, guild_ids=guild_ids, hidden=hidden)
+        return Command(
+            fn,
+            name=name,
+            description=description,
+            aliases=aliases,
+            guild_ids=guild_ids,
+            hidden=hidden,
+            guild_only=guild_only,
+        )
 
     return decorator
 
@@ -542,6 +610,50 @@ def hybrid_group(
     return decorator
 
 
+def user_command(
+    name: str,
+    *,
+    guild_ids: Sequence[int] | None = None,
+    default_member_permissions: Permissions | None = None,
+    guild_only: bool = False,
+) -> Callable[[Callback], ContextMenu]:
+    """A menu entry on users, called as ``(ctx, user)``."""
+
+    def decorator(fn: Callback) -> ContextMenu:
+        return ContextMenu(
+            fn,
+            type=ContextMenu.USER,
+            name=name,
+            guild_ids=guild_ids,
+            default_member_permissions=default_member_permissions,
+            guild_only=guild_only,
+        )
+
+    return decorator
+
+
+def message_command(
+    name: str,
+    *,
+    guild_ids: Sequence[int] | None = None,
+    default_member_permissions: Permissions | None = None,
+    guild_only: bool = False,
+) -> Callable[[Callback], ContextMenu]:
+    """A menu entry on messages, called as ``(ctx, message)``."""
+
+    def decorator(fn: Callback) -> ContextMenu:
+        return ContextMenu(
+            fn,
+            type=ContextMenu.MESSAGE,
+            name=name,
+            guild_ids=guild_ids,
+            default_member_permissions=default_member_permissions,
+            guild_only=guild_only,
+        )
+
+    return decorator
+
+
 def check[C: Command](predicate: Check) -> Callable[[C], C]:
     """Adds a predicate run before the command. Apply it above ``@command``."""
 
@@ -560,6 +672,21 @@ def guild_only[C: Command]() -> Callable[[C], C]:
     return decorator
 
 
+def user_installable[C: Command]() -> Callable[[C], C]:
+    """Lets people add the command to their own account and use it anywhere: in servers
+    without the bot, in DMs and in group DMs. Only top-level slash commands and menus.
+
+    The bot is usually not in those places, so the command can't rely on the cache, and the
+    guild's settings may not exist. Turn on User Install for the application as well.
+    """
+
+    def decorator(cmd: C) -> C:
+        cmd.user_install = True
+        return cmd
+
+    return decorator
+
+
 def has_permissions[C: Command](permissions: Permissions) -> Callable[[C], C]:
     """Requires the author to hold ``permissions`` in a server channel. Never passes in DMs."""
 
@@ -573,7 +700,7 @@ def has_permissions[C: Command](permissions: Permissions) -> Callable[[C], C]:
 
     def decorator(cmd: C) -> C:
         cmd.checks.append(predicate)
-        if cmd.slash and cmd.default_member_permissions is None:
+        if (cmd.slash or isinstance(cmd, ContextMenu)) and cmd.default_member_permissions is None:
             cmd.default_member_permissions = permissions
         return cmd
 

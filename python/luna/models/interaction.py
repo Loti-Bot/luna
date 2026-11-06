@@ -90,6 +90,8 @@ class Resolved(Model, kw_only=True):
     roles: dict[int, Role] = msgspec.field(default_factory=dict[int, Role])
     channels: dict[int, PartialChannel] = msgspec.field(default_factory=dict[int, PartialChannel])
     attachments: dict[int, Attachment] = msgspec.field(default_factory=dict[int, Attachment])
+    messages: dict[int, Message] = msgspec.field(default_factory=dict[int, Message])
+    """The message a message menu was used on."""
 
 
 class InteractionOption(Model, kw_only=True):
@@ -146,6 +148,8 @@ class Interaction(Model, kw_only=True):
                     member.user = resolved.users.get(user_id)
             for role in resolved.roles.values():
                 role.guild_id = self.guild_id
+            for message in resolved.messages.values():
+                message.guild_id = message.guild_id or self.guild_id
 
     @property
     def author(self) -> User | None:
