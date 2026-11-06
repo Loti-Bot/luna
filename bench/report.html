@@ -80,7 +80,7 @@ section { display: grid; gap: 18px; min-width: 0; }
 .card h3 { margin: 0; font: 600 15px/1.3 var(--body); }
 .card .sub { font-size: 12px; color: var(--dim); margin-top: 2px; }
 .card .rows { gap: 8px; }
-.card .row { grid-template-columns: 64px minmax(0, 1fr) 64px; gap: 10px; }
+.card .row { grid-template-columns: 84px minmax(0, 1fr) 64px; gap: 10px; }
 .card .who b { font-size: 12px; }
 .card .track { height: 14px; background: transparent; border-bottom: 1px solid var(--track); }
 .card .moon { width: 14px; height: 14px; margin-top: -7px; box-shadow: inset -4px -1px 0 0 var(--accent); }
@@ -104,6 +104,8 @@ th { font: 500 11px var(--mono); letter-spacing: .08em; text-transform: uppercas
 td { font-family: var(--mono); font-variant-numeric: tabular-nums; color: var(--muted); }
 td.best { color: var(--accent-ink); font-weight: 600; }
 td:first-child { font-family: var(--body); color: var(--fg); }
+td.why { white-space: normal; text-align: left; font-family: var(--body); min-width: 280px; color: var(--muted); }
+th:last-child { text-align: left; }
 tr:last-child td { border-bottom: 0; }
 .method { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 24px; }
 .method ul { margin: 0; padding-left: 18px; color: var(--muted); display: grid; gap: 6px; font-size: 13px; }
@@ -116,7 +118,7 @@ pre { margin: 0; background: var(--panel); border: 1px solid var(--line); paddin
   .tile .big { font-size: 52px; }
   .tabs { grid-template-columns: repeat(2, 1fr); }
   .tabs button:nth-child(2) { border-right: 0; } .tabs button:nth-child(-n+2) { border-bottom: 1px solid var(--line); }
-  .row, .axis { grid-template-columns: 76px minmax(0, 1fr) 60px; gap: 8px; }
+  .row, .axis { grid-template-columns: 84px minmax(0, 1fr) 60px; gap: 8px; }
   .race-body { padding: 18px 14px 14px; }
   .foot { flex-direction: column; }
 }
@@ -154,20 +156,35 @@ pre { margin: 0; background: var(--panel); border: 1px solid var(--line); paddin
     <div class="grid" id="grid"></div>
   </section>
 
+  <section aria-label="What changed">
+    <h2>What changed since the first run</h2>
+    <p style="max-width:70ch">The first run turned up a REST stall and two cache scans; profiling the Python side found per-message waste. Same machine, same traffic, Luna only. Single runs move by 5 to 10%, so small differences are noise.</p>
+    <div class="tablebox"><table>
+      <thead><tr><th>Luna</th><th>Before</th><th>After</th><th>Fix</th></tr></thead>
+      <tbody>
+        <tr><td>200k messages</td><td>4.68 s</td><td class="best">3.49 s</td><td class="why">Plain chat is ruled out before a task is spawned; static prefixes are sorted once</td></tr>
+        <tr><td>100k commands</td><td>3.23 s</td><td class="best">2.55 s</td><td class="why">hasattr instead of a runtime Protocol check; tokenizer slices words; no metric labels without a sink</td></tr>
+        <tr><td>REST mean / worst call</td><td>1,109 µs / 314 ms</td><td class="best">431 µs / 5.8 ms</td><td class="why">Global limit is a sliding window: no needless waits, and never 100 requests across a window edge</td></tr>
+        <tr><td>Members of 5,000 guilds</td><td>11.6 s</td><td class="best">0.12 s</td><td class="why">Members, emojis and voice states are indexed by guild instead of scanned</td></tr>
+        <tr><td>GUILD_CREATE with emojis</td><td>scans all emojis</td><td class="best">one guild's</td><td class="why">Same index; a guild leaving no longer scans every member either</td></tr>
+      </tbody>
+    </table></div>
+  </section>
+
   <section aria-label="Where Luna does not win">
     <h2>Where Luna doesn't win</h2>
     <div class="misses">
       <div class="miss">
-        <h3>REST calls are a tie, with one stall</h3>
-        <p>500 sequential <code>fetch_message</code> calls in bursts kept under Discord's 50 requests/second limit. Median latency is within 30 µs across all three (Luna <span class="num">326</span>, discord.py <span class="num">300</span>, shoal <span class="num">319</span> µs). Luna's mean is <span class="num">1.1 ms</span> because one call per run stalls for about <span class="num">310 ms</span>; the other 499 look like everyone else's. CPU per call: <span class="num">344 / 250 / 344 µs</span>.</p>
+        <h3>REST calls are a tie</h3>
+        <p>500 sequential <code>fetch_message</code> calls in bursts kept under Discord's 50 requests/second limit. Median latency is within 31 µs across all three (Luna <span class="num">331</span>, discord.py <span class="num">300</span>, shoal <span class="num">324</span> µs) and CPU per call is <span class="num">344 / 344 / 312 µs</span>. Requests cross from asyncio to Rust's HTTP client and back, which costs about what pure-Python aiohttp does.</p>
       </div>
       <div class="miss">
-        <h3>Listing a guild's members scans the whole cache</h3>
-        <p><code>Cache.guild_members</code>, <code>guild_channels</code>, <code>guild_roles</code> and <code>guild_emojis</code> filter every cached entry instead of using a per-guild index. With 205,000 members cached, the members, channels and roles lookups for one guild cost about <span class="num">2.3 ms</span> together; counting all 5,000 guilds afterwards took Luna <span class="num">11.6 s</span> against well under a second for the others. This is outside the timed numbers above (<code>crates/luna-native/src/cache.rs:375</code>).</p>
+        <h3>The guild index costs memory</h3>
+        <p>Indexing members by guild takes about <span class="num">6 MB</span> per 205,000 members (<span class="num">137.7</span> to <span class="num">143.7 MB</span>) and slowed the 5,000-guild startup from <span class="num">1.03</span> to <span class="num">1.10 s</span>. Listing one guild's members now costs time in proportion to that guild, not to the whole cache.</p>
       </div>
       <div class="miss">
         <h3>Luna uses more than one core</h3>
-        <p>On the 200,000-message run Luna used <span class="num">6.1 s</span> of CPU in <span class="num">4.7 s</span> of wall time, because decompression and parsing run on Rust threads beside the Python loop. It still used half the CPU of discord.py (<span class="num">12.2 s</span>) and under a third of shoal's (<span class="num">21.3 s</span>), but on a box packed with single-core workers the wall-time gap narrows.</p>
+        <p>On the 200,000-message run Luna used <span class="num">4.9 s</span> of CPU in <span class="num">3.5 s</span> of wall time, because decompression and parsing run on Rust threads beside the Python loop. That is still about a third of discord.py's CPU (<span class="num">13.8 s</span>) and a fifth of shoal's (<span class="num">24.3 s</span>), but on a box packed with single-core workers the wall-time gap narrows.</p>
       </div>
       <div class="miss">
         <h3>Debug builds are slower than discord.py</h3>
@@ -214,16 +231,16 @@ const LIBS = [
 ];
 // Medians from out/summary.json. t = seconds from process start, ram = peak MB, cpu = CPU seconds.
 const S = {
-  importT:  { title: "Importing the library", sub: "import plus commands and events modules · warm bytecode · lower is better", t: { luna: 0.413, dpy: 0.590, shoal: 0.783 }, note: "Median of 15 cold processes. A bare python -c pass takes 54 ms on this machine." },
-  small:    { title: "Startup, 100 guilds", sub: "2,600 members · 1,000 channels · until the first command runs", t: { luna: 0.369, dpy: 0.603, shoal: 0.740 }, ram: { luna: 40.7, dpy: 58.1, shoal: 62.1 }, cpu: { luna: .31, dpy: .47, shoal: .58 } },
-  large:    { title: "Startup, 5,000 guilds", sub: "205,000 members · 75,000 channels · 55,000 roles", t: { luna: 1.03, dpy: 3.62, shoal: 5.87 }, ram: { luna: 137.7, dpy: 306.9, shoal: 480.5 }, cpu: { luna: 1.00, dpy: 3.45, shoal: 5.73 } },
-  shards:   { title: "16 shards, max_concurrency 16", sub: "3,200 guilds · until every shard has run a command", t: { luna: 0.45, dpy: 76.95, shoal: 2.81 }, ram: { luna: 94.4, dpy: 162.2, shoal: 250.3 }, cpu: { luna: 1.52, dpy: 1.75, shoal: 2.63 } },
-  messages: { title: "200,000 messages", sub: "an on_message listener counts every one", t: { luna: 4.68, dpy: 12.53, shoal: 21.71 }, ram: { luna: 59.5, dpy: 67.6, shoal: 76.1 }, cpu: { luna: 6.13, dpy: 12.23, shoal: 21.34 } },
-  noise:    { title: "200,000 events nobody handles", sub: "typing, presence and reaction events · no listeners", t: { luna: 0.91, dpy: 6.39, shoal: 9.23 }, ram: { luna: 42.0, dpy: 61.1, shoal: 65.1 }, cpu: { luna: .83, dpy: 6.19, shoal: 8.98 } },
-  commands: { title: "100,000 prefix commands", sub: "!ping through each library's command framework", t: { luna: 3.23, dpy: 7.30, shoal: 11.54 }, ram: { luna: 54.5, dpy: 65.7, shoal: 73.3 }, cpu: { luna: 4.16, dpy: 7.16, shoal: 11.25 } },
-  mixed:    { title: "Busy chat, 1% commands", sub: "200,000 messages · 2,000 are !ping · no on_message", t: { luna: 1.93, dpy: 11.56, shoal: 21.21 }, ram: { luna: 44.8, dpy: 65.0, shoal: 71.8 }, cpu: { luna: 2.0, dpy: 11.31, shoal: 20.92 } },
-  ready:    { title: "Time until on_ready fires", sub: "100 guilds · discord.py waits 2 s after the last guild", t: { luna: 0.36, dpy: 2.82, shoal: 0.79 } },
-  rest:     { title: "REST call, median latency", sub: "fetch_message against a local server · microseconds", t: { luna: 326e-6, dpy: 300e-6, shoal: 319e-6 }, unit: "us", note: "Tie. Luna's mean is 1.1 ms from one ~310 ms stall per 500 calls; see below." },
+  importT:  { title: "Importing the library", sub: "import plus commands and events modules · warm bytecode · lower is better", t: { luna: 0.430, dpy: 0.629, shoal: 0.758 }, note: "Median of 15 cold processes. A bare python -c pass takes 54 ms on this machine." },
+  small:    { title: "Startup, 100 guilds", sub: "2,600 members · 1,000 channels · until the first command runs", t: { luna: 0.36, dpy: 0.57, shoal: 0.75 }, ram: { luna: 40.9, dpy: 58.1, shoal: 62.2 }, cpu: { luna: .30, dpy: .42, shoal: .56 } },
+  large:    { title: "Startup, 5,000 guilds", sub: "205,000 members · 75,000 channels · 55,000 roles", t: { luna: 1.10, dpy: 3.66, shoal: 5.83 }, ram: { luna: 143.7, dpy: 307.0, shoal: 480.3 }, cpu: { luna: 1.06, dpy: 3.52, shoal: 6.14 } },
+  shards:   { title: "16 shards, max_concurrency 16", sub: "3,200 guilds · until every shard has run a command", t: { luna: 0.49, dpy: 77.00, shoal: 2.86 }, ram: { luna: 96.0, dpy: 162.0, shoal: 251.1 }, cpu: { luna: 1.16, dpy: 1.83, shoal: 2.92 } },
+  messages: { title: "200,000 messages", sub: "an on_message listener counts every one", t: { luna: 3.49, dpy: 14.00, shoal: 24.77 }, ram: { luna: 58.8, dpy: 67.6, shoal: 76.1 }, cpu: { luna: 4.88, dpy: 13.83, shoal: 24.31 } },
+  noise:    { title: "200,000 events nobody handles", sub: "typing, presence and reaction events · no listeners", t: { luna: 0.91, dpy: 6.89, shoal: 9.95 }, ram: { luna: 41.9, dpy: 61.0, shoal: 65.1 }, cpu: { luna: .84, dpy: 6.75, shoal: 9.64 } },
+  commands: { title: "100,000 prefix commands", sub: "!ping through each library's command framework", t: { luna: 2.55, dpy: 8.04, shoal: 12.82 }, ram: { luna: 55.5, dpy: 65.6, shoal: 73.1 }, cpu: { luna: 3.41, dpy: 7.84, shoal: 12.64 } },
+  mixed:    { title: "Busy chat, 1% commands", sub: "200,000 messages · 2,000 are !ping · no on_message", t: { luna: 1.93, dpy: 12.51, shoal: 21.97 }, ram: { luna: 45.2, dpy: 64.9, shoal: 71.7 }, cpu: { luna: 1.94, dpy: 12.25, shoal: 21.47 } },
+  ready:    { title: "Time until on_ready fires", sub: "discord.py waits 2 s after the last guild", t: { luna: 0.38, dpy: 2.79, shoal: 0.84 } },
+  rest:     { title: "REST call, median latency", sub: "fetch_message against a local server · microseconds", t: { luna: 331e-6, dpy: 300e-6, shoal: 324e-6 }, unit: "us", note: "A tie: means are 431, 381 and 412 µs, and the worst call 5.8, 2.8 and 2.6 ms." },
 };
 const TABS = [
   ["messages", "200k messages"], ["large", "5,000 guilds"], ["commands", "Commands"], ["importT", "Import"],
@@ -327,10 +344,10 @@ document.getElementById("replay").addEventListener("click", () => {
 // Headline tiles
 const x = (a, b) => b / a;
 const tiles = [
-  ["Faster 16-shard startup", `${Math.round(x(S.shards.t.luna, S.shards.t.dpy))}x`, `vs discord.py: 0.45 s, down from 76.95 s. shoal: 2.81 s (${x(S.shards.t.luna, S.shards.t.shoal).toFixed(1)}x).`],
-  ["Faster on busy chat", `${x(S.mixed.t.luna, S.mixed.t.dpy).toFixed(1)}x`, `200,000 messages, 1% commands: 1.93 s vs 11.56 s. Shoal: 21.21 s (${x(S.mixed.t.luna, S.mixed.t.shoal).toFixed(1)}x).`],
-  ["Less memory, 205k members", `${x(S.large.ram.luna, S.large.ram.shoal).toFixed(1)}x`, `vs shoal: 137.7 MB, down from 480.5 MB. discord.py: 306.9 MB (${x(S.large.ram.luna, S.large.ram.dpy).toFixed(1)}x).`],
-  ["Faster with ignored events", `${x(S.noise.t.luna, S.noise.t.dpy).toFixed(1)}x`, `200,000 typing, presence and reaction events: 0.91 s vs 6.39 s. Shoal: 9.23 s.`],
+  ["Faster 16-shard startup", `${Math.round(x(S.shards.t.luna, S.shards.t.dpy))}x`, `vs discord.py: 0.49 s, down from 77.00 s. shoal: 2.86 s (${x(S.shards.t.luna, S.shards.t.shoal).toFixed(1)}x).`],
+  ["Faster on 200k messages", `${x(S.messages.t.luna, S.messages.t.dpy).toFixed(1)}x`, `With an on_message listener: 3.49 s vs 14.00 s. Shoal: 24.77 s (${x(S.messages.t.luna, S.messages.t.shoal).toFixed(1)}x).`],
+  ["Less memory, 205k members", `${x(S.large.ram.luna, S.large.ram.shoal).toFixed(1)}x`, `vs shoal: 143.7 MB, down from 480.3 MB. discord.py: 307.0 MB (${x(S.large.ram.luna, S.large.ram.dpy).toFixed(1)}x).`],
+  ["Faster on busy chat", `${x(S.mixed.t.luna, S.mixed.t.dpy).toFixed(1)}x`, `200,000 messages, 1% commands: 1.93 s vs 12.51 s. Shoal: 21.97 s (${x(S.mixed.t.luna, S.mixed.t.shoal).toFixed(1)}x).`],
 ];
 document.getElementById("tiles").innerHTML = tiles.map(([k, big, p]) =>
   `<div class="tile"><span class="k">${k}</span><span class="big">${big}</span><p>${p}</p></div>`).join("");
@@ -346,7 +363,7 @@ for (const key of GRID) {
   const range = (a, b) => a === b ? `${a}×` : `${a}–${b}×`;
   const r = v => v >= 10 ? Math.round(v) : +v.toFixed(1);
   const speed = sc.unit === "us" ? "roughly even" : (lo >= 1 ? `${range(r(lo), r(hi))} faster` : "mixed");
-  const ram = sc.ram ? `RAM ${sc.ram.luna} MB vs ${Math.max(sc.ram.dpy, sc.ram.shoal)} MB` : (key === "ready" ? "discord.py waits 2 s by design" : "p99 within 300 µs");
+  const ram = sc.ram ? `RAM ${sc.ram.luna} MB vs ${Math.max(sc.ram.dpy, sc.ram.shoal)} MB` : (key === "ready" ? "discord.py waits 2 s by design" : "p99 within 100 µs");
   card.innerHTML = `<div><h3>${sc.title}</h3><div class="sub">${sc.sub}</div></div><div class="rows"></div>
     <div class="foot"><span class="x">${speed}</span><span>${ram}</span></div>`;
   grid.append(card);
