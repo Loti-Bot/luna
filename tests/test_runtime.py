@@ -219,6 +219,50 @@ def test_global_checks_run_before_every_command() -> None:
     assert isinstance(failures[0], CheckFailure)
 
 
+def test_prefixes_match_longest_first_and_follow_changes() -> None:
+    seen: list[tuple[str, str]] = []
+    bot = Bot("token", prefix=["!", "!!"])
+    bot.mention_prefix = False
+
+    @bot.command()
+    async def hi(ctx: Context[Bot]) -> None:
+        seen.append((ctx.prefix or "", ctx.invoked_with))
+
+    def say(content: str) -> None:
+        message = MessageCreate(id=1, channel_id=2, author=User(id=3, username="a"), content=content)
+        asyncio.run(bot.process_message(message))
+
+    say("!!hi")
+    say("?hi")
+    bot._prefix = "?"  # pyright: ignore[reportPrivateUsage]
+    say("?hi")
+    say("!hi")
+    assert seen == [("!!", "hi"), ("?", "hi")]
+
+
+def test_overridden_get_prefixes_is_asked_every_message() -> None:
+    seen: list[str] = []
+    calls: list[str] = []
+
+    class PerGuild(Bot):
+        @override
+        async def get_prefixes(self, message: MessageCreate) -> list[str]:
+            calls.append(message.content)
+            return ["$"] if message.channel_id == 2 else ["%"]
+
+    bot = PerGuild("token", prefix="!")
+
+    @bot.command()
+    async def hi(ctx: Context[Bot]) -> None:
+        seen.append(ctx.prefix or "")
+
+    for channel, content in ((2, "$hi"), (5, "%hi"), (5, "$hi")):
+        message = MessageCreate(id=1, channel_id=channel, author=User(id=3, username="a"), content=content)
+        asyncio.run(bot.process_message(message))
+    assert seen == ["$", "%"]
+    assert len(calls) == 3
+
+
 class RecordingShards:
     """Stands in for the native ShardManager where only the filter and counters matter."""
 
