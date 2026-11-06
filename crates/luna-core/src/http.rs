@@ -13,7 +13,7 @@ use reqwest::multipart::{Form, Part};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use crate::ratelimit::bucket::parse_seconds;
+use crate::ratelimit::bucket::{parse_seconds, seconds};
 use crate::ratelimit::{
     BucketHeaders, Buckets, GlobalLimiter, GuardState, InvalidKind, InvalidRequestConfig, InvalidRequestGuard, InvalidSnapshot, Route,
     RouteError,
@@ -22,6 +22,9 @@ use crate::ratelimit::{
 pub const DEFAULT_BASE_URL: &str = "https://discord.com/api/v10";
 const MAX_DEAD_WEBHOOKS: usize = 10_000;
 const MAX_REASON_LEN: usize = 512;
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+const H2_PING_INTERVAL: Duration = Duration::from_secs(30);
+const H2_PING_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
 pub struct RestConfig {
@@ -250,6 +253,14 @@ impl RestClient {
             .timeout(config.timeout)
             .redirect(reqwest::redirect::Policy::none())
             .https_only(base_url.starts_with("https://"))
+            // Discord negotiates HTTP/2, so one connection carries every request. Idle pings
+            // keep it open between bursts (a quiet bot otherwise pays a TCP and TLS handshake
+            // on its next call) and expose a dead connection before requests queue behind it.
+            .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+            .http2_keep_alive_interval(H2_PING_INTERVAL)
+            .http2_keep_alive_timeout(H2_PING_TIMEOUT)
+            .http2_keep_alive_while_idle(true)
+            .tcp_nodelay(true)
             .build()
             .map_err(|e| RestError::Config(e.to_string()))?;
 
@@ -378,15 +389,15 @@ impl RestClient {
                         tokio::time::sleep(backoff(attempt)).await;
                         continue;
                     }
-                    return Err(RestError::Transport(e.to_string()));
+                    return Err(transport_error(&e));
                 }
             };
 
             let status = response.status().as_u16();
             let headers = BucketHeaders::parse(response.headers());
             let retry_header = response.headers().get(RETRY_AFTER).and_then(|v| v.to_str().ok()).and_then(parse_seconds);
-            let body = response.bytes().await.map_err(|e| RestError::Transport(e.to_string()))?;
-            self.buckets.update(&req.route, ticket, &headers).await;
+            let body = response.bytes().await.map_err(|e| transport_error(&e))?;
+            self.buckets.update(&req.route, ticket, &headers);
 
             if let Some(kind) = InvalidKind::classify(status, headers.scope.as_deref()) {
                 self.guard.record(kind);
@@ -406,7 +417,7 @@ impl RestClient {
                     let retry_after = parsed
                         .as_ref()
                         .and_then(|b| b.retry_after)
-                        .and_then(|s| parse_seconds(&s.to_string()))
+                        .and_then(seconds)
                         .or(retry_header)
                         .or(headers.reset_after)
                         .unwrap_or(Duration::from_secs(1));
@@ -415,7 +426,7 @@ impl RestClient {
                         self.counters.global_rate_limited.fetch_add(1, Ordering::Relaxed);
                         self.global.block(retry_after);
                     } else {
-                        self.buckets.block(&req.route, retry_after).await;
+                        self.buckets.block(&req.route, retry_after);
                     }
                     tracing::warn!(route = %req.route.route_key(), ?retry_after, global, scope = ?headers.scope, "rate limited");
                     if attempt < self.config.max_retries {
@@ -455,6 +466,18 @@ impl RestClient {
             }
         }
     }
+}
+
+/// reqwest's own message is only "error sending request for url (...)"; the cause (refused,
+/// reset, closed before the response, TLS) is in the source chain.
+fn transport_error(e: &reqwest::Error) -> RestError {
+    let mut msg = e.to_string();
+    let mut source = std::error::Error::source(e);
+    while let Some(cause) = source {
+        let _ = write!(msg, ": {cause}");
+        source = cause.source();
+    }
+    RestError::Transport(msg)
 }
 
 fn backoff(attempt: u32) -> Duration {
@@ -539,6 +562,15 @@ mod tests {
         assert!(req().with_header("host", "evil.example").is_err());
         assert!(req().with_header("x-audit-log-reason", "unencoded").is_err());
         assert!(req().with_header("x-github-event", "push\r\nAuthorization: x").is_err());
+    }
+
+    /// Run with `cargo test -p luna-core -- --ignored negotiates_http2`.
+    #[tokio::test]
+    #[ignore = "needs network access to discord.com"]
+    async fn negotiates_http2_with_discord() {
+        let client = RestClient::new(RestConfig::new("unused")).unwrap();
+        let response = client.http.get(format!("{}/gateway", client.base_url)).send().await.unwrap();
+        assert_eq!(response.version(), reqwest::Version::HTTP_2);
     }
 
     #[test]
