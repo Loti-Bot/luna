@@ -690,9 +690,14 @@ class Bot:
         except SnapshotError as e:
             _log.warning("ignoring unreadable snapshot: %s", e)
             return []
-        _log.info("restored cache snapshot taken %.1fs ago", info.age)
         if info.shard_count != self._shard_count:
+            # A guild's shard depends on the shard count, so after a reshard most of the snapshot
+            # belongs to other processes. Guilds never expire and Discord sends no delete for them,
+            # so they would stay. Every shard identifies again and resends its own guilds instead.
+            self._cache.clear_all()
+            _log.info("dropped a snapshot taken with %d shards; now running %d", info.shard_count, self._shard_count)
             return []
+        _log.info("restored cache snapshot taken %.1fs ago", info.age)
         return [s for s in info.sessions if s.shard_id in self._shard_ids]
 
     @property
