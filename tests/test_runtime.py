@@ -25,6 +25,7 @@ from luna._native import (
 from luna.cache import CachePolicy, Limit
 from luna.cluster.protocol import Booted, Command, Frozen, Reply, Start, decode_supervisor, decode_worker, encode
 from luna.commands import CheckFailure, CommandError
+from luna.commands.params import member_from_cache
 from luna.events import DISPATCH_EVENTS, MessageCreate
 from luna.metrics import CallbackSink, PrometheusSink
 from luna.metrics.base import Measurement
@@ -374,3 +375,11 @@ def test_a_snapshot_from_another_shard_count_leaves_nothing_behind(tmp_path: Pat
         assert sessions == []
 
     asyncio.run(main())
+
+
+def test_members_from_the_cache_know_their_guild() -> None:
+    cache = Cache(CachePolicy().to_native())
+    cache.apply("GUILD_CREATE", GUILD)
+    cached = cache.member(100, 2)
+    assert cached is not None
+    assert member_from_cache(cached, None).guild_id == 100
