@@ -1240,7 +1240,8 @@ class Bot:
     async def _sweep_loop(self) -> None:
         while True:
             await asyncio.sleep(self._cache_policy.sweep_interval)
-            removed = self._cache.sweep()
+            # Native and GIL-free, so a worker thread keeps the loop serving while it walks the cache.
+            removed = await asyncio.to_thread(self._cache.sweep)
             buckets = self._rest.native.sweep()
             _log.debug("sweep removed %d cache entries and %d rate limit buckets", removed, buckets)
 
