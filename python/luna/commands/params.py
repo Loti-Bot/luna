@@ -225,6 +225,8 @@ def _ms(value: int | None) -> datetime | None:
 def member_from_cache(m: CachedMember, user: User | None) -> Member:
     return Member(
         user=user,
+        # Without it the member's own actions (timeout, add_role, kick...) can't reach Discord.
+        guild_id=m.guild_id,
         nick=m.nick,
         avatar=m.avatar,
         roles=m.roles,
