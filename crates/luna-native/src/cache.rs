@@ -390,8 +390,11 @@ impl Cache {
         Ok(())
     }
 
-    fn sweep(&self) -> usize {
-        self.inner.sweep()
+    /// Walks every cached entry, millions on a big bot, so it runs without the GIL; call it from
+    /// a worker thread to keep the event loop free meanwhile.
+    fn sweep(&self, py: Python<'_>) -> usize {
+        let inner = Arc::clone(&self.inner);
+        py.detach(move || inner.sweep())
     }
 
     fn clear(&self, resource: &str) -> PyResult<()> {
