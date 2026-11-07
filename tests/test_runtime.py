@@ -5,6 +5,7 @@ import json
 import math
 import time
 from collections.abc import Sequence
+from pathlib import Path
 from typing import cast, override
 
 import msgspec
@@ -18,6 +19,7 @@ from luna._native import (
     decode_snapshot,
     encode_snapshot,
     plan_clusters,
+    save_snapshot,
     shard_for_guild,
 )
 from luna.cache import CachePolicy, Limit
@@ -27,6 +29,7 @@ from luna.events import DISPATCH_EVENTS, MessageCreate
 from luna.metrics import CallbackSink, PrometheusSink
 from luna.metrics.base import Measurement
 from luna.models import Application, User
+from luna.runtime.config import SnapshotConfig
 from luna.runtime.intents import Intents
 from luna.runtime.watchdog import BlockReport, LoopWatchdog
 
@@ -346,3 +349,28 @@ def test_gateway_event_counts_are_reported_as_deltas() -> None:
     shards.counts = [("MESSAGE_CREATE", 15, 2)]
     bot.collect_stats()
     assert events() == [("luna_gateway_events_total", 5), ("luna_gateway_events_forwarded_total", 0)]
+
+
+def test_a_snapshot_from_another_shard_count_leaves_nothing_behind(tmp_path: Path) -> None:
+    path = tmp_path / "cluster-0.snap"
+
+    async def restored(shard_count: int) -> tuple[Bot, list[SessionState]]:
+        bot = Bot("token", snapshot=SnapshotConfig(path=path))
+        bot._shard_count = shard_count
+        bot._shard_ids = list(range(shard_count))
+        return bot, await bot.restore_snapshot()
+
+    async def main() -> None:
+        cache = Cache(CachePolicy().to_native())
+        cache.apply("GUILD_CREATE", GUILD)
+        _ = await save_snapshot(path, cache, [SessionState(0, 1, "abc", "wss://gateway.discord.gg", 42)], 1)
+
+        same, sessions = await restored(1)
+        assert same.cache.guild(100) is not None
+        assert len(sessions) == 1
+
+        resharded, sessions = await restored(2)
+        assert resharded.cache.guild(100) is None, "guilds from the old layout must not linger"
+        assert sessions == []
+
+    asyncio.run(main())
