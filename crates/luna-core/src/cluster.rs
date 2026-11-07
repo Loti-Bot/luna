@@ -40,12 +40,16 @@ pub mod redis_backend {
     use std::time::Duration;
 
     use redis::AsyncCommands;
-    use redis::aio::ConnectionManager;
+    use redis::aio::{ConnectionManager, ConnectionManagerConfig};
 
     use crate::gateway::identify::{GateError, GateFuture, IDENTIFY_INTERVAL, IdentifyGate, SessionStartLimit};
     use crate::gateway::SessionState;
 
     const SESSION_TTL_SECS: u64 = 600;
+    /// redis-rs gives up after 500 ms by default, so a brief stall (a disk flush on the Redis
+    /// host, a process handover) failed job writes that would have finished a moment later.
+    const RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
+    const CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
 
     /// Takes one session start unless only `reserve` remain. `KEYS[1]` is the counter;
     /// `ARGV` is initial value, `reset_after_ms`, reserve. Returns the remaining count, or -1 when refused.
@@ -88,7 +92,10 @@ pub mod redis_backend {
                 return Err(RedisError::Prefix(prefix.to_owned()));
             }
             let client = redis::Client::open(url)?;
-            let conn = ConnectionManager::new(client).await?;
+            let config = ConnectionManagerConfig::new()
+                .set_response_timeout(Some(RESPONSE_TIMEOUT))
+                .set_connection_timeout(Some(CONNECTION_TIMEOUT));
+            let conn = ConnectionManager::new_with_config(client, config).await?;
             Ok(Self { conn, prefix: prefix.to_owned() })
         }
 
