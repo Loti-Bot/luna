@@ -249,3 +249,14 @@ def test_show_modal_sends_a_modal_and_modal_values_read_the_submission() -> None
     }
     submitted = msgspec.json.decode(msgspec.json.encode(body), type=Interaction, strict=False)
     assert submitted.modal_values() == {"title": "hello", "body": "", "kind": ["embed"]}
+
+
+def test_a_message_keeps_its_components_as_sent() -> None:
+    raw = (
+        b'{"id": "1", "channel_id": "2", "author": {"id": "3", "username": "loti"}, "flags": 32768,'
+        b' "components": [{"type": 17, "components": [{"type": 10, "content": "Hello"}]}]}'
+    )
+    message = msgspec.json.decode(raw, type=Message, strict=False)
+    assert [msgspec.json.decode(c) for c in message.components] == [
+        {"type": 17, "components": [{"type": 10, "content": "Hello"}]}
+    ]

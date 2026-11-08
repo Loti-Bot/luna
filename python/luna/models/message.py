@@ -190,6 +190,8 @@ class Message(Model, kw_only=True):
     mention_roles: list[int] = msgspec.field(default_factory=list[int])
     attachments: list[Attachment] = msgspec.field(default_factory=list[Attachment])
     embeds: list[msgspec.Raw] = msgspec.field(default_factory=list[msgspec.Raw])
+    #: Action rows, or layout components on a Components V2 message, as Discord sent them.
+    components: list[msgspec.Raw] = msgspec.field(default_factory=list[msgspec.Raw])
     reactions: list[Reaction] = msgspec.field(default_factory=list[Reaction])
     pinned: bool = False
     webhook_id: int | None = None

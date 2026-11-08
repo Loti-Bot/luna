@@ -1358,7 +1358,7 @@ luna.events
     location: field
     shard_id: field
     stack: field
-  class MessageCreate(*, id: int, channel_id: int, guild_id: int | None = None, author: luna.models.user.User, member: luna.models.member.Member | None = None, content: str = '', timestamp: datetime.datetime | None = None, edited_timestamp: datetime.datetime | None = None, tts: bool = False, mention_everyone: bool = False, mentions: list[luna.models.user.User] = <factory>, mention_roles: list[int] = <factory>, attachments: list[luna.models.message.Attachment] = <factory>, embeds: list[msgspec.Raw] = <factory>, reactions: list[luna.models.message.Reaction] = <factory>, pinned: bool = False, webhook_id: int | None = None, type: int = 0, flags: int = 0, application_id: int | None = None, message_reference: luna.models.message.MessageReference | None = None, sticker_items: list[luna.models.expressions.StickerItem] = <factory>, poll: luna.models.message.Poll | None = None, thread: luna.models.channel.Channel | None = None, position: int | None = None, shard_id: int = -1)
+  class MessageCreate(*, id: int, channel_id: int, guild_id: int | None = None, author: luna.models.user.User, member: luna.models.member.Member | None = None, content: str = '', timestamp: datetime.datetime | None = None, edited_timestamp: datetime.datetime | None = None, tts: bool = False, mention_everyone: bool = False, mentions: list[luna.models.user.User] = <factory>, mention_roles: list[int] = <factory>, attachments: list[luna.models.message.Attachment] = <factory>, embeds: list[msgspec.Raw] = <factory>, components: list[msgspec.Raw] = <factory>, reactions: list[luna.models.message.Reaction] = <factory>, pinned: bool = False, webhook_id: int | None = None, type: int = 0, flags: int = 0, application_id: int | None = None, message_reference: luna.models.message.MessageReference | None = None, sticker_items: list[luna.models.expressions.StickerItem] = <factory>, poll: luna.models.message.Poll | None = None, thread: luna.models.channel.Channel | None = None, position: int | None = None, shard_id: int = -1)
     add_reaction(self, emoji: 'str | PartialEmoji') -> 'None'
     application_id: field
     attachments: field
@@ -1366,6 +1366,7 @@ luna.events
     channel: property
     channel_id: field
     clear_reactions(self, emoji: 'str | PartialEmoji | None' = None) -> 'None'
+    components: field
     content: field
     create_thread(self, name: 'str', *, auto_archive_duration: 'int | UnsetType' = UNSET, rate_limit_per_user: 'int | UnsetType | None' = UNSET, reason: 'str | None' = None) -> 'Channel'
     crosspost(self) -> 'Message'
@@ -2993,7 +2994,7 @@ luna.models.message
     text: field
   class EmbedImage(*, url: str)
     url: field
-  class Message(*, id: int, channel_id: int, guild_id: int | None = None, author: luna.models.user.User, member: luna.models.member.Member | None = None, content: str = '', timestamp: datetime.datetime | None = None, edited_timestamp: datetime.datetime | None = None, tts: bool = False, mention_everyone: bool = False, mentions: list[luna.models.user.User] = <factory>, mention_roles: list[int] = <factory>, attachments: list[luna.models.message.Attachment] = <factory>, embeds: list[msgspec.Raw] = <factory>, reactions: list[luna.models.message.Reaction] = <factory>, pinned: bool = False, webhook_id: int | None = None, type: int = 0, flags: int = 0, application_id: int | None = None, message_reference: luna.models.message.MessageReference | None = None, sticker_items: list[luna.models.expressions.StickerItem] = <factory>, poll: luna.models.message.Poll | None = None, thread: luna.models.channel.Channel | None = None, position: int | None = None)
+  class Message(*, id: int, channel_id: int, guild_id: int | None = None, author: luna.models.user.User, member: luna.models.member.Member | None = None, content: str = '', timestamp: datetime.datetime | None = None, edited_timestamp: datetime.datetime | None = None, tts: bool = False, mention_everyone: bool = False, mentions: list[luna.models.user.User] = <factory>, mention_roles: list[int] = <factory>, attachments: list[luna.models.message.Attachment] = <factory>, embeds: list[msgspec.Raw] = <factory>, components: list[msgspec.Raw] = <factory>, reactions: list[luna.models.message.Reaction] = <factory>, pinned: bool = False, webhook_id: int | None = None, type: int = 0, flags: int = 0, application_id: int | None = None, message_reference: luna.models.message.MessageReference | None = None, sticker_items: list[luna.models.expressions.StickerItem] = <factory>, poll: luna.models.message.Poll | None = None, thread: luna.models.channel.Channel | None = None, position: int | None = None)
     add_reaction(self, emoji: 'str | PartialEmoji') -> 'None'
     application_id: field
     attachments: field
@@ -3001,6 +3002,7 @@ luna.models.message
     channel: property
     channel_id: field
     clear_reactions(self, emoji: 'str | PartialEmoji | None' = None) -> 'None'
+    components: field
     content: field
     create_thread(self, name: 'str', *, auto_archive_duration: 'int | UnsetType' = UNSET, rate_limit_per_user: 'int | UnsetType | None' = UNSET, reason: 'str | None' = None) -> 'Channel'
     crosspost(self) -> 'Message'
