@@ -444,3 +444,12 @@ def test_signal_drains_workers_and_leaves_no_orphans(how: str, tmp_path: Path) -
         assert ["close", "drop"] in [line[:1] + line[-1:] for line in mine], mine
         assert mine[-1][0] == "exit", mine
         assert not alive(pid)
+
+
+def test_rest_budget_covers_one_extra_worker_during_a_rolling_restart(lab: Lab) -> None:
+    sup = lab.supervisor(clusters=6, shard_count=12)
+    spec = supervisor_module.ClusterSpec(cluster_id=0, shard_ids=(0, 1), shard_count=12)
+    node = next(iter(sup.nodes.values()))
+
+    assert sup._env(spec, 1, node, None)["LUNA_CLUSTER_COUNT"] == "7"
+    assert sup._env(spec, 1, node, 18)["LUNA_CLUSTER_COUNT"] == "18"

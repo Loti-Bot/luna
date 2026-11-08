@@ -716,9 +716,11 @@ class Supervisor:
             "LUNA_CLUSTER_ID": str(spec.cluster_id),
             "LUNA_SHARD_IDS": ",".join(map(str, spec.shard_ids)),
             "LUNA_SHARD_COUNT": str(spec.shard_count),
-            # Both generations run side by side during a handoff, so budget for twice as many.
-            # The global REST limit is per token, so it is split across every host...
-            "LUNA_CLUSTER_COUNT": str(peers or self.clusters * 2),
+            # The global REST limit is per token, so it is split across every host. A rolling
+            # restart replaces one cluster at a time, so at most one extra worker runs beside
+            # the rest; a reshard passes its own count. Budgeting for twice as many halved
+            # every cluster's share for good and queued requests behind it...
+            "LUNA_CLUSTER_COUNT": str(peers or self.clusters + 1),
             # ...while the invalid-request ban is per IP, so it is split across this host only.
             "LUNA_HOST_CLUSTER_COUNT": str(2 * max(1, min(node.capacity, self.clusters))),
             "LUNA_GENERATION": str(generation),
