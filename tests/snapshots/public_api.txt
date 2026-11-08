@@ -1713,6 +1713,7 @@ luna.models
   AutoModRuleCreatePayload = luna.models.moderation.AutoModRuleCreatePayload
   AutoModRuleEditPayload = luna.models.moderation.AutoModRuleEditPayload
   AutoModTriggerMetadata = luna.models.moderation.AutoModTriggerMetadata
+  AvatarDecoration = luna.models.user.AvatarDecoration
   Ban = luna.models.moderation.Ban
   BanPayload = luna.models.moderation.BanPayload
   BulkBanPayload = luna.models.moderation.BulkBanPayload
@@ -1727,6 +1728,7 @@ luna.models
   Checkbox = luna.models.components.Checkbox
   CheckboxGroup = luna.models.components.CheckboxGroup
   ChoiceOption = luna.models.components.ChoiceOption
+  Collectibles = luna.models.user.Collectibles
   CommandPermission = luna.models.command.CommandPermission
   CommandPermissionsPayload = luna.models.command.CommandPermissionsPayload
   Component = luna.models.components.Component
@@ -1809,6 +1811,7 @@ luna.models
   MessageSearch = luna.models.message.MessageSearch
   ModalPayload = luna.models.interaction.ModalPayload
   Model = luna.models.base.Model
+  Nameplate = luna.models.user.Nameplate
   Onboarding = luna.models.guild.Onboarding
   OnboardingEditPayload = luna.models.guild.OnboardingEditPayload
   OnboardingPrompt = luna.models.guild.OnboardingPrompt
@@ -1827,6 +1830,7 @@ luna.models
   PollCreatePayload = luna.models.message.PollCreatePayload
   PollMedia = luna.models.message.PollMedia
   PollResults = luna.models.message.PollResults
+  PrimaryGuild = luna.models.user.PrimaryGuild
   PrimaryProfileData = luna.models.identity.PrimaryProfileData
   ProfileData = luna.models.identity.ProfileData
   ProfileMedia = luna.models.identity.ProfileMedia
@@ -3482,6 +3486,11 @@ luna.models.thread
     threads: field
 
 luna.models.user
+  class AvatarDecoration(*, asset: str, sku_id: int | None = None)
+    asset: field
+    sku_id: field
+  class Collectibles(*, nameplate: luna.models.user.Nameplate | None = None)
+    nameplate: field
   class Connection(*, id: str, name: str, type: str, revoked: bool = False, verified: bool = False, friend_sync: bool = False, show_activity: bool = False, two_way_link: bool = False, visibility: int = 0, integrations: list[msgspec.Raw] = <factory>)
     friend_sync: field
     id: field
@@ -3493,12 +3502,24 @@ luna.models.user
     type: field
     verified: field
     visibility: field
-  class User(*, id: int, username: str = '', global_name: str | None = None, discriminator: str = '0', avatar: str | None = None, banner: str | None = None, accent_color: int | None = None, bot: bool = False, system: bool = False, public_flags: int = 0, email: str | None = None)
+  class Nameplate(*, asset: str, label: str = '', palette: str = '', sku_id: int | None = None)
+    asset: field
+    label: field
+    palette: field
+    sku_id: field
+  class PrimaryGuild(*, identity_guild_id: int | None = None, identity_enabled: bool | None = None, tag: str | None = None, badge: str | None = None)
+    badge: field
+    identity_enabled: field
+    identity_guild_id: field
+    tag: field
+  class User(*, id: int, username: str = '', global_name: str | None = None, discriminator: str = '0', avatar: str | None = None, banner: str | None = None, accent_color: int | None = None, bot: bool = False, system: bool = False, public_flags: int = 0, avatar_decoration_data: luna.models.user.AvatarDecoration | None = None, collectibles: luna.models.user.Collectibles | None = None, primary_guild: luna.models.user.PrimaryGuild | None = None, email: str | None = None)
     accent_color: field
     avatar: field
+    avatar_decoration_data: field
     avatar_url(self, size: 'int' = 1024) -> 'str'
     banner: field
     bot: field
+    collectibles: field
     create_dm(self) -> 'Channel'
     created_at: property
     discriminator: field
@@ -3508,6 +3529,7 @@ luna.models.user
     global_name: field
     id: field
     mention: property
+    primary_guild: field
     public_flags: field
     send(self, content: 'str | None' = None, *, embed: 'Embed | None' = None, embeds: 'Sequence[Embed]' = (), components: 'Sequence[Component]' = (), files: 'Sequence[File]' = (), allowed_mentions: 'AllowedMentions | None' = None) -> 'Message'
     system: field
