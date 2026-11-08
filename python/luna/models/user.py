@@ -19,7 +19,44 @@ if TYPE_CHECKING:
     from luna.models.message import AllowedMentions, Embed, Message
     from luna.rest.route import File
 
-__all__ = ("Connection", "User", "UserEditPayload")
+__all__ = (
+    "AvatarDecoration",
+    "Collectibles",
+    "Connection",
+    "Nameplate",
+    "PrimaryGuild",
+    "User",
+    "UserEditPayload",
+)
+
+
+class AvatarDecoration(Model, kw_only=True):
+    """The frame drawn around an avatar; ``asset`` names it on the CDN."""
+
+    asset: str
+    sku_id: int | None = None
+
+
+class Nameplate(Model, kw_only=True):
+    """The backdrop behind a name in the member list; ``asset`` is a CDN folder ending in ``/``."""
+
+    asset: str
+    label: str = ""
+    palette: str = ""
+    sku_id: int | None = None
+
+
+class Collectibles(Model, kw_only=True):
+    nameplate: Nameplate | None = None
+
+
+class PrimaryGuild(Model, kw_only=True):
+    """The server tag a user shows next to their name."""
+
+    identity_guild_id: int | None = None
+    identity_enabled: bool | None = None
+    tag: str | None = None
+    badge: str | None = None
 
 
 class User(Model, kw_only=True):
@@ -33,6 +70,9 @@ class User(Model, kw_only=True):
     bot: bool = False
     system: bool = False
     public_flags: int = 0
+    avatar_decoration_data: AvatarDecoration | None = None
+    collectibles: Collectibles | None = None
+    primary_guild: PrimaryGuild | None = None
     email: str | None = None
     """Only present for an OAuth2 token with the ``email`` scope."""
 

@@ -260,3 +260,20 @@ def test_a_message_keeps_its_components_as_sent() -> None:
     assert [msgspec.json.decode(c) for c in message.components] == [
         {"type": 17, "components": [{"type": 10, "content": "Hello"}]}
     ]
+
+
+def test_a_user_keeps_their_decoration_nameplate_and_server_tag() -> None:
+    raw = (
+        b'{"id": "3", "username": "sam", "avatar_decoration_data": {"asset": "a_1", "sku_id": "9"},'
+        b' "collectibles": {"nameplate": {"asset": "nameplates/twilight/", "palette": "cobalt", "label": "x"}},'
+        b' "primary_guild": {"identity_guild_id": "7", "identity_enabled": true, "tag": "LOTI", "badge": "b1"}}'
+    )
+    user = msgspec.json.decode(raw, type=User, strict=False)
+    assert user.avatar_decoration_data
+    assert user.avatar_decoration_data.asset == "a_1"
+    assert user.collectibles
+    assert user.collectibles.nameplate
+    assert user.collectibles.nameplate.palette == "cobalt"
+    assert user.primary_guild
+    assert user.primary_guild.tag == "LOTI"
+    assert user.primary_guild.identity_guild_id == 7

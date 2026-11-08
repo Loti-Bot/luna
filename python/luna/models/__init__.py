@@ -243,7 +243,11 @@ from luna.models.thread import (
     ThreadList,
 )
 from luna.models.user import (
+    AvatarDecoration,
+    Collectibles,
     Connection,
+    Nameplate,
+    PrimaryGuild,
     User,
     UserEditPayload,
 )
@@ -291,6 +295,7 @@ __all__ = (
     "AutoModRuleCreatePayload",
     "AutoModRuleEditPayload",
     "AutoModTriggerMetadata",
+    "AvatarDecoration",
     "Ban",
     "BanPayload",
     "BulkBanPayload",
@@ -304,6 +309,7 @@ __all__ = (
     "Checkbox",
     "CheckboxGroup",
     "ChoiceOption",
+    "Collectibles",
     "CommandPermission",
     "CommandPermissionsPayload",
     "Component",
@@ -383,6 +389,7 @@ __all__ = (
     "MessageSearch",
     "ModalPayload",
     "Model",
+    "Nameplate",
     "Onboarding",
     "OnboardingEditPayload",
     "OnboardingPrompt",
@@ -401,6 +408,7 @@ __all__ = (
     "PollCreatePayload",
     "PollMedia",
     "PollResults",
+    "PrimaryGuild",
     "PrimaryProfileData",
     "ProfileData",
     "ProfileMedia",
