@@ -6,6 +6,7 @@ Discord resource; :class:`~luna.rest.HTTPClient` and :class:`~luna.rest.OAuth2Cl
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 
@@ -43,14 +44,16 @@ def query(**values: QueryValue) -> list[tuple[str, str]]:
 
 
 class Transport:
-    __slots__: tuple[str, ...] = ("_bearer", "_native")
+    __slots__: tuple[str, ...] = ("_bearer", "_failures", "_native")
 
     _native: RestClient
     _bearer: str | None
+    _failures: Counter[tuple[str, int]]
 
     def __init__(self, native: RestClient, *, bearer: str | None = None) -> None:
         self._native = native
         self._bearer = bearer
+        self._failures = Counter()
 
     @property
     def native(self) -> RestClient:
@@ -58,6 +61,14 @@ class Transport:
 
     def stats(self) -> RestStats:
         return self._native.stats()
+
+    def take_failures(self) -> Counter[tuple[str, int]]:
+        """Responses outside 2xx since the last call, by ``"METHOD /template"`` and status.
+
+        The native counters only say how many requests failed; this says which routes did.
+        """
+        taken, self._failures = self._failures, Counter()
+        return taken
 
     async def request(
         self,
@@ -97,11 +108,13 @@ class Transport:
         )
         if 200 <= response.status < 300:  # noqa: PLR2004
             return response
+        key = f"{route.method} {route.template}"
+        self._failures[key, response.status] += 1
         raise http_error(
             response.status,
             response.body,
             response.retry_after,
-            route=f"{route.method} {route.template}",
+            route=key,
             request_id=response.request_id,
         )
 

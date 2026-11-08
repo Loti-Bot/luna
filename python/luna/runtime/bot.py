@@ -1267,6 +1267,8 @@ class Bot:
         m.increment("luna_rest_server_errors_total", s.server_errors - seen.server_errors)
         m.increment("luna_rest_halted_total", s.halted - seen.halted)
         self._rest_seen = _RestCounters(s.requests, s.rate_limited, s.client_errors, s.server_errors, s.halted)
+        for (route, status), count in self._rest.take_failures().items():
+            m.increment("luna_rest_failures_total", count, {"route": route, "status": str(status)})
         for kind, value in (
             ("unauthorized", s.invalid_unauthorized),
             ("forbidden", s.invalid_forbidden),
