@@ -249,3 +249,30 @@ def test_show_modal_sends_a_modal_and_modal_values_read_the_submission() -> None
     }
     submitted = msgspec.json.decode(msgspec.json.encode(body), type=Interaction, strict=False)
     assert submitted.modal_values() == {"title": "hello", "body": "", "kind": ["embed"]}
+
+
+def test_modal_values_read_checkboxes_radio_groups_and_checkbox_groups() -> None:
+    body = {
+        "id": "1",
+        "application_id": "2",
+        "type": 5,
+        "token": "tok",
+        "data": {
+            "custom_id": "settings",
+            "components": [
+                {"type": 18, "component": {"type": 23, "custom_id": "on", "value": True}},
+                {"type": 18, "component": {"type": 23, "custom_id": "off", "value": False}},
+                {"type": 18, "component": {"type": 21, "custom_id": "mode", "value": "button"}},
+                {"type": 18, "component": {"type": 21, "custom_id": "unpicked", "value": None}},
+                {"type": 18, "component": {"type": 22, "custom_id": "parts", "values": ["a", "c"]}},
+            ],
+        },
+    }
+    submitted = msgspec.json.decode(msgspec.json.encode(body), type=Interaction, strict=False)
+    assert submitted.modal_values() == {
+        "on": "true",
+        "off": "false",
+        "mode": "button",
+        "unpicked": [],
+        "parts": ["a", "c"],
+    }
