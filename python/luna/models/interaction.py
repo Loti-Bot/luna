@@ -65,8 +65,8 @@ class SubmittedComponent(Model, kw_only=True):
     type: int
     id: int | None = None
     custom_id: str | None = None
-    value: str | None = None
-    """What was typed into a text input."""
+    value: str | bool | None = None
+    """What was typed into a text input, or picked in a radio group; ``True`` or ``False`` for a checkbox."""
     values: list[str] = msgspec.field(default_factory=list[str])
     """What was picked in a select."""
     component: SubmittedComponent | None = None
@@ -114,6 +114,13 @@ class InteractionData(Model, kw_only=True):
     values: list[str] = msgspec.field(default_factory=list[str])
     components: list[SubmittedComponent] = msgspec.field(default_factory=list[SubmittedComponent])
     """A submitted modal's inputs; :meth:`Interaction.modal_values` reads them by ``custom_id``."""
+
+
+def submitted_value(field: SubmittedComponent) -> str | list[str]:
+    """A checkbox as ``"true"`` or ``"false"``, a text input or radio group as its text, a select as its picks."""
+    if isinstance(field.value, bool):
+        return "true" if field.value else "false"
+    return field.value if field.value is not None else list(field.values)
 
 
 class Interaction(Model, kw_only=True):
@@ -228,7 +235,7 @@ class Interaction(Model, kw_only=True):
         for top in self.data.components:
             for field in top.inputs():
                 if field.custom_id is not None:
-                    found[field.custom_id] = field.value if field.value is not None else list(field.values)
+                    found[field.custom_id] = submitted_value(field)
         return found
 
     async def defer(self, *, ephemeral: bool = False) -> None:
