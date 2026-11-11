@@ -686,11 +686,12 @@ luna.commands.core
     completes(self, p: 'Parameter') -> 'bool'
     error(self, handler: 'ErrorHandler') -> 'ErrorHandler'
     invoke(self, ctx: 'AnyContext', args: 'Sequence[object]', kwargs: 'dict[str, object]') -> 'None'
+    lineage(self) -> 'list[Command]'
     parameters: property
     parse_options(self, ctx: 'AnyContext', options: 'Sequence[InteractionOption]', resolved: 'Resolved | None') -> 'tuple[list[object], dict[str, object]]'
     parse_text(self, ctx: 'AnyContext', view: 'StringView') -> 'tuple[list[object], dict[str, object]]'
     qualified_name: property
-    run_checks(self, ctx: 'AnyContext') -> 'None'
+    run_checks(self, ctx: 'AnyContext', *, cooldown: 'bool' = True) -> 'None'
     slash_description: property
   class ContextMenu(callback: 'Callback', *, type: 'int', name: 'str', guild_ids: 'Sequence[int] | None' = None, nsfw: 'bool' = False, default_member_permissions: 'Permissions | None' = None, guild_only: 'bool' = False) -> 'None'
     MESSAGE: int
@@ -701,12 +702,13 @@ luna.commands.core
     completes(self, p: 'Parameter') -> 'bool'
     error(self, handler: 'ErrorHandler') -> 'ErrorHandler'
     invoke(self, ctx: 'AnyContext', args: 'Sequence[object]', kwargs: 'dict[str, object]') -> 'None'
+    lineage(self) -> 'list[Command]'
     parameters: property
     parse_options(self, ctx: 'AnyContext', options: 'Sequence[InteractionOption]', resolved: 'Resolved | None') -> 'tuple[list[object], dict[str, object]]'
     parse_target(self, data: 'InteractionData') -> 'tuple[list[object], dict[str, object]]'
     parse_text(self, ctx: 'AnyContext', view: 'StringView') -> 'tuple[list[object], dict[str, object]]'
     qualified_name: property
-    run_checks(self, ctx: 'AnyContext') -> 'None'
+    run_checks(self, ctx: 'AnyContext', *, cooldown: 'bool' = True) -> 'None'
     slash_description: property
   class Cooldown(rate: 'int', per: 'float', bucket: 'BucketType' = <BucketType.USER: 'user'>, max_buckets: 'int' = 10000, _windows: 'OrderedDict[tuple[int, int], list[float]]' = <factory>) -> None
     bucket: field
@@ -714,7 +716,7 @@ luna.commands.core
     max_buckets: field
     per: field
     rate: field
-  class Group(callback: 'Callback', *, name: 'str | None' = None, description: 'str' = '', aliases: 'Sequence[str]' = (), prefix: 'bool' = True, slash: 'bool' = False, guild_ids: 'Sequence[int] | None' = None, default_member_permissions: 'Permissions | None' = None, guild_only: 'bool' = False, invoke_without_command: 'bool' = False) -> 'None'
+  class Group(callback: 'Callback', *, name: 'str | None' = None, description: 'str' = '', aliases: 'Sequence[str]' = (), prefix: 'bool' = True, slash: 'bool' = False, guild_ids: 'Sequence[int] | None' = None, default_member_permissions: 'Permissions | None' = None, guild_only: 'bool' = False, invoke_without_command: 'bool' = False, checks_cover_subcommands: 'bool' = False) -> 'None'
     add(self, cmd: 'Command') -> 'Command'
     autocomplete(self, param: 'str') -> 'Callable[[Completer], Completer]'
     bind(self, instance: 'object') -> 'Self'
@@ -724,22 +726,23 @@ luna.commands.core
     error(self, handler: 'ErrorHandler') -> 'ErrorHandler'
     group(self, name: 'str | None' = None, *, description: 'str' = '', invoke_without_command: 'bool' = False) -> 'Callable[[Callback], Group]'
     invoke(self, ctx: 'AnyContext', args: 'Sequence[object]', kwargs: 'dict[str, object]') -> 'None'
+    lineage(self) -> 'list[Command]'
     parameters: property
     parse_options(self, ctx: 'AnyContext', options: 'Sequence[InteractionOption]', resolved: 'Resolved | None') -> 'tuple[list[object], dict[str, object]]'
     parse_text(self, ctx: 'AnyContext', view: 'StringView') -> 'tuple[list[object], dict[str, object]]'
     qualified_name: property
-    run_checks(self, ctx: 'AnyContext') -> 'None'
+    run_checks(self, ctx: 'AnyContext', *, cooldown: 'bool' = True) -> 'None'
     slash_description: property
     unique_children(self) -> 'list[Command]'
   def bot_has_permissions(permissions: 'Permissions') -> 'Callable[[C], C]'
   def check(predicate: 'Check') -> 'Callable[[C], C]'
   def command(name: 'str | None' = None, *, description: 'str' = '', aliases: 'Sequence[str]' = (), guild_ids: 'Sequence[int] | None' = None, hidden: 'bool' = False, guild_only: 'bool' = False) -> 'Callable[[Callback], Command]'
   def cooldown(rate: 'int', per: 'float', bucket: 'BucketType' = <BucketType.USER: 'user'>) -> 'Callable[[C], C]'
-  def group(name: 'str | None' = None, *, description: 'str' = '', aliases: 'Sequence[str]' = (), invoke_without_command: 'bool' = False, guild_ids: 'Sequence[int] | None' = None) -> 'Callable[[Callback], Group]'
+  def group(name: 'str | None' = None, *, description: 'str' = '', aliases: 'Sequence[str]' = (), invoke_without_command: 'bool' = False, guild_ids: 'Sequence[int] | None' = None, checks_cover_subcommands: 'bool' = False) -> 'Callable[[Callback], Group]'
   def guild_only() -> 'Callable[[C], C]'
   def has_permissions(permissions: 'Permissions') -> 'Callable[[C], C]'
   def hybrid_command(name: 'str | None' = None, *, description: 'str' = '', aliases: 'Sequence[str]' = (), guild_ids: 'Sequence[int] | None' = None, nsfw: 'bool' = False, default_member_permissions: 'Permissions | None' = None, guild_only: 'bool' = False) -> 'Callable[[Callback], Command]'
-  def hybrid_group(name: 'str | None' = None, *, description: 'str' = '', aliases: 'Sequence[str]' = (), invoke_without_command: 'bool' = False, guild_ids: 'Sequence[int] | None' = None, default_member_permissions: 'Permissions | None' = None, guild_only: 'bool' = False) -> 'Callable[[Callback], Group]'
+  def hybrid_group(name: 'str | None' = None, *, description: 'str' = '', aliases: 'Sequence[str]' = (), invoke_without_command: 'bool' = False, guild_ids: 'Sequence[int] | None' = None, default_member_permissions: 'Permissions | None' = None, guild_only: 'bool' = False, checks_cover_subcommands: 'bool' = False) -> 'Callable[[Callback], Group]'
   def message_command(name: 'str', *, guild_ids: 'Sequence[int] | None' = None, default_member_permissions: 'Permissions | None' = None, guild_only: 'bool' = False) -> 'Callable[[Callback], ContextMenu]'
   def slash_command(name: 'str | None' = None, *, description: 'str' = '', guild_ids: 'Sequence[int] | None' = None, nsfw: 'bool' = False, default_member_permissions: 'Permissions | None' = None, guild_only: 'bool' = False) -> 'Callable[[Callback], Command]'
   def user_command(name: 'str', *, guild_ids: 'Sequence[int] | None' = None, default_member_permissions: 'Permissions | None' = None, guild_only: 'bool' = False) -> 'Callable[[Callback], ContextMenu]'
@@ -2788,7 +2791,7 @@ luna.models.interaction
     messages: field
     roles: field
     users: field
-  class SubmittedComponent(*, type: int, id: int | None = None, custom_id: str | None = None, value: str | None = None, values: list[str] = <factory>, component: luna.models.interaction.SubmittedComponent | None = None, components: list[luna.models.interaction.SubmittedComponent] = <factory>)
+  class SubmittedComponent(*, type: int, id: int | None = None, custom_id: str | None = None, value: str | bool | None = None, values: list[str] = <factory>, component: luna.models.interaction.SubmittedComponent | None = None, components: list[luna.models.interaction.SubmittedComponent] = <factory>)
     component: field
     components: field
     custom_id: field
