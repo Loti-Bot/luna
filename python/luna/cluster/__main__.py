@@ -31,6 +31,7 @@ import logging
 import os
 import signal
 import ssl
+import stat
 import sys
 import threading
 from collections.abc import Callable
@@ -131,6 +132,12 @@ def _open_control(path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         # Only the supervisor's user may send it commands.
         _ = mkfifo(path, 0o600)
+    # Whatever is there is about to be read as operator commands. It has to be a pipe this user
+    # owns and nobody else can write: a file or a pipe somebody else left would be theirs to fill.
+    found = os.lstat(path)
+    if not stat.S_ISFIFO(found.st_mode) or found.st_uid != os.geteuid() or found.st_mode & 0o077:
+        msg = f"{path} must be a FIFO owned by this user with mode 0600; remove it and start again"
+        raise SystemExit(msg)
 
 
 async def _supervisor(args: _Args, command: list[str], client: RestClient | None) -> Supervisor:
