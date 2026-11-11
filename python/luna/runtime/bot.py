@@ -1126,7 +1126,8 @@ class Bot:
             return
         try:
             # Suggestions can show what the command itself would: someone who may not run it gets none.
-            await self._run_global_checks(ctx)
+            # Only the command's own checks are asked. Global checks see every command that runs
+            # (they keep usage records), and typing in an option runs nothing.
             await cmd.run_checks(ctx, cooldown=False)
             choices = await cmd.complete(ctx, focused.name, str(focused.value or ""))
         except CommandError:
