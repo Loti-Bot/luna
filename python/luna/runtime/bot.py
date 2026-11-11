@@ -1125,7 +1125,12 @@ class Bot:
         if focused is None:
             return
         try:
+            # Suggestions can show what the command itself would: someone who may not run it gets none.
+            await self._run_global_checks(ctx)
+            await cmd.run_checks(ctx, cooldown=False)
             choices = await cmd.complete(ctx, focused.name, str(focused.value or ""))
+        except CommandError:
+            choices = ()
         except Exception:  # noqa: BLE001 - a broken completer offers nothing rather than an error
             _log.exception("autocomplete for %s %s raised", cmd.qualified_name, focused.name)
             choices = ()

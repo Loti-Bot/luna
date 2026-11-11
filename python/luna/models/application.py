@@ -88,10 +88,17 @@ class Application(Model, kw_only=True):
 
     @property
     def owner_ids(self) -> frozenset[int]:
-        """The app's owner, or every accepted member of the team that owns it."""
+        """The app's owner, or the accepted members of the team that owns it who can act on the app.
+
+        Read-only team members are left out: Discord lets them look at the app, not run it.
+        """
         if self.team is None:
             return frozenset({self.owner.id}) if self.owner is not None else frozenset()
-        ids = {member.user.id for member in self.team.members if member.membership_state == _ACCEPTED}
+        ids = {
+            member.user.id
+            for member in self.team.members
+            if member.membership_state == _ACCEPTED and member.role != "read_only"
+        }
         if self.team.owner_user_id is not None:
             ids.add(self.team.owner_user_id)
         return frozenset(ids)
