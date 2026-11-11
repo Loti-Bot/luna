@@ -457,3 +457,81 @@ def test_cog_completers_reach_the_cog_and_flag_the_option() -> None:
         assert await buy.complete(ctx, "amount", "1") == ()
 
     asyncio.run(main())
+
+
+def test_a_groups_checks_cover_its_subcommands_when_asked() -> None:
+    @has_permissions(Permissions.MANAGE_GUILD)
+    @group(checks_cover_subcommands=True)
+    async def admin(_ctx: Context[FakeBot]) -> None: ...
+
+    @admin.command()
+    async def purge(_ctx: Context[FakeBot]) -> None: ...
+
+    @has_permissions(Permissions.MANAGE_GUILD)
+    @group()
+    async def giveaways(_ctx: Context[FakeBot]) -> None: ...
+
+    @giveaways.command(name="list")
+    async def listing(_ctx: Context[FakeBot]) -> None: ...
+
+    @group()
+    async def server(_ctx: Context[FakeBot]) -> None: ...
+
+    server.guild_only = True
+
+    @server.command()
+    async def info(_ctx: Context[FakeBot]) -> None: ...
+
+    def context(command: object, guild_id: int | None) -> Context[FakeBot]:
+        msg = message("x")
+        return Context(
+            FakeBot(),
+            command,  # pyright: ignore[reportArgumentType]
+            kind="prefix",
+            author=AUTHOR,
+            member=None,
+            guild_id=guild_id,
+            channel_id=msg.channel_id,
+            message=msg,
+            prefix="!",
+            invoked_with="x",
+        )
+
+    async def main() -> None:
+        assert [c.name for c in purge.lineage()] == ["admin", "purge"]
+        with pytest.raises(MissingPermissions):
+            await purge.run_checks(context(purge, message("x").guild_id))
+        # Without the switch a group's checks stay its own, so it can hold commands open to all.
+        await listing.run_checks(context(listing, message("x").guild_id))
+        with pytest.raises(NoPrivateMessage):
+            await info.run_checks(context(info, None))
+
+    asyncio.run(main())
+
+
+def test_asking_whether_a_command_may_run_spends_no_cooldown() -> None:
+    @cooldown(1, 60, BucketType.USER)
+    @hybrid_command()
+    async def once(_ctx: Context[FakeBot]) -> None: ...
+
+    async def main() -> None:
+        msg = message("once")
+        ctx: Context[FakeBot] = Context(
+            FakeBot(),
+            once,
+            kind="prefix",
+            author=AUTHOR,
+            member=None,
+            guild_id=msg.guild_id,
+            channel_id=msg.channel_id,
+            message=msg,
+            prefix="!",
+            invoked_with="once",
+        )
+        await once.run_checks(ctx, cooldown=False)
+        await once.run_checks(ctx, cooldown=False)
+        await once.run_checks(ctx)
+        with pytest.raises(CommandOnCooldown):
+            await once.run_checks(ctx)
+
+    asyncio.run(main())
