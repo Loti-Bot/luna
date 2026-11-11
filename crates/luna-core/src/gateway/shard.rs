@@ -398,13 +398,22 @@ fn gateway_url(base: &str, compression: Compression) -> Result<String, String> {
     Ok(format!("{}/?v={API_VERSION}&encoding=json{compress}", base.trim_end_matches('/')))
 }
 
+/// Whether a stored session may be resumed at `resume`. RESUME carries the bot token, and the
+/// stored session comes from Redis or a snapshot, which other processes on the machine may be
+/// able to write. So the address has to be Discord's over TLS, or the very host this shard was
+/// told to use as its gateway (a proxy, or a local test server). A local address is not accepted
+/// on its own: that is exactly where another process would listen for the token.
 fn resume_host_allowed(resume: &str, gateway: &str) -> bool {
-    let host = |raw: &str| url::Url::parse(raw).ok().and_then(|u| u.host_str().map(str::to_ascii_lowercase));
-    let Some(resume) = host(resume) else { return false };
-    resume == "discord.gg"
-        || resume.ends_with(".discord.gg")
-        || matches!(resume.as_str(), "localhost" | "127.0.0.1" | "[::1]")
-        || host(gateway).is_some_and(|g| g == resume)
+    let parsed = |raw: &str| url::Url::parse(raw).ok();
+    let host = |url: &url::Url| url.host_str().map(str::to_ascii_lowercase);
+    let Some(resume) = parsed(resume) else { return false };
+    let Some(resume_host) = host(&resume) else { return false };
+    let discord = resume_host == "discord.gg" || resume_host.ends_with(".discord.gg");
+    if discord {
+        return resume.scheme() == "wss";
+    }
+    parsed(gateway)
+        .is_some_and(|gateway| host(&gateway).is_some_and(|g| g == resume_host) && gateway.scheme() == resume.scheme())
 }
 
 struct Conn<'a> {
@@ -817,8 +826,14 @@ mod tests {
     fn resume_urls_must_point_at_discord() {
         let gateway = "wss://gateway.discord.gg";
         assert!(resume_host_allowed("wss://gateway-us-east1-b.discord.gg", gateway));
-        assert!(resume_host_allowed("ws://127.0.0.1:9000", gateway));
         assert!(resume_host_allowed("wss://proxy.internal", "wss://proxy.internal"));
+        assert!(resume_host_allowed("ws://127.0.0.1:9000", "ws://127.0.0.1:9000"));
+        // A local listener is where another process on the machine would wait for the token.
+        assert!(!resume_host_allowed("ws://127.0.0.1:9000", gateway));
+        assert!(!resume_host_allowed("ws://localhost:9000", gateway));
+        assert!(resume_host_allowed("ws://127.0.0.1:9001", "ws://127.0.0.1:9000"));
+        assert!(!resume_host_allowed("ws://proxy.internal", "wss://proxy.internal"));
+        assert!(!resume_host_allowed("ws://gateway.discord.gg", gateway));
         assert!(!resume_host_allowed("wss://evil.example", gateway));
         assert!(!resume_host_allowed("wss://discord.gg.evil.example", gateway));
         assert!(!resume_host_allowed("wss://evildiscord.gg", gateway));
