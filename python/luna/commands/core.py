@@ -260,20 +260,38 @@ class Command:
         bound.checks = list(self.checks)
         return bound
 
-    async def run_checks(self, ctx: AnyContext) -> None:
-        if self.guild_only and ctx.guild_id is None:
+    def lineage(self) -> list[Command]:
+        """The groups this command sits in, outermost first, then the command itself."""
+        chain: list[Command] = [self]
+        while chain[0].parent is not None:
+            chain.insert(0, chain[0].parent)
+        return chain
+
+    async def run_checks(self, ctx: AnyContext, *, cooldown: bool = True) -> None:
+        """Raises unless ``ctx`` may run this command.
+
+        A group's ``guild_only`` covers everything inside it, as it already does for its slash
+        commands. A group's checks guard only the group itself unless it was made with
+        ``checks_cover_subcommands=True``; then a check on ``admin`` also guards ``admin purge``.
+        ``cooldown=False`` asks the question without spending a use, for callers that only want to
+        know (autocomplete).
+        """
+        lineage = self.lineage()
+        if ctx.guild_id is None and any(command.guild_only for command in lineage):
             raise NoPrivateMessage
+        chain = [c for c in lineage if c is self or (isinstance(c, Group) and c.checks_cover_subcommands)]
         # hasattr, not isinstance against a runtime Protocol: that check costs ~10 µs per command.
         if hasattr(self.binding, "cog_check") and not await cast("_CogCheck", self.binding).cog_check(ctx):
             msg = "the cog check failed"
             raise CheckFailure(msg)
-        for predicate in self.checks:
-            outcome = predicate(ctx)
-            passed = await outcome if not isinstance(outcome, bool) else outcome
-            if not passed:
-                msg = f"a check for {self.qualified_name} failed"
-                raise CheckFailure(msg)
-        if self.cooldown is not None:
+        for command in chain:
+            for predicate in command.checks:
+                outcome = predicate(ctx)
+                passed = await outcome if not isinstance(outcome, bool) else outcome
+                if not passed:
+                    msg = f"a check for {command.qualified_name} failed"
+                    raise CheckFailure(msg)
+        if cooldown and self.cooldown is not None:
             retry = self.cooldown.hit(ctx)
             if retry is not None:
                 raise CommandOnCooldown(retry)
@@ -339,6 +357,9 @@ class Command:
 class Group(Command):
     children: dict[str, Command]
     invoke_without_command: bool
+    #: Whether this group's checks also guard its subcommands. Off by default: a group is often
+    #: stricter than some of what it holds (``giveaways`` to run them, ``giveaways list`` for all).
+    checks_cover_subcommands: bool
 
     def __init__(
         self,
@@ -353,6 +374,7 @@ class Group(Command):
         default_member_permissions: Permissions | None = None,
         guild_only: bool = False,
         invoke_without_command: bool = False,
+        checks_cover_subcommands: bool = False,
     ) -> None:
         super().__init__(
             callback,
@@ -367,6 +389,7 @@ class Group(Command):
         )
         self.children = {}
         self.invoke_without_command = invoke_without_command
+        self.checks_cover_subcommands = checks_cover_subcommands
 
     def add(self, cmd: Command) -> Command:
         if self.slash:
@@ -566,6 +589,7 @@ def group(
     aliases: Sequence[str] = (),
     invoke_without_command: bool = False,
     guild_ids: Sequence[int] | None = None,
+    checks_cover_subcommands: bool = False,
 ) -> Callable[[Callback], Group]:
     def decorator(fn: Callback) -> Group:
         return Group(
@@ -575,6 +599,7 @@ def group(
             aliases=aliases,
             guild_ids=guild_ids,
             invoke_without_command=invoke_without_command,
+            checks_cover_subcommands=checks_cover_subcommands,
         )
 
     return decorator
@@ -589,6 +614,7 @@ def hybrid_group(
     guild_ids: Sequence[int] | None = None,
     default_member_permissions: Permissions | None = None,
     guild_only: bool = False,
+    checks_cover_subcommands: bool = False,
 ) -> Callable[[Callback], Group]:
     """A group usable as ``!name sub`` and ``/name sub``. Discord does not run the group itself
     for slash invocations, only its subcommands."""
@@ -605,6 +631,7 @@ def hybrid_group(
             invoke_without_command=invoke_without_command,
             default_member_permissions=default_member_permissions,
             guild_only=guild_only,
+            checks_cover_subcommands=checks_cover_subcommands,
         )
 
     return decorator
