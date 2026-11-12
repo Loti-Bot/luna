@@ -13,3 +13,5 @@ dist/
 .coverage.*
 coverage.xml
 htmlcov/
+# The docs sync workflow checks Discord's docs out here; only the copy under docs/ is committed.
+/upstream/
