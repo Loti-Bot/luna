@@ -357,8 +357,8 @@ def test_a_snapshot_from_another_shard_count_leaves_nothing_behind(tmp_path: Pat
 
     async def restored(shard_count: int) -> tuple[Bot, list[SessionState]]:
         bot = Bot("token", snapshot=SnapshotConfig(path=path))
-        bot._shard_count = shard_count
-        bot._shard_ids = list(range(shard_count))
+        bot._shard_count = shard_count  # pyright: ignore[reportPrivateUsage]
+        bot._shard_ids = list(range(shard_count))  # pyright: ignore[reportPrivateUsage]
         return bot, await bot.restore_snapshot()
 
     async def main() -> None:

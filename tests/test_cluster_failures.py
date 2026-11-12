@@ -451,5 +451,5 @@ def test_rest_budget_covers_one_extra_worker_during_a_rolling_restart(lab: Lab) 
     spec = supervisor_module.ClusterSpec(cluster_id=0, shard_ids=(0, 1), shard_count=12)
     node = next(iter(sup.nodes.values()))
 
-    assert sup._env(spec, 1, node, None)["LUNA_CLUSTER_COUNT"] == "7"
-    assert sup._env(spec, 1, node, 18)["LUNA_CLUSTER_COUNT"] == "18"
+    assert sup._env(spec, 1, node, None)["LUNA_CLUSTER_COUNT"] == "7"  # pyright: ignore[reportPrivateUsage]
+    assert sup._env(spec, 1, node, 18)["LUNA_CLUSTER_COUNT"] == "18"  # pyright: ignore[reportPrivateUsage]

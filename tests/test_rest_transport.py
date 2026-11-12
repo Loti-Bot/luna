@@ -134,7 +134,7 @@ def test_failed_responses_are_counted_by_route_and_status() -> None:
             transport = Transport(RestClient("Bot token", base_url=fake.base_url, max_retries=0))
             for guild_id in (1, 2):
                 with contextlib.suppress(Exception):
-                    await transport.raw(Route.of("GET", "/guilds/{guild_id}/vanity-url", guild_id=guild_id))
+                    _ = await transport.raw(Route.of("GET", "/guilds/{guild_id}/vanity-url", guild_id=guild_id))
             return dict(transport.take_failures()), dict(transport.take_failures())
 
     first, second = asyncio.run(main())
