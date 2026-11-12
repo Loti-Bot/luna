@@ -27,7 +27,7 @@ jobs:
     name: Check tag matches Cargo version
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Compare tag, Cargo.toml and CHANGELOG.md
@@ -59,7 +59,7 @@ jobs:
           - { runner: ubuntu-24.04, target: x86_64, libc: musllinux, manylinux: musllinux_1_2 }
           - { runner: ubuntu-24.04-arm, target: aarch64, libc: musllinux, manylinux: musllinux_1_2 }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: PyO3/maturin-action@v1
@@ -70,7 +70,7 @@ jobs:
           # libopus-sys (voice) builds Opus with CMake, which the build images do not all ship.
           before-script-linux: |
             command -v cmake || dnf install -y cmake || yum install -y cmake3 || apk add --no-cache cmake
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         if: matrix.libc == 'manylinux'
         with:
           python-version: ${{ env.PYTHON_VERSION }}
@@ -87,7 +87,7 @@ jobs:
         run: |
           docker run --rm -v "$PWD/dist:/dist:ro" -e SMOKE_TEST python:${{ env.PYTHON_VERSION }}-alpine \
             sh -c 'pip install --root-user-action=ignore /dist/*.whl && cd /tmp && python -c "$SMOKE_TEST"'
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: wheel-${{ matrix.libc }}-${{ matrix.target }}
           path: dist/*.whl
@@ -106,10 +106,10 @@ jobs:
           - { runner: macos-15-intel, target: x86_64 }
           - { runner: macos-15, target: aarch64 }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ env.PYTHON_VERSION }}
       - uses: PyO3/maturin-action@v1
@@ -124,7 +124,7 @@ jobs:
           python -m venv "$RUNNER_TEMP/smoke"
           "$RUNNER_TEMP/smoke/bin/pip" install dist/*.whl
           cd "$RUNNER_TEMP" && "$RUNNER_TEMP/smoke/bin/python" -c "$SMOKE_TEST"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: wheel-macos-${{ matrix.target }}
           path: dist/*.whl
@@ -135,10 +135,10 @@ jobs:
     needs: version
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ env.PYTHON_VERSION }}
           architecture: x64
@@ -152,7 +152,7 @@ jobs:
           python -m venv "$RUNNER_TEMP/smoke"
           "$RUNNER_TEMP/smoke/Scripts/pip" install dist/*.whl
           cd "$RUNNER_TEMP" && "$RUNNER_TEMP/smoke/Scripts/python" -c "$SMOKE_TEST"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: wheel-windows-x64
           path: dist/*.whl
@@ -163,14 +163,14 @@ jobs:
     needs: version
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: PyO3/maturin-action@v1
         with:
           command: sdist
           args: --out dist
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ env.PYTHON_VERSION }}
       # Building from the sdist proves it carries every workspace crate and Cargo.lock.
@@ -180,7 +180,7 @@ jobs:
           python -m venv "$RUNNER_TEMP/smoke"
           "$RUNNER_TEMP/smoke/bin/pip" install dist/*.tar.gz
           cd "$RUNNER_TEMP" && "$RUNNER_TEMP/smoke/bin/python" -c "$SMOKE_TEST"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: sdist
           path: dist/*.tar.gz
@@ -199,7 +199,7 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
