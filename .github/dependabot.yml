@@ -15,6 +15,11 @@ updates:
         update-types: [minor, patch]
       cargo-major:
         update-types: [major]
+    ignore:
+      # Listed only to switch on codecs in the symphonia that songbird decodes with (0.5). A newer
+      # major would be a second copy, and songbird would lose mp3 and aac without any build error.
+      - dependency-name: symphonia
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: uv
     directory: "/"

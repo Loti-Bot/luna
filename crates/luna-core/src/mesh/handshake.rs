@@ -6,8 +6,8 @@
 //! MACs cover both nonces and both ids, so neither proof can be replayed on another link or
 //! reflected back in the other role. This authenticates peers; TLS (optional) encrypts.
 
-use hmac::{Hmac, Mac};
-use rand::RngCore;
+use hmac::{Hmac, KeyInit, Mac};
+use rand::Rng;
 use sha2::Sha256;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
