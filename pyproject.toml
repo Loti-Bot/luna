@@ -34,7 +34,7 @@ luna = "luna.testing.pytest_plugin"
 
 [dependency-groups]
 # opentelemetry-sdk is here so the otel sink is type checked and tested; users opt in via the extra.
-dev = ["basedpyright>=1.31", "opentelemetry-sdk>=1.27", "pytest>=8.4", "pytest-cov>=6", "ruff>=0.13"]
+dev = ["basedpyright>=1.31", "opentelemetry-sdk>=1.27", "pytest>=8.4", "pytest-cov>=6", "ruff>=0.17.4"]
 
 [tool.maturin]
 manifest-path = "crates/luna-native/Cargo.toml"
