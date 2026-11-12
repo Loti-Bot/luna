@@ -41,6 +41,9 @@ impl Gateway {
 
     async fn accept(&self) -> Peer {
         let (stream, _) = self.listener.accept().await.unwrap();
+        // With Nagle on, a second small frame waits in the kernel for a delayed acknowledgement
+        // while the paused clock runs on to the next timer.
+        stream.set_nodelay(true).unwrap();
         Peer { ws: tokio_tungstenite::accept_async(stream).await.unwrap() }
     }
 }
