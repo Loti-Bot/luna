@@ -501,19 +501,24 @@ async fn handshake(
     let ws_config = WebSocketConfig::default()
         .max_message_size(Some(cfg.max_message_size))
         .max_frame_size(Some(cfg.max_message_size));
-    let mut ws =
-        match timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async_with_config(url, Some(ws_config), false)).await
-        {
-            Ok(Ok((ws, _))) => ws,
-            Ok(Err(e)) => {
-                tracing::warn!(shard = id, error = %e, "gateway connect failed");
-                return None;
-            }
-            Err(_) => {
-                tracing::warn!(shard = id, "gateway connect timed out");
-                return None;
-            }
-        };
+    // Nagle is off: a heartbeat or command written just after another frame would otherwise wait
+    // for the gateway's delayed acknowledgement of the first.
+    let mut ws = match timeout(
+        CONNECT_TIMEOUT,
+        tokio_tungstenite::connect_async_with_config(url, Some(ws_config), true),
+    )
+    .await
+    {
+        Ok(Ok((ws, _))) => ws,
+        Ok(Err(e)) => {
+            tracing::warn!(shard = id, error = %e, "gateway connect failed");
+            return None;
+        }
+        Err(_) => {
+            tracing::warn!(shard = id, "gateway connect timed out");
+            return None;
+        }
+    };
     match timeout(CONNECT_TIMEOUT, read_hello(&mut ws, inflater)).await {
         Ok(Ok(interval)) => Some((ws, interval)),
         Ok(Err(e)) => {
