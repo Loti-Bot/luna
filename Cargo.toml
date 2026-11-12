@@ -13,26 +13,26 @@ rust-version = "1.94"
 
 [workspace.dependencies]
 async-trait = "0.1"
-base64 = "0.22"
+base64 = "0.23"
 bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
-compact_str = { version = "0.9", features = ["serde"] }
+compact_str = { version = "0.10", features = ["serde"] }
 crc32fast = "1.5"
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 foldhash = "0.2"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
-hmac = "0.12"
+hmac = "0.13"
 parking_lot = "0.12"
 postcard = { version = "1.1", default-features = false, features = ["use-std"] }
 proptest = "1.7"
-rand = "0.9"
+rand = "0.10"
 redis = { version = "1.8", default-features = false, features = ["tokio-rustls-comp", "tls-rustls-webpki-roots", "connection-manager", "script"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "multipart", "http2", "query"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 scylla = { version = "1.9", features = ["chrono-04", "rustls-023"] }
-sha2 = "0.10"
+sha2 = "0.11"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "chrono", "uuid", "json"] }
 songbird = { version = "0.6.1", default-features = false, features = ["driver", "rustls", "tungstenite"] }
 symphonia = { version = "0.5", features = ["mp3", "aac", "isomp4"] }
@@ -44,7 +44,7 @@ tracing = "0.1"
 url = "2.5"
 uuid = "1"
 webpki-roots = "1"
-zstd = { version = "0.13", default-features = false }
+zstd = { version = "0.14", default-features = false }
 
 [profile.release]
 lto = "fat"
