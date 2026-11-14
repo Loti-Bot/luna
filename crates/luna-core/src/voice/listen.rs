@@ -51,12 +51,31 @@ struct Stream {
     heard: Instant,
 }
 
+/// What became of the packets since the last report: counts only, never audio.
+#[derive(Default)]
+struct Tally {
+    packets: u64,
+    /// From a stream Discord has not named a member for yet.
+    unnamed: u64,
+    /// From a member nobody vouched for.
+    not_allowed: u64,
+    silence: u64,
+    out_of_order: u64,
+    undecodable: u64,
+    decoded: u64,
+}
+
+/// How often a listener says what it is receiving.
+const REPORT_EVERY: Duration = Duration::from_secs(30);
+
 /// Who may be heard and what they have said so far.
 #[derive(Default)]
 pub(crate) struct Segmenter {
     allowed: HashSet<u64>,
     speakers: HashMap<u32, u64>,
     streams: HashMap<u32, Stream>,
+    tally: Tally,
+    reported: Option<Instant>,
 }
 
 impl Segmenter {
@@ -77,8 +96,17 @@ impl Segmenter {
     /// Takes one Opus frame. Returns an utterance only when the speaker has gone on for
     /// [`LONGEST`] without a pause.
     pub(crate) fn packet(&mut self, ssrc: u32, sequence: u16, opus: &[u8], now: Instant) -> Option<Utterance> {
-        let user_id = *self.speakers.get(&ssrc)?;
-        if !self.allowed.contains(&user_id) || opus.len() <= SILENCE {
+        self.tally.packets += 1;
+        let Some(&user_id) = self.speakers.get(&ssrc) else {
+            self.tally.unnamed += 1;
+            return None;
+        };
+        if !self.allowed.contains(&user_id) {
+            self.tally.not_allowed += 1;
+            return None;
+        }
+        if opus.len() <= SILENCE {
+            self.tally.silence += 1;
             return None;
         }
 
@@ -87,6 +115,7 @@ impl Segmenter {
                 let stream = entry.into_mut();
                 // A packet that arrives after a later one would be decoded out of place.
                 if sequence.wrapping_sub(stream.sequence).cast_signed() <= 0 {
+                    self.tally.out_of_order += 1;
                     return None;
                 }
                 stream
@@ -100,12 +129,40 @@ impl Segmenter {
         stream.heard = now;
 
         let mut frame = [0i16; FRAME];
-        let samples = stream.decoder.decode(opus, &mut frame, false).ok()?;
+        let Ok(samples) = stream.decoder.decode(opus, &mut frame, false) else {
+            self.tally.undecodable += 1;
+            return None;
+        };
+        self.tally.decoded += 1;
         stream.pcm.extend_from_slice(&frame[..samples]);
         if stream.pcm.len() < LONGEST {
             return None;
         }
         Some(Utterance { user_id, pcm: std::mem::take(&mut stream.pcm) })
+    }
+
+    /// One line on what arrived since the last one, at most every [`REPORT_EVERY`] and only when
+    /// something did. A listener that hears nobody says why here: no packets at all, packets
+    /// from streams without a name, or audio that would not decode.
+    pub(crate) fn report(&mut self, now: Instant) -> Option<String> {
+        if self.tally.packets == 0 || self.reported.is_some_and(|at| now.duration_since(at) < REPORT_EVERY) {
+            return None;
+        }
+        self.reported = Some(now);
+        let tally = std::mem::take(&mut self.tally);
+        Some(format!(
+            "voice packets: {} received, {} decoded, {} from unnamed streams, {} from members not allowed, \
+             {} silence, {} out of order, {} undecodable; {} streams named, {} members allowed",
+            tally.packets,
+            tally.decoded,
+            tally.unnamed,
+            tally.not_allowed,
+            tally.silence,
+            tally.out_of_order,
+            tally.undecodable,
+            self.speakers.len(),
+            self.allowed.len(),
+        ))
     }
 
     /// The utterances of everyone who has paused.
@@ -184,6 +241,7 @@ impl EventHandler for Ear {
             EventContext::SpeakingStateUpdate(speaking) => {
                 if let Some(user) = speaking.user_id {
                     self.segmenter.lock().identify(speaking.ssrc, user.0);
+                    tracing::info!(ssrc = speaking.ssrc, user = user.0, "voice stream named");
                 }
             }
             EventContext::ClientDisconnect(gone) => self.segmenter.lock().forget(gone.user_id.0),
@@ -191,8 +249,14 @@ impl EventHandler for Ear {
                 let rtp = data.rtp();
                 let body = rtp.payload();
                 let opus = body.get(data.payload_offset..body.len().saturating_sub(data.payload_end_pad))?;
-                let utterance =
-                    self.segmenter.lock().packet(rtp.get_ssrc(), rtp.get_sequence().into(), opus, Instant::now());
+                let now = Instant::now();
+                let (utterance, report) = {
+                    let mut segmenter = self.segmenter.lock();
+                    (segmenter.packet(rtp.get_ssrc(), rtp.get_sequence().into(), opus, now), segmenter.report(now))
+                };
+                if let Some(line) = report {
+                    tracing::info!("{line}");
+                }
                 if let Some(utterance) = utterance {
                     let _ = self.out.try_send(utterance);
                 }
