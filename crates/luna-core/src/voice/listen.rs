@@ -63,6 +63,8 @@ struct Tally {
     out_of_order: u64,
     undecodable: u64,
     decoded: u64,
+    /// Per unnamed stream: packets, bytes of audio and the RTP payload type last seen.
+    strangers: HashMap<u32, (u64, u64, u8)>,
 }
 
 /// How often a listener says what it is receiving.
@@ -96,9 +98,23 @@ impl Segmenter {
     /// Takes one Opus frame. Returns an utterance only when the speaker has gone on for
     /// [`LONGEST`] without a pause.
     pub(crate) fn packet(&mut self, ssrc: u32, sequence: u16, opus: &[u8], now: Instant) -> Option<Utterance> {
+        self.packet_of(ssrc, sequence, 0, opus, now)
+    }
+
+    /// [`Segmenter::packet`] with the RTP payload type, which is only kept for the report.
+    pub(crate) fn packet_of(
+        &mut self,
+        ssrc: u32,
+        sequence: u16,
+        payload_type: u8,
+        opus: &[u8],
+        now: Instant,
+    ) -> Option<Utterance> {
         self.tally.packets += 1;
         let Some(&user_id) = self.speakers.get(&ssrc) else {
             self.tally.unnamed += 1;
+            let seen = self.tally.strangers.entry(ssrc).or_default();
+            *seen = (seen.0 + 1, seen.1 + opus.len() as u64, payload_type);
             return None;
         };
         if !self.allowed.contains(&user_id) {
@@ -150,9 +166,18 @@ impl Segmenter {
         }
         self.reported = Some(now);
         let tally = std::mem::take(&mut self.tally);
+        let strangers: Vec<String> = tally
+            .strangers
+            .iter()
+            .map(|(ssrc, (count, bytes, kind))| {
+                format!("ssrc {ssrc}: {count} packets, type {kind}, {} bytes each", bytes / count)
+            })
+            .collect();
+        let named: Vec<String> = self.speakers.iter().map(|(ssrc, user)| format!("{ssrc}={user}")).collect();
         Some(format!(
             "voice packets: {} received, {} decoded, {} from unnamed streams, {} from members not allowed, \
-             {} silence, {} out of order, {} undecodable; {} streams named, {} members allowed",
+             {} silence, {} out of order, {} undecodable; {} streams named, {} members allowed; \
+             unnamed [{}]; named [{}]",
             tally.packets,
             tally.decoded,
             tally.unnamed,
@@ -162,6 +187,8 @@ impl Segmenter {
             tally.undecodable,
             self.speakers.len(),
             self.allowed.len(),
+            strangers.join("; "),
+            named.join(", "),
         ))
     }
 
@@ -284,7 +311,16 @@ impl EventHandler for Ear {
                 let now = Instant::now();
                 let (utterance, report) = {
                     let mut segmenter = self.segmenter.lock();
-                    (segmenter.packet(rtp.get_ssrc(), rtp.get_sequence().into(), opus, now), segmenter.report(now))
+                    (
+                        segmenter.packet_of(
+                            rtp.get_ssrc(),
+                            rtp.get_sequence().into(),
+                            rtp.packet().get(1).map_or(0, |byte| byte & 0x7f),
+                            opus,
+                            now,
+                        ),
+                        segmenter.report(now),
+                    )
                 };
                 if let Some(line) = report {
                     tracing::info!("{line}");
