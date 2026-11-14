@@ -135,10 +135,7 @@ impl VoiceCall {
             return Arc::clone(listener);
         }
 
-        let (created, ear) = Listener::start();
-        for (ssrc, user_id) in self.names.known() {
-            created.identify(ssrc, user_id);
-        }
+        let (created, ear) = Listener::start(self.names.clone());
         let mut driver = self.driver.lock().await;
         for event in [CoreEvent::SpeakingStateUpdate, CoreEvent::ClientDisconnect, CoreEvent::RtpPacket] {
             driver.add_global_event(Event::Core(event), ear.clone());

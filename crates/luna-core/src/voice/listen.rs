@@ -91,6 +91,10 @@ impl Segmenter {
         self.speakers.insert(ssrc, user_id);
     }
 
+    pub(crate) fn knows(&self, ssrc: u32) -> bool {
+        self.speakers.contains_key(&ssrc)
+    }
+
     pub(crate) fn forget(&mut self, user_id: u64) {
         self.speakers.retain(|_, speaker| *speaker != user_id);
     }
@@ -223,7 +227,7 @@ impl std::fmt::Debug for Listener {
 
 impl Listener {
     /// Starts the task that ends utterances, and returns the handler to give the driver.
-    pub(crate) fn start() -> (Self, Ear) {
+    pub(crate) fn start(names: Names) -> (Self, Ear) {
         let segmenter = Arc::new(Mutex::new(Segmenter::default()));
         let (tx, rx) = mpsc::channel(BACKLOG);
 
@@ -239,13 +243,8 @@ impl Listener {
             }
         });
 
-        let ear = Ear { segmenter: Arc::clone(&segmenter), out: tx };
+        let ear = Ear { segmenter: Arc::clone(&segmenter), out: tx, names };
         (Self { segmenter, heard: tokio::sync::Mutex::new(rx) }, ear)
-    }
-
-    /// Names a stream that was announced before this listener existed.
-    pub(crate) fn identify(&self, ssrc: u32, user_id: u64) {
-        self.segmenter.lock().identify(ssrc, user_id);
     }
 
     /// Replaces the members who may be heard. Everyone else's audio is dropped undecoded.
@@ -265,8 +264,8 @@ impl Listener {
 pub(crate) struct Names(Arc<Mutex<HashMap<u32, u64>>>);
 
 impl Names {
-    pub(crate) fn known(&self) -> Vec<(u32, u64)> {
-        self.0.lock().iter().map(|(ssrc, user_id)| (*ssrc, *user_id)).collect()
+    pub(crate) fn of(&self, ssrc: u32) -> Option<u64> {
+        self.0.lock().get(&ssrc).copied()
     }
 }
 
@@ -291,6 +290,10 @@ impl EventHandler for Names {
 pub(crate) struct Ear {
     segmenter: Arc<Mutex<Segmenter>>,
     out: mpsc::Sender<Utterance>,
+    /// The call's own record of stream names. Discord names the members already in a channel
+    /// just as the bot joins, and that can reach the call before or after this listener is
+    /// attached, so a stream nobody here has named yet is looked up there.
+    names: Names,
 }
 
 #[async_trait]
@@ -309,8 +312,15 @@ impl EventHandler for Ear {
                 let body = rtp.payload();
                 let opus = body.get(data.payload_offset..body.len().saturating_sub(data.payload_end_pad))?;
                 let now = Instant::now();
+                let ssrc = rtp.get_ssrc();
                 let (utterance, report) = {
                     let mut segmenter = self.segmenter.lock();
+                    if !segmenter.knows(ssrc)
+                        && let Some(user_id) = self.names.of(ssrc)
+                    {
+                        segmenter.identify(ssrc, user_id);
+                        tracing::info!(ssrc, user = user_id, "voice stream named from the call's record");
+                    }
                     (
                         segmenter.packet_of(
                             rtp.get_ssrc(),
