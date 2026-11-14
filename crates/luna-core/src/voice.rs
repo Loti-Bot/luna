@@ -19,6 +19,7 @@ use songbird::tracks::{PlayMode, TrackHandle};
 use songbird::{Config, ConnectionInfo, Driver};
 use tokio::sync::{Mutex, watch};
 
+use listen::Names;
 pub use listen::{Listener, SAMPLE_RATE, Utterance};
 
 #[derive(Debug, thiserror::Error)]
@@ -76,6 +77,8 @@ pub enum TrackEnd {
 pub struct VoiceCall {
     driver: Mutex<Driver>,
     listener: Mutex<Option<Arc<Listener>>>,
+    /// Which member each audio stream belongs to, kept from the moment the call exists.
+    names: Names,
 }
 
 impl Default for VoiceCall {
@@ -88,7 +91,15 @@ impl VoiceCall {
     #[must_use]
     pub fn new() -> Self {
         crate::install_crypto_provider();
-        Self { driver: Mutex::new(Driver::new(Config::default())), listener: Mutex::new(None) }
+        let names = Names::default();
+        let mut driver = Driver::new(Config::default());
+        // Discord names the streams of everyone already in a channel as the bot joins, before
+        // anyone has had the chance to start listening. A listener that only learnt names from
+        // then on never found out who those members were and dropped all they said.
+        for event in [CoreEvent::SpeakingStateUpdate, CoreEvent::ClientDisconnect] {
+            driver.add_global_event(Event::Core(event), names.clone());
+        }
+        Self { driver: Mutex::new(driver), listener: Mutex::new(None), names }
     }
 
     /// Connects, or moves the connection to a new server or channel.
@@ -125,6 +136,9 @@ impl VoiceCall {
         }
 
         let (created, ear) = Listener::start();
+        for (ssrc, user_id) in self.names.known() {
+            created.identify(ssrc, user_id);
+        }
         let mut driver = self.driver.lock().await;
         for event in [CoreEvent::SpeakingStateUpdate, CoreEvent::ClientDisconnect, CoreEvent::RtpPacket] {
             driver.add_global_event(Event::Core(event), ear.clone());

@@ -216,6 +216,11 @@ impl Listener {
         (Self { segmenter, heard: tokio::sync::Mutex::new(rx) }, ear)
     }
 
+    /// Names a stream that was announced before this listener existed.
+    pub(crate) fn identify(&self, ssrc: u32, user_id: u64) {
+        self.segmenter.lock().identify(ssrc, user_id);
+    }
+
     /// Replaces the members who may be heard. Everyone else's audio is dropped undecoded.
     pub fn allow(&self, users: impl IntoIterator<Item = u64>) {
         self.segmenter.lock().allow(users.into_iter().collect());
@@ -224,6 +229,33 @@ impl Listener {
     /// The next utterance, or `None` once the call is gone.
     pub async fn next(&self) -> Option<Utterance> {
         self.heard.lock().await.recv().await
+    }
+}
+
+/// Which member each audio stream belongs to, recorded for the whole life of a call so a
+/// listener started later knows the members who were named before it.
+#[derive(Clone, Default, Debug)]
+pub(crate) struct Names(Arc<Mutex<HashMap<u32, u64>>>);
+
+impl Names {
+    pub(crate) fn known(&self) -> Vec<(u32, u64)> {
+        self.0.lock().iter().map(|(ssrc, user_id)| (*ssrc, *user_id)).collect()
+    }
+}
+
+#[async_trait]
+impl EventHandler for Names {
+    async fn act(&self, ctx: &EventContext<'_>) -> Option<Event> {
+        match ctx {
+            EventContext::SpeakingStateUpdate(speaking) => {
+                if let Some(user) = speaking.user_id {
+                    self.0.lock().insert(speaking.ssrc, user.0);
+                }
+            }
+            EventContext::ClientDisconnect(gone) => self.0.lock().retain(|_, user_id| *user_id != gone.user_id.0),
+            _ => {}
+        }
+        None
     }
 }
 
