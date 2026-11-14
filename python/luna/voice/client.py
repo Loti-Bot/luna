@@ -4,7 +4,7 @@ from collections.abc import Awaitable
 from os import PathLike
 from typing import Protocol
 
-from luna._native import Track
+from luna._native import Track, VoiceListener
 
 __all__ = ("VoiceClient", "VoiceDriver")
 
@@ -16,6 +16,7 @@ class VoiceDriver(Protocol):
         self, *, guild_id: int, channel_id: int, user_id: int, session_id: str, endpoint: str, token: str
     ) -> Awaitable[None]: ...
     def play(self, *, path: str | PathLike[str] | None = None, data: bytes | None = None) -> Awaitable[Track]: ...
+    def listen(self) -> Awaitable[VoiceListener]: ...
     def stop(self) -> Awaitable[None]: ...
     def set_mute(self, mute: bool) -> Awaitable[None]: ...
     def leave(self) -> Awaitable[None]: ...
@@ -62,6 +63,13 @@ class VoiceClient:
         if isinstance(source, bytes):
             return await self.call.play(data=source)
         return await self.call.play(path=source)
+
+    async def listen(self) -> VoiceListener:
+        """Starts hearing the channel. ``listener.allow(user_ids)`` names who may be heard;
+        everyone else's audio is dropped undecoded, and nobody is heard until it is called.
+        ``await listener.next()`` gives ``(user_id, pcm)`` per utterance: 16-bit mono at
+        ``listener.sample_rate``. Join with ``self_deaf=False``, or Discord sends no audio."""
+        return await self.call.listen()
 
     async def stop(self) -> None:
         await self.call.stop()

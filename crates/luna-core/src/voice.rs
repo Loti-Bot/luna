@@ -6,15 +6,20 @@
 //! this bot's `session_id` and the `VOICE_SERVER_UPDATE` carrying `token` and `endpoint`,
 //! then pass all three to [`VoiceCall::connect`].
 
+mod listen;
+
 use std::num::NonZeroU64;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use async_trait::async_trait;
-use songbird::events::{Event, EventContext, EventHandler, TrackEvent};
+use songbird::events::{CoreEvent, Event, EventContext, EventHandler, TrackEvent};
 use songbird::input::{File, Input};
 use songbird::tracks::{PlayMode, TrackHandle};
 use songbird::{Config, ConnectionInfo, Driver};
 use tokio::sync::{Mutex, watch};
+
+pub use listen::{Listener, SAMPLE_RATE, Utterance};
 
 #[derive(Debug, thiserror::Error)]
 pub enum VoiceError {
@@ -70,6 +75,7 @@ pub enum TrackEnd {
 #[derive(Debug)]
 pub struct VoiceCall {
     driver: Mutex<Driver>,
+    listener: Mutex<Option<Arc<Listener>>>,
 }
 
 impl Default for VoiceCall {
@@ -82,7 +88,7 @@ impl VoiceCall {
     #[must_use]
     pub fn new() -> Self {
         crate::install_crypto_provider();
-        Self { driver: Mutex::new(Driver::new(Config::default())) }
+        Self { driver: Mutex::new(Driver::new(Config::default())), listener: Mutex::new(None) }
     }
 
     /// Connects, or moves the connection to a new server or channel.
@@ -108,6 +114,22 @@ impl VoiceCall {
         };
         let handle = self.driver.lock().await.play_only_input(input);
         Track::watch(handle)
+    }
+
+    /// Starts hearing the channel. Nobody is heard until [`Listener::allow`] names them, and
+    /// the bot must not have joined deafened. Every call returns the same listener.
+    pub async fn listen(&self) -> Arc<Listener> {
+        let mut listener = self.listener.lock().await;
+        if let Some(listener) = listener.as_ref() {
+            return Arc::clone(listener);
+        }
+
+        let (created, ear) = Listener::start();
+        let mut driver = self.driver.lock().await;
+        for event in [CoreEvent::SpeakingStateUpdate, CoreEvent::ClientDisconnect, CoreEvent::RtpPacket] {
+            driver.add_global_event(Event::Core(event), ear.clone());
+        }
+        Arc::clone(listener.insert(Arc::new(created)))
     }
 
     pub async fn stop(&self) {

@@ -1,0 +1,325 @@
+//! Hearing a voice channel: the speech of chosen members, cut into utterances.
+//!
+//! Nobody is heard until [`Listener::allow`] names them. A packet from anyone else is dropped
+//! before its audio is decoded, so only the members a caller vouches for are ever turned into
+//! sound. Nothing here writes audio anywhere; an utterance lives in memory until it is taken.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use opus2::{Channels, Decoder};
+use parking_lot::Mutex;
+use songbird::events::{Event, EventContext, EventHandler};
+use songbird::packet::Packet;
+use tokio::sync::mpsc;
+
+/// Utterances are mono at this rate, which is what speech recognisers take.
+pub const SAMPLE_RATE: u32 = 16_000;
+/// A pause this long ends an utterance.
+const PAUSE: Duration = Duration::from_millis(600);
+/// Someone who never pauses is cut here, so an utterance stays small enough to transcribe.
+const LONGEST: usize = SAMPLE_RATE as usize * 15;
+/// Anything shorter is a click or a cough.
+const SHORTEST: usize = SAMPLE_RATE as usize * 3 / 10;
+/// The longest Opus frame is 120 ms.
+const FRAME: usize = SAMPLE_RATE as usize * 120 / 1000;
+/// Discord's clients send `F8 FF FE` while a speaker trails off.
+const SILENCE: usize = 3;
+/// Utterances nobody took yet. Past this the newest are dropped rather than queued without end.
+const BACKLOG: usize = 64;
+
+/// One stretch of speech from one member: 16 kHz mono samples.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Utterance {
+    pub user_id: u64,
+    pub pcm: Vec<i16>,
+}
+
+impl std::fmt::Debug for Utterance {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Utterance").field("user_id", &self.user_id).field("samples", &self.pcm.len()).finish()
+    }
+}
+
+struct Stream {
+    user_id: u64,
+    decoder: Decoder,
+    pcm: Vec<i16>,
+    sequence: u16,
+    heard: Instant,
+}
+
+/// Who may be heard and what they have said so far.
+#[derive(Default)]
+pub(crate) struct Segmenter {
+    allowed: HashSet<u64>,
+    speakers: HashMap<u32, u64>,
+    streams: HashMap<u32, Stream>,
+}
+
+impl Segmenter {
+    /// Replaces the members who may be heard. Speech in progress from anyone left out is discarded.
+    pub(crate) fn allow(&mut self, users: HashSet<u64>) {
+        self.streams.retain(|_, stream| users.contains(&stream.user_id));
+        self.allowed = users;
+    }
+
+    pub(crate) fn identify(&mut self, ssrc: u32, user_id: u64) {
+        self.speakers.insert(ssrc, user_id);
+    }
+
+    pub(crate) fn forget(&mut self, user_id: u64) {
+        self.speakers.retain(|_, speaker| *speaker != user_id);
+    }
+
+    /// Takes one Opus frame. Returns an utterance only when the speaker has gone on for
+    /// [`LONGEST`] without a pause.
+    pub(crate) fn packet(&mut self, ssrc: u32, sequence: u16, opus: &[u8], now: Instant) -> Option<Utterance> {
+        let user_id = *self.speakers.get(&ssrc)?;
+        if !self.allowed.contains(&user_id) || opus.len() <= SILENCE {
+            return None;
+        }
+
+        let stream = match self.streams.entry(ssrc) {
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                let stream = entry.into_mut();
+                // A packet that arrives after a later one would be decoded out of place.
+                if sequence.wrapping_sub(stream.sequence).cast_signed() <= 0 {
+                    return None;
+                }
+                stream
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let decoder = Decoder::new(SAMPLE_RATE, Channels::Mono).ok()?;
+                entry.insert(Stream { user_id, decoder, pcm: Vec::new(), sequence, heard: now })
+            }
+        };
+        stream.sequence = sequence;
+        stream.heard = now;
+
+        let mut frame = [0i16; FRAME];
+        let samples = stream.decoder.decode(opus, &mut frame, false).ok()?;
+        stream.pcm.extend_from_slice(&frame[..samples]);
+        if stream.pcm.len() < LONGEST {
+            return None;
+        }
+        Some(Utterance { user_id, pcm: std::mem::take(&mut stream.pcm) })
+    }
+
+    /// The utterances of everyone who has paused.
+    pub(crate) fn sweep(&mut self, now: Instant) -> Vec<Utterance> {
+        let paused: Vec<u32> = self
+            .streams
+            .iter()
+            .filter(|(_, stream)| now.duration_since(stream.heard) >= PAUSE)
+            .map(|(ssrc, _)| *ssrc)
+            .collect();
+        paused
+            .into_iter()
+            .filter_map(|ssrc| self.streams.remove(&ssrc))
+            .filter(|stream| stream.pcm.len() >= SHORTEST)
+            .map(|stream| Utterance { user_id: stream.user_id, pcm: stream.pcm })
+            .collect()
+    }
+}
+
+/// The receiving end of a call that is being listened to.
+pub struct Listener {
+    segmenter: Arc<Mutex<Segmenter>>,
+    heard: tokio::sync::Mutex<mpsc::Receiver<Utterance>>,
+}
+
+impl std::fmt::Debug for Listener {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Listener").finish_non_exhaustive()
+    }
+}
+
+impl Listener {
+    /// Starts the task that ends utterances, and returns the handler to give the driver.
+    pub(crate) fn start() -> (Self, Ear) {
+        let segmenter = Arc::new(Mutex::new(Segmenter::default()));
+        let (tx, rx) = mpsc::channel(BACKLOG);
+
+        let (watched, out) = (Arc::clone(&segmenter), tx.clone());
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(100));
+            while !out.is_closed() {
+                tick.tick().await;
+                let finished = watched.lock().sweep(Instant::now());
+                for utterance in finished {
+                    let _ = out.try_send(utterance);
+                }
+            }
+        });
+
+        let ear = Ear { segmenter: Arc::clone(&segmenter), out: tx };
+        (Self { segmenter, heard: tokio::sync::Mutex::new(rx) }, ear)
+    }
+
+    /// Replaces the members who may be heard. Everyone else's audio is dropped undecoded.
+    pub fn allow(&self, users: impl IntoIterator<Item = u64>) {
+        self.segmenter.lock().allow(users.into_iter().collect());
+    }
+
+    /// The next utterance, or `None` once the call is gone.
+    pub async fn next(&self) -> Option<Utterance> {
+        self.heard.lock().await.recv().await
+    }
+}
+
+/// Feeds the driver's events to the segmenter.
+#[derive(Clone)]
+pub(crate) struct Ear {
+    segmenter: Arc<Mutex<Segmenter>>,
+    out: mpsc::Sender<Utterance>,
+}
+
+#[async_trait]
+impl EventHandler for Ear {
+    async fn act(&self, ctx: &EventContext<'_>) -> Option<Event> {
+        match ctx {
+            EventContext::SpeakingStateUpdate(speaking) => {
+                if let Some(user) = speaking.user_id {
+                    self.segmenter.lock().identify(speaking.ssrc, user.0);
+                }
+            }
+            EventContext::ClientDisconnect(gone) => self.segmenter.lock().forget(gone.user_id.0),
+            EventContext::RtpPacket(data) => {
+                let rtp = data.rtp();
+                let body = rtp.payload();
+                let opus = body.get(data.payload_offset..body.len().saturating_sub(data.payload_end_pad))?;
+                let utterance =
+                    self.segmenter.lock().packet(rtp.get_ssrc(), rtp.get_sequence().into(), opus, Instant::now());
+                if let Some(utterance) = utterance {
+                    let _ = self.out.try_send(utterance);
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+mod tests {
+    use opus2::{Application, Encoder};
+
+    use super::*;
+
+    const ALICE: u64 = 1;
+    const BOB: u64 = 2;
+
+    /// 20 ms Opus frames of a 440 Hz tone, enough of them to last `millis`.
+    fn speech(millis: usize) -> Vec<Vec<u8>> {
+        let mut encoder = Encoder::new(SAMPLE_RATE, Channels::Mono, Application::Voip).unwrap();
+        (0..millis / 20)
+            .map(|frame| {
+                let pcm: Vec<i16> = (0..320)
+                    .map(|i| {
+                        let t = (frame * 320 + i) as f32 / SAMPLE_RATE as f32;
+                        ((t * 440.0 * std::f32::consts::TAU).sin() * 8000.0) as i16
+                    })
+                    .collect();
+                encoder.encode_vec(&pcm, 400).unwrap()
+            })
+            .collect()
+    }
+
+    fn say(segmenter: &mut Segmenter, ssrc: u32, frames: &[Vec<u8>], at: Instant) -> Vec<Utterance> {
+        let mut cut = Vec::new();
+        for (sequence, frame) in frames.iter().enumerate() {
+            cut.extend(segmenter.packet(ssrc, sequence as u16 + 1, frame, at));
+        }
+        cut
+    }
+
+    #[test]
+    fn hears_only_members_who_were_allowed() {
+        let start = Instant::now();
+        let mut segmenter = Segmenter::default();
+        segmenter.identify(10, ALICE);
+        segmenter.identify(20, BOB);
+        segmenter.allow(HashSet::from([ALICE]));
+
+        let frames = speech(1000);
+        say(&mut segmenter, 10, &frames, start);
+        say(&mut segmenter, 20, &frames, start);
+        let heard = segmenter.sweep(start + PAUSE);
+
+        assert_eq!(heard.len(), 1);
+        assert_eq!(heard[0].user_id, ALICE);
+        assert_eq!(heard[0].pcm.len(), SAMPLE_RATE as usize);
+    }
+
+    #[test]
+    fn nobody_is_heard_by_default_or_before_they_are_identified() {
+        let start = Instant::now();
+        let mut segmenter = Segmenter::default();
+        segmenter.identify(10, ALICE);
+        say(&mut segmenter, 10, &speech(1000), start);
+        assert!(segmenter.sweep(start + PAUSE).is_empty());
+
+        segmenter.allow(HashSet::from([BOB]));
+        say(&mut segmenter, 20, &speech(1000), start);
+        assert!(segmenter.sweep(start + PAUSE).is_empty());
+    }
+
+    #[test]
+    fn withdrawing_discards_speech_in_progress() {
+        let start = Instant::now();
+        let mut segmenter = Segmenter::default();
+        segmenter.identify(10, ALICE);
+        segmenter.allow(HashSet::from([ALICE]));
+        say(&mut segmenter, 10, &speech(1000), start);
+
+        segmenter.allow(HashSet::new());
+
+        assert!(segmenter.sweep(start + PAUSE).is_empty());
+    }
+
+    #[test]
+    fn an_utterance_ends_at_a_pause_and_not_before() {
+        let start = Instant::now();
+        let mut segmenter = Segmenter::default();
+        segmenter.identify(10, ALICE);
+        segmenter.allow(HashSet::from([ALICE]));
+        say(&mut segmenter, 10, &speech(1000), start);
+
+        assert!(segmenter.sweep(start + PAUSE / 2).is_empty());
+        assert_eq!(segmenter.sweep(start + PAUSE).len(), 1);
+        assert!(segmenter.sweep(start + PAUSE * 2).is_empty());
+    }
+
+    #[test]
+    fn short_noises_and_late_packets_are_dropped() {
+        let start = Instant::now();
+        let mut segmenter = Segmenter::default();
+        segmenter.identify(10, ALICE);
+        segmenter.allow(HashSet::from([ALICE]));
+
+        say(&mut segmenter, 10, &speech(100), start);
+        assert!(segmenter.sweep(start + PAUSE).is_empty());
+
+        let frames = speech(1000);
+        say(&mut segmenter, 10, &frames, start);
+        say(&mut segmenter, 10, &frames, start);
+        assert_eq!(segmenter.sweep(start + PAUSE)[0].pcm.len(), SAMPLE_RATE as usize);
+    }
+
+    #[test]
+    fn someone_who_never_pauses_is_cut() {
+        let start = Instant::now();
+        let mut segmenter = Segmenter::default();
+        segmenter.identify(10, ALICE);
+        segmenter.allow(HashSet::from([ALICE]));
+
+        let cut = say(&mut segmenter, 10, &speech(16_000), start);
+
+        assert_eq!(cut.len(), 1);
+        assert_eq!(cut[0].pcm.len(), LONGEST);
+    }
+}

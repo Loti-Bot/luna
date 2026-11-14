@@ -24,6 +24,20 @@ async def play_once(bot: Bot, guild_id: int, channel_id: int) -> str:
     return outcome
 
 
+async def seconds_spoken(bot: Bot, guild_id: int, channel_id: int, consenting: list[int]) -> dict[int, float]:
+    spoken: dict[int, float] = {}
+    # [docs:listen]
+    client = await bot.voice.join(guild_id, channel_id, self_deaf=False)
+    listener = await client.listen()
+    listener.allow(consenting)
+
+    while heard := await listener.next():
+        user_id, pcm = heard  # 16-bit mono at listener.sample_rate (16 kHz)
+        spoken[user_id] = spoken.get(user_id, 0) + len(pcm) / 2 / listener.sample_rate
+    # [/docs:listen]
+    return spoken
+
+
 # [docs:cog]
 class Music(Cog[Bot]):
     @guild_only()

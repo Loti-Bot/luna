@@ -44,5 +44,24 @@ In a cog:
 ## Limits
 
 A voice connection belongs to one process: a rolling restart, handoff or close leaves every
-channel, and the new worker has to join again. Receiving audio is not supported yet; the bot can
-play into a channel but does not decode what others say.
+channel, and the new worker has to join again.
+
+## Listening
+
+```{literalinclude} snippets/voice.py
+:language: python
+:start-after: "# [docs:listen]"
+:end-before: "# [/docs:listen]"
+:dedent:
+```
+
+- Nobody is heard until `listener.allow(...)` names them. It replaces the list each time, and
+  audio from anyone not on it is dropped before it is decoded. Speech in progress from someone
+  taken off the list is discarded.
+- An utterance ends when the speaker pauses for 0.6 seconds, or after 15 seconds without a pause.
+  Anything shorter than 0.3 seconds is dropped.
+- Audio is held in memory only. If utterances are not taken, the newest are dropped once 64 wait.
+- A deafened bot is sent no audio, so join with `self_deaf=False`.
+
+Listening to people is regulated nearly everywhere. Tell the channel's members and get the
+consent your users' laws ask for before you allow anyone.

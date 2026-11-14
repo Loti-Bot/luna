@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use pyo3::prelude::*;
+use pyo3::types::PyBytes;
 
 use luna_core::voice::{self, Source, TrackEnd, VoiceServer};
 
@@ -54,6 +55,12 @@ impl VoiceCall {
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             call.play(source).await.map(|inner| Track { inner }).map_err(err)
         })
+    }
+
+    /// Starts hearing the channel; nobody is heard until the listener's `allow` names them.
+    fn listen<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let call = Arc::clone(&self.inner);
+        pyo3_async_runtimes::tokio::future_into_py(py, async move { Ok(VoiceListener { inner: call.listen().await }) })
     }
 
     fn stop<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
@@ -117,5 +124,36 @@ impl Track {
                 TrackEnd::Failed => "failed",
             })
         })
+    }
+}
+
+/// What a call hears; see `VoiceCall.listen`.
+#[pyclass(frozen, module = "luna._native")]
+pub struct VoiceListener {
+    inner: Arc<voice::Listener>,
+}
+
+#[pymethods]
+impl VoiceListener {
+    /// Replaces the members who may be heard. Everyone else's audio is dropped undecoded.
+    fn allow(&self, user_ids: Vec<u64>) {
+        self.inner.allow(user_ids);
+    }
+
+    /// Resolves to `(user_id, pcm)` for the next utterance, or `None` once the call is gone.
+    /// `pcm` is signed 16-bit little-endian mono at `sample_rate`.
+    fn next<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let listener = Arc::clone(&self.inner);
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            Ok(listener.next().await.map(|utterance| {
+                let pcm: Vec<u8> = utterance.pcm.iter().flat_map(|sample| sample.to_le_bytes()).collect();
+                (utterance.user_id, Python::attach(|py| PyBytes::new(py, &pcm).unbind()))
+            }))
+        })
+    }
+
+    #[classattr]
+    fn sample_rate() -> u32 {
+        voice::SAMPLE_RATE
     }
 }
