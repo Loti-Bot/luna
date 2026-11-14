@@ -155,8 +155,16 @@ pub(crate) fn convert_ws_message(message: Option<Message>) -> Result<Option<Even
                 .ok();
             if let Some(found) = &event {
                 let kind = found.kind();
-                if !matches!(kind, serenity_voice_model::Opcode::HeartbeatAck) {
-                    tracing::info!("voice gateway message: {kind:?}");
+                match found {
+                    // Who is in the call and which stream is whose: ids and flags, nothing secret.
+                    Event::Speaking(_)
+                    | Event::ClientsConnect(_)
+                    | Event::ClientConnect(_)
+                    | Event::ClientDisconnect(_)
+                    | Event::Flags(_)
+                    | Event::Platform(_) => tracing::info!("voice gateway message: {found:?}"),
+                    _ if matches!(kind, serenity_voice_model::Opcode::HeartbeatAck) => {},
+                    _ => tracing::info!("voice gateway message: {kind:?}"),
                 }
             }
             return Ok(event);
