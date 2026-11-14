@@ -142,13 +142,25 @@ impl From<BinaryError> for Error {
 pub(crate) fn convert_ws_message(message: Option<Message>) -> Result<Option<Event>> {
     #[cfg(feature = "tungstenite")]
     match message {
-        Some(Message::Text(ref payload)) =>
-            return Ok(serde_json::from_str(payload)
+        Some(Message::Text(ref payload)) => {
+            // Luna's patch: says which kinds of message arrive, never what an understood one
+            // holds (a session description carries the call's key). One nobody understands is
+            // shown, cut short, since it is the only way to learn what Discord has started sending.
+            let event: Option<Event> = serde_json::from_str(payload)
                 .map_err(|e| {
-                    debug!("Unexpected JSON: {e}. Payload: {payload}");
+                    let shown: String = payload.chars().take(400).collect();
+                    tracing::info!("voice gateway message not understood ({e}): {shown}");
                     e
                 })
-                .ok()),
+                .ok();
+            if let Some(found) = &event {
+                let kind = found.kind();
+                if !matches!(kind, serenity_voice_model::Opcode::HeartbeatAck) {
+                    tracing::info!("voice gateway message: {kind:?}");
+                }
+            }
+            return Ok(event);
+        },
         Some(Message::Binary(bytes)) => {
             return Ok(deserialize_binary_event(&bytes)
                 .map_err(|e| {
