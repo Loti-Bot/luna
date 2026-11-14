@@ -52,3 +52,9 @@ zstd = { version = "0.14", default-features = false }
 lto = "fat"
 codegen-units = 1
 panic = "unwind"
+
+# songbird 0.6.1 with one change: it names the audio streams of members who were already in a
+# call when a bot joined (see vendor/songbird/src/driver/tasks/ws.rs, "Luna's patch"). Drop this
+# and the vendor folder once upstream handles ClientConnect itself.
+[patch.crates-io]
+songbird = { path = "vendor/songbird" }
