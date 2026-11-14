@@ -4942,6 +4942,10 @@ luna.voice
     set_volume(self, /, volume)
     stop(self, /)
   VoiceClient = luna.voice.client.VoiceClient
+  class VoiceListener()
+    allow(self, /, user_ids)
+    next(self, /)
+    sample_rate: int
   VoiceManager = luna.voice.manager.VoiceManager
 
 luna.voice.client
@@ -4951,6 +4955,7 @@ luna.voice.client
     connected: property
     guild_id: field
     leave(self) -> 'None'
+    listen(self) -> 'VoiceListener'
     move(self, channel_id: 'int') -> 'None'
     play(self, source: 'AudioSource') -> 'Track'
     set_mute(self, mute: 'bool') -> 'None'
@@ -4958,6 +4963,7 @@ luna.voice.client
   class VoiceDriver(*args, **kwargs)
     connect(self, *, guild_id: 'int', channel_id: 'int', user_id: 'int', session_id: 'str', endpoint: 'str', token: 'str') -> 'Awaitable[None]'
     leave(self) -> 'Awaitable[None]'
+    listen(self) -> 'Awaitable[VoiceListener]'
     play(self, *, path: 'str | PathLike[str] | None' = None, data: 'bytes | None' = None) -> 'Awaitable[Track]'
     set_mute(self, mute: 'bool') -> 'Awaitable[None]'
     stop(self) -> 'Awaitable[None]'

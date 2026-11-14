@@ -55,6 +55,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<snapshot::SnapshotInfo>()?;
     m.add_class::<voice::VoiceCall>()?;
     m.add_class::<voice::Track>()?;
+    m.add_class::<voice::VoiceListener>()?;
     m.add_function(wrap_pyfunction!(snapshot::save_snapshot, m)?)?;
     m.add_function(wrap_pyfunction!(snapshot::load_snapshot, m)?)?;
     m.add_function(wrap_pyfunction!(snapshot::encode_snapshot, m)?)?;

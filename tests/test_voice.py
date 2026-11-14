@@ -7,7 +7,7 @@ from os import PathLike
 import msgspec
 import pytest
 
-from luna._native import Track
+from luna._native import Track, VoiceListener
 from luna.errors import LunaError
 from luna.events import AnyListener, VoiceServerUpdate, VoiceStateUpdate
 from luna.models import User
@@ -63,6 +63,9 @@ class FakeDriver:
 
     async def _noop(self) -> None:
         return None
+
+    def listen(self) -> Awaitable[VoiceListener]:
+        raise NotImplementedError
 
     def stop(self) -> Awaitable[None]:
         return self._noop()

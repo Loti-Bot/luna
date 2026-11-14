@@ -13,6 +13,9 @@ Nothing has been published yet. The first release will be 0.1.0.
 
 ### Added
 
+- Voice receive: `client.listen()` returns a listener that gives each allowed member's speech as
+  16 kHz mono utterances. Nobody is heard until `listener.allow(...)` names them, and audio from
+  anyone else is dropped before it is decoded.
 - Release workflow: Python 3.13 stable-ABI (abi3) wheels for manylinux and musllinux (x86_64, aarch64), macOS
   (x86_64, arm64) and Windows x64, plus an sdist, each installed and imported before a tag
   is published to PyPI through trusted publishing.

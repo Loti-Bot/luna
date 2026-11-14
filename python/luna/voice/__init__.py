@@ -9,8 +9,8 @@ A voice connection lives in one process: a rolling restart or handoff disconnect
 new worker has to join again.
 """
 
-from luna._native import Track
+from luna._native import Track, VoiceListener
 from luna.voice.client import AudioSource, VoiceClient
 from luna.voice.manager import VoiceManager
 
-__all__ = ("AudioSource", "Track", "VoiceClient", "VoiceManager")
+__all__ = ("AudioSource", "Track", "VoiceClient", "VoiceListener", "VoiceManager")
