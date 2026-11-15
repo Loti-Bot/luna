@@ -13,6 +13,10 @@ Nothing has been published yet. The first release will be 0.1.0.
 
 ### Added
 
+- Slash command localization: set `bot.tree.localize` to a function giving a description's or a choice's
+  wording per Discord locale, and syncing uploads it as `description_localizations` and
+  `name_localizations`. Names stay as written. A language that would push a command past Discord's 8000
+  characters is left out of that command with a warning, since Discord refuses the whole upload otherwise.
 - Voice receive: `client.listen()` returns a listener that gives each allowed member's speech as
   16 kHz mono utterances. Nobody is heard until `listener.allow(...)` names them, and audio from
   anyone else is dropped before it is decoded.

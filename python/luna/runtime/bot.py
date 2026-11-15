@@ -80,6 +80,7 @@ from luna.metrics import MetricsSink, MultiSink, NullSink
 from luna.models import AllowedMentions, Interaction, InteractionOption, User
 from luna.models._state import bind
 from luna.rest import HTTPClient, Route
+from luna.rest.transport import query
 from luna.runtime.config import Presence, RestConfig, ShardConfig, SnapshotConfig, WatchdogConfig
 from luna.runtime.intents import Intents
 from luna.runtime.watchdog import BlockReport, LoopWatchdog
@@ -1194,7 +1195,7 @@ class Bot:
         """Uploads slash commands where Discord's copy differs. Unchanged scopes are skipped,
         which keeps restarts from spending the daily command-creation limit."""
         app_id = self.application_id
-        scopes = build_payloads(self.tree)
+        scopes = build_payloads(self.tree, localize=self.tree.localize)
         _ = scopes.setdefault(None, [])
         for guild_id, payloads in scopes.items():
             route = (
@@ -1207,7 +1208,8 @@ class Bot:
                     guild_id=guild_id,
                 )
             )
-            remote = await self._rest.raw(route)
+            # Without this Discord leaves the localizations out, and a localized command never compares equal.
+            remote = await self._rest.raw(route, query=query(with_localizations=True))
             if payloads_equal(payloads, remote):
                 continue
             _ = await self._rest.bulk_overwrite_commands(app_id, payloads, guild_id)

@@ -22,6 +22,7 @@ from luna.commands import (
     NoPrivateMessage,
     NotOwner,
     Option,
+    app,
     cooldown,
     group,
     has_permissions,
@@ -33,7 +34,7 @@ from luna.commands import (
     user_command,
     user_installable,
 )
-from luna.commands.app import build_payloads, payloads_equal
+from luna.commands.app import build_payloads, payload_size, payloads_equal
 from luna.commands.view import StringView
 from luna.events import MessageCreate
 from luna.models import (
@@ -535,3 +536,65 @@ def test_asking_whether_a_command_may_run_spends_no_cooldown() -> None:
             await once.run_checks(ctx)
 
     asyncio.run(main())
+
+
+def test_descriptions_and_choices_carry_their_localizations() -> None:
+    german = {
+        "Ban someone": "Jemanden bannen",
+        "Days of messages": "Tage an Nachrichten",
+        "Pick a color": "Farbe wählen",
+        "dark": "dunkel",
+    }
+
+    def localize(text: str) -> dict[str, str]:
+        return {"de": german[text]} if text in german else {}
+
+    cog = Moderation()
+    plain = build_payloads(cog.bound_commands())[None]
+    localized = build_payloads(cog.bound_commands(), localize=localize)[None]
+    assert [payload.name for payload in localized] == [payload.name for payload in plain], "names are never localized"
+    assert all(payload.description_localizations is None for payload in plain)
+
+    by_name = {payload.name: payload for payload in localized}
+    ban = by_name["ban"]
+    assert ban.description == "Ban someone"
+    assert ban.description_localizations == {"de": "Jemanden bannen"}
+    days = next(option for option in ban.options if option.name == "days")
+    assert days.description_localizations == {"de": "Tage an Nachrichten"}
+    assert next(option for option in ban.options if option.name == "user").description_localizations is None
+
+    settings = by_name["settings"]
+    assert settings.description_localizations is None, "a description with no translation carries nothing"
+    color = settings.options[0]
+    assert color.description_localizations == {"de": "Farbe wählen"}
+    assert not isinstance(color.options, msgspec.UnsetType)
+    mode = next(option for option in color.options if option.name == "mode")
+    assert not isinstance(mode.choices, msgspec.UnsetType)
+    assert {choice.name: choice.name_localizations for choice in mode.choices} == {
+        "light": None,
+        "dark": {"de": "dunkel"},
+    }
+
+    # Discord sends localizations back only when asked, and a copy without them must not count as equal.
+    assert payloads_equal(localized, msgspec.json.encode(localized))
+    assert not payloads_equal(localized, msgspec.json.encode(plain))
+
+
+def test_a_language_that_makes_a_command_too_large_is_left_out_of_it(caplog: pytest.LogCaptureFixture) -> None:
+    """Discord counts each field's longest wording, and refuses the whole upload when one command is over."""
+
+    def localize(text: str) -> dict[str, str]:
+        return {"de": text + " auf Deutsch", "fr": "x" * 100} if text == "Ban someone" else {"de": text + "!"}
+
+    cog = Moderation()
+    plain = {payload.name: payload for payload in build_payloads(cog.bound_commands())[None]}
+    roomy = {payload.name: payload for payload in build_payloads(cog.bound_commands(), localize=localize)[None]}
+    assert roomy["ban"].description_localizations == {"de": "Ban someone auf Deutsch", "fr": "x" * 100}
+    assert payload_size(roomy["ban"]) > payload_size(plain["ban"])
+
+    with pytest.MonkeyPatch.context() as patch, caplog.at_level("WARNING", logger="luna.commands"):
+        patch.setattr(app, "LARGEST_COMMAND", payload_size(roomy["ban"]) - 1)
+        tight = {payload.name: payload for payload in build_payloads(cog.bound_commands(), localize=localize)[None]}
+    assert tight["ban"].description_localizations == {"de": "Ban someone auf Deutsch"}, "French cost the most"
+    assert payload_size(tight["ban"]) <= payload_size(roomy["ban"]) - 1
+    assert "/ban is too large for Discord with its wording in fr" in caplog.text

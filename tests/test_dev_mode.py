@@ -204,7 +204,8 @@ def test_dev_guild_sync_only_after_command_changes(ext_dir: Path) -> None:
 
             # The first poll brings the guild in line; nothing is registered, and Discord has nothing.
             _ = await dev.check()
-            assert [(m, p) for m, p, _ in discord.requests] == [("GET", "/api/v10/applications/7/guilds/42/commands")]
+            listed = "/api/v10/applications/7/guilds/42/commands?with_localizations=true"
+            assert [(m, p) for m, p, _ in discord.requests] == [("GET", listed)]
 
             write(path, EXTENSION.format(reply="v2", extra=""))
             assert await dev.check() == [name]
@@ -214,7 +215,7 @@ def test_dev_guild_sync_only_after_command_changes(ext_dir: Path) -> None:
             assert await dev.check() == [name]
             methods = [(m, p) for m, p, _ in discord.requests[1:]]
             assert methods == [
-                ("GET", "/api/v10/applications/7/guilds/42/commands"),
+                ("GET", "/api/v10/applications/7/guilds/42/commands?with_localizations=true"),
                 ("PUT", "/api/v10/applications/7/guilds/42/commands"),
             ]
             uploaded = msgspec.json.decode(discord.bodies[-1], type=list[dict[str, object]])

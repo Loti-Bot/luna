@@ -123,7 +123,8 @@ def test_sync_uploads_only_scopes_that_changed() -> None:
 
     def commands(method: str, path: str) -> Reply:
         if method == "GET":
-            return 200, {}, remote.get(path, b"[]")
+            # The list is fetched with its localizations; the query does not change which list it is.
+            return 200, {}, remote.get(path.partition("?")[0], b"[]")
         return 200, {}, b"[]"
 
     async def main() -> list[list[tuple[str, str]]]:
@@ -145,8 +146,9 @@ def test_sync_uploads_only_scopes_that_changed() -> None:
             return [first, paths(fake)[start:]]
 
     first, second = asyncio.run(main())
-    assert first == [("GET", f"/applications/{APP_ID}/commands"), ("PUT", f"/applications/{APP_ID}/commands")]
-    assert second == [("GET", f"/applications/{APP_ID}/commands")]
+    listed = f"/applications/{APP_ID}/commands?with_localizations=true"
+    assert first == [("GET", listed), ("PUT", f"/applications/{APP_ID}/commands")]
+    assert second == [("GET", listed)]
 
 
 def message(content: str, *, author: User | None = None, webhook_id: int | None = None) -> MessageCreate:
