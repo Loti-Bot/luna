@@ -57,7 +57,8 @@ def _discord(*, flags: int = 0, remaining: int = 1000, commands: bytes = b"[]") 
     }
 
     def handler(method: str, path: str) -> Reply:
-        route = path.removeprefix("/api/v10")
+        # Command lists are fetched with their localizations; the query does not change which list it is.
+        route = path.removeprefix("/api/v10").partition("?")[0]
         if method == "GET" and route in fixed:
             return fixed[route]
         # Guild scopes start empty, and every bulk overwrite succeeds.
@@ -92,9 +93,6 @@ def _threaded(handler: Handler) -> Generator[FakeDiscord]:
         loop.close()
 
 
-# env
-
-
 def test_env_file_does_not_override_the_shell(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     env = tmp_path / ".env"
     _ = env.write_text('# comment\nexport LUNA_T_A="quoted"\nLUNA_T_B=plain\nnot a pair\n', encoding="utf-8")
@@ -117,9 +115,6 @@ def test_read_token(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("DISCORD_TOKEN")
     with pytest.raises(TokenMissingError, match="DISCORD_TOKEN"):
         _ = read_token()
-
-
-# loader
 
 
 _MODULE_HEADER = """import os
@@ -170,9 +165,6 @@ def wrong() -> int:
     asyncio.run(check())
 
 
-# new
-
-
 def test_new_scaffolds_a_project_that_loads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     target = tmp_path / "My Cool Bot"
     assert main(["new", str(target), "--luna-path", str(tmp_path / "luna")]) == 0
@@ -211,9 +203,6 @@ def test_new_refuses_a_non_empty_directory(tmp_path: Path, capsys: pytest.Captur
         _ = project_name(tmp_path / "123")
     with pytest.raises(ScaffoldError, match="valid project name"):
         _ = scaffold(tmp_path / "x", name="Bad Name")
-
-
-# doctor
 
 
 def test_privileged_intents_from_application_flags() -> None:
@@ -286,9 +275,6 @@ def test_doctor_cli_never_prints_the_token(monkeypatch: pytest.MonkeyPatch, caps
     assert "no token" in capsys.readouterr().err
     assert main(["doctor"]) == 0
     assert "[skip] online" in capsys.readouterr().out
-
-
-# commands
 
 
 def _remote_commands() -> bytes:
@@ -386,9 +372,6 @@ def test_commands_cli_diff_and_sync(
 def test_commands_cli_reports_a_bad_spec(capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["commands", "diff", "--bot", "cli_no_such_module:create_bot"]) == 1
     assert "no module named" in capsys.readouterr().err
-
-
-# forwarding and help
 
 
 def test_supervisor_and_node_forward_to_the_cluster_clis(capsys: pytest.CaptureFixture[str]) -> None:

@@ -17,6 +17,7 @@ from luna.commands.app import ApplicationCommandPayload, build_payloads, payload
 from luna.dev.watch import Signature, drop_bytecode, signature, source_paths
 from luna.errors import LunaError
 from luna.rest import Route
+from luna.rest.transport import query
 from luna.tasks import Loop, Schedule
 
 if TYPE_CHECKING:
@@ -159,7 +160,7 @@ class DevMode:
             _log.exception("could not restore %s; it stays unloaded until loaded again", name)
 
     def _dev_payloads(self, guild_id: int) -> list[ApplicationCommandPayload]:
-        scopes = build_payloads(self.bot.tree)
+        scopes = build_payloads(self.bot.tree, localize=self.bot.tree.localize)
         return [*scopes.get(None, []), *scopes.get(guild_id, [])]
 
     async def _sync_guild(self, guild_id: int) -> None:
@@ -175,7 +176,7 @@ class DevMode:
                 application_id=app_id,
                 guild_id=guild_id,
             )
-            if not payloads_equal(payloads, await self.bot.rest.raw(route)):
+            if not payloads_equal(payloads, await self.bot.rest.raw(route, query=query(with_localizations=True))):
                 _ = await self.bot.rest.bulk_overwrite_commands(app_id, payloads, guild_id)
                 _log.info("synced %d commands to dev guild %d", len(payloads), guild_id)
         except LunaError:

@@ -597,20 +597,22 @@ luna.commands
   user_installable = luna.commands.core.user_installable
 
 luna.commands.app
-  class ApplicationCommandPayload(*, name: str, description: str, type: int = 1, options: list[luna.commands.app.CommandOptionPayload] = <factory>, default_member_permissions: str | None = None, nsfw: bool = False, contexts: list[int] | None = None, integration_types: list[int] | None = None)
+  class ApplicationCommandPayload(*, name: str, description: str, type: int = 1, options: list[luna.commands.app.CommandOptionPayload] = <factory>, default_member_permissions: str | None = None, nsfw: bool = False, contexts: list[int] | None = None, integration_types: list[int] | None = None, description_localizations: dict[str, str] | None = None)
     contexts: field
     default_member_permissions: field
     description: field
+    description_localizations: field
     integration_types: field
     name: field
     nsfw: field
     options: field
     type: field
-  class CommandOptionPayload(*, type: int, name: str, description: str, required: bool = False, choices: list[luna.commands.app.ChoicePayload] | msgspec.UnsetType = UNSET, options: list[luna.commands.app.CommandOptionPayload] | msgspec.UnsetType = UNSET, min_value: float | msgspec.UnsetType = UNSET, max_value: float | msgspec.UnsetType = UNSET, min_length: int | msgspec.UnsetType = UNSET, max_length: int | msgspec.UnsetType = UNSET, autocomplete: bool = False, channel_types: list[int] | msgspec.UnsetType = UNSET)
+  class CommandOptionPayload(*, type: int, name: str, description: str, required: bool = False, choices: list[luna.commands.app.ChoicePayload] | msgspec.UnsetType = UNSET, options: list[luna.commands.app.CommandOptionPayload] | msgspec.UnsetType = UNSET, min_value: float | msgspec.UnsetType = UNSET, max_value: float | msgspec.UnsetType = UNSET, min_length: int | msgspec.UnsetType = UNSET, max_length: int | msgspec.UnsetType = UNSET, autocomplete: bool = False, channel_types: list[int] | msgspec.UnsetType = UNSET, description_localizations: dict[str, str] | None = None)
     autocomplete: field
     channel_types: field
     choices: field
     description: field
+    description_localizations: field
     max_length: field
     max_value: field
     min_length: field
@@ -619,7 +621,10 @@ luna.commands.app
     options: field
     required: field
     type: field
-  def build_payloads(commands: 'Iterable[Command]') -> 'dict[int | None, list[ApplicationCommandPayload]]'
+  LARGEST_COMMAND: int
+  Localize: TypeAliasType
+  def build_payloads(commands: 'Iterable[Command]', *, localize: 'Localize | None' = None) -> 'dict[int | None, list[ApplicationCommandPayload]]'
+  def payload_size(payload: 'ApplicationCommandPayload') -> 'int'
   def payloads_equal(local: 'list[ApplicationCommandPayload]', remote_json: 'bytes') -> 'bool'
 
 luna.commands.cog
@@ -811,6 +816,7 @@ luna.commands.tree
   class CommandTree(*, case_insensitive: 'bool' = True) -> 'None'
     add(self, cmd: 'Command') -> 'None'
     case_insensitive: field
+    localize: field
     remove(self, cmd: 'Command') -> 'None'
     resolve_menu(self, data: 'InteractionData') -> 'ContextMenu | None'
     resolve_prefix(self, view: 'StringView') -> 'tuple[Command, str] | None'

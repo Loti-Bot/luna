@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
 
+from luna.commands.app import Localize
 from luna.commands.core import Command, ContextMenu, Group
 from luna.commands.params import OptionType
 from luna.commands.view import StringView
@@ -13,9 +14,11 @@ __all__ = ("CommandTree",)
 class CommandTree:
     """Lookup tables for prefix names (and aliases), slash names and menu names."""
 
-    __slots__: tuple[str, ...] = ("_commands", "_menus", "_prefix", "_slash", "case_insensitive")
+    __slots__: tuple[str, ...] = ("_commands", "_menus", "_prefix", "_slash", "case_insensitive", "localize")
 
     case_insensitive: bool
+    localize: Localize | None
+    """Set it to have slash command descriptions and choices shown in each reader's Discord language."""
     _prefix: dict[str, Command]
     _slash: dict[str, Command]
     _menus: dict[tuple[int, str], ContextMenu]
@@ -23,6 +26,7 @@ class CommandTree:
 
     def __init__(self, *, case_insensitive: bool = True) -> None:
         self.case_insensitive = case_insensitive
+        self.localize = None
         self._prefix = {}
         self._slash = {}
         self._menus = {}

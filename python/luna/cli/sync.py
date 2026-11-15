@@ -12,6 +12,7 @@ import msgspec
 
 from luna.commands.app import ApplicationCommandPayload, build_payloads, payloads_equal
 from luna.rest import Route
+from luna.rest.transport import query
 from luna.runtime.bot import Bot
 
 __all__ = ("CommandChange", "ScopeDiff", "apply", "format_diff", "plan")
@@ -95,7 +96,7 @@ async def plan(bot: Bot, guild_id: int | None = None) -> list[ScopeDiff]:
     Needs :meth:`Bot.prepare` to have run, for the application id and the commands cogs add in
     ``setup_hook``.
     """
-    scopes = build_payloads(bot.tree)
+    scopes = build_payloads(bot.tree, localize=bot.tree.localize)
     if guild_id is not None:
         scopes = {guild_id: scopes.get(guild_id, [])}
     else:
@@ -103,7 +104,7 @@ async def plan(bot: Bot, guild_id: int | None = None) -> list[ScopeDiff]:
         _ = scopes.setdefault(None, [])
     out: list[ScopeDiff] = []
     for scope, payloads in sorted(scopes.items(), key=lambda item: (item[0] is not None, item[0] or 0)):
-        remote = await bot.rest.raw(_route(bot.application_id, scope))
+        remote = await bot.rest.raw(_route(bot.application_id, scope), query=query(with_localizations=True))
         out.append(_compare(scope, payloads, remote))
     return out
 
