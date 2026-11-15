@@ -7,7 +7,7 @@ Discord resource; :class:`~luna.rest.HTTPClient` and :class:`~luna.rest.OAuth2Cl
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 
 import msgspec
@@ -44,16 +44,22 @@ def query(**values: QueryValue) -> list[tuple[str, str]]:
 
 
 class Transport:
-    __slots__: tuple[str, ...] = ("_bearer", "_failures", "_native")
+    __slots__: tuple[str, ...] = ("_bearer", "_failures", "_native", "rewrite")
 
     _native: RestClient
     _bearer: str | None
     _failures: Counter[tuple[str, int]]
+    rewrite: Callable[[Route, bytes], bytes] | None
+    """Given each request's route and encoded JSON body as it is about to be sent, returns the body to send.
+
+    A bot sets this to change what it says in one place, such as wording it in the reader's language.
+    """
 
     def __init__(self, native: RestClient, *, bearer: str | None = None) -> None:
         self._native = native
         self._bearer = bearer
         self._failures = Counter()
+        self.rewrite = None
 
     @property
     def native(self) -> RestClient:
@@ -89,6 +95,8 @@ class Transport:
         for routes that carry a token in the path.
         """
         body = json if isinstance(json, bytes) or json is None else _encoder.encode(json)
+        if body and self.rewrite:
+            body = self.rewrite(route, body)
         attachments: list[tuple[str, str, bytes, str | None]] = []
         if files:
             named = files.items() if isinstance(files, Mapping) else ((f"files[{i}]", f) for i, f in enumerate(files))

@@ -13,6 +13,9 @@ Nothing has been published yet. The first release will be 0.1.0.
 
 ### Added
 
+- `bot.rest.rewrite`: a function given each request's route and encoded JSON body as it is about to be
+  sent, returning the body to send. A bot can change what it says in one place, such as wording every
+  message in the reader's language.
 - Slash command localization: set `bot.tree.localize` to a function giving a description's or a choice's
   wording per Discord locale, and syncing uploads it as `description_localizations` and
   `name_localizations`. Names stay as written. A language that would push a command past Discord's 8000
