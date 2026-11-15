@@ -140,3 +140,24 @@ def test_failed_responses_are_counted_by_route_and_status() -> None:
     first, second = asyncio.run(main())
     assert first == {("GET /guilds/{guild_id}/vanity-url", 403): 2}
     assert second == {}
+
+
+def test_rewrite_is_given_each_body_as_it_leaves() -> None:
+    async def main() -> tuple[list[tuple[str, bytes]], list[bytes]]:
+        seen: list[tuple[str, bytes]] = []
+
+        def loud(route: Route, body: bytes) -> bytes:
+            seen.append((route.template, body))
+            return body.upper()
+
+        async with FakeDiscord(lambda _m, _p: (200, {}, b"ok")) as fake:
+            transport = Transport(RestClient("Bot token", base_url=fake.base_url, max_retries=0))
+            assert transport.rewrite is None
+            transport.rewrite = loud
+            _ = await transport.raw(Route.of("POST", "/x"), json=Body(name="a"))
+            _ = await transport.raw(Route.of("GET", "/x"))
+            return seen, fake.bodies
+
+    seen, sent = asyncio.run(main())
+    assert seen == [("/x", b'{"name":"a"}')], "a request with no body has nothing to rewrite"
+    assert sent[0] == b'{"NAME":"A"}'

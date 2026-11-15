@@ -3866,6 +3866,7 @@ luna.rest.client
     remove_member_role(self, guild_id: 'int', user_id: 'int', role_id: 'int', *, reason: 'str | None' = None) -> 'None'
     remove_thread_member(self, channel_id: 'int', user_id: 'int') -> 'None'
     request(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'RestResponse'
+    rewrite: field
     search_guild_messages(self, guild_id: 'int', search: 'MessageSearchQuery') -> 'MessageSearch'
     search_members(self, guild_id: 'int', query: 'str', *, limit: 'int | None' = None) -> 'list[Member]'
     send_message(self, channel_id: 'int', payload: 'MessagePayload', files: 'Sequence[File]' = ()) -> 'Message'
@@ -3897,6 +3898,7 @@ luna.rest.endpoints.applications
     native: property
     raw(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'bytes'
     request(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'RestResponse'
+    rewrite: field
     stats(self) -> 'RestStats'
     take_failures(self) -> 'Counter[tuple[str, int]]'
     update_role_connection_metadata(self, application_id: 'int', records: 'Sequence[RoleConnectionMetadata]') -> 'list[RoleConnectionMetadata]'
@@ -3907,6 +3909,7 @@ luna.rest.endpoints.applications
     native: property
     raw(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'bytes'
     request(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'RestResponse'
+    rewrite: field
     stats(self) -> 'RestStats'
     take_failures(self) -> 'Counter[tuple[str, int]]'
     update_role_connection(self, application_id: 'int', payload: 'RoleConnectionPayload') -> 'RoleConnection'
@@ -3926,6 +3929,7 @@ luna.rest.endpoints.channels
     raw(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'bytes'
     remove_group_dm_recipient(self, channel_id: 'int', user_id: 'int') -> 'None'
     request(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'RestResponse'
+    rewrite: field
     set_voice_channel_status(self, channel_id: 'int', status: 'str | None', *, reason: 'str | None' = None) -> 'None'
     stats(self) -> 'RestStats'
     take_failures(self) -> 'Counter[tuple[str, int]]'
@@ -3944,6 +3948,7 @@ luna.rest.endpoints.commands
     native: property
     raw(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'bytes'
     request(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'RestResponse'
+    rewrite: field
     stats(self) -> 'RestStats'
     take_failures(self) -> 'Counter[tuple[str, int]]'
   class CommandUserEndpoints(native: 'RestClient', *, bearer: 'str | None' = None) -> 'None'
@@ -3951,6 +3956,7 @@ luna.rest.endpoints.commands
     native: property
     raw(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'bytes'
     request(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'RestResponse'
+    rewrite: field
     stats(self) -> 'RestStats'
     take_failures(self) -> 'Counter[tuple[str, int]]'
 
@@ -3983,6 +3989,7 @@ luna.rest.endpoints.expressions
     native: property
     raw(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'bytes'
     request(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'RestResponse'
+    rewrite: field
     stats(self) -> 'RestStats'
     take_failures(self) -> 'Counter[tuple[str, int]]'
 
@@ -3993,6 +4000,7 @@ luna.rest.endpoints.gateway
     native: property
     raw(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'bytes'
     request(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'RestResponse'
+    rewrite: field
     stats(self) -> 'RestStats'
     take_failures(self) -> 'Counter[tuple[str, int]]'
 
@@ -4017,6 +4025,7 @@ luna.rest.endpoints.guilds
     native: property
     raw(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'bytes'
     request(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'RestResponse'
+    rewrite: field
     stats(self) -> 'RestStats'
     take_failures(self) -> 'Counter[tuple[str, int]]'
 
@@ -4029,6 +4038,7 @@ luna.rest.endpoints.identities
     native: property
     raw(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'bytes'
     request(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'RestResponse'
+    rewrite: field
     stats(self) -> 'RestStats'
     take_failures(self) -> 'Counter[tuple[str, int]]'
     update_identity_profile(self, application_id: 'int', user_id: 'int', provider_issued_user_id: 'str', payload: 'IdentityProfilePayload') -> 'IdentityProfile | None'
@@ -4046,6 +4056,7 @@ luna.rest.endpoints.interactions
     native: property
     raw(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'bytes'
     request(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'RestResponse'
+    rewrite: field
     stats(self) -> 'RestStats'
     take_failures(self) -> 'Counter[tuple[str, int]]'
 
@@ -4066,6 +4077,7 @@ luna.rest.endpoints.invites
     raw(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'bytes'
     remove_invite_target_user(self, code: 'str', user_id: 'int') -> 'None'
     request(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'RestResponse'
+    rewrite: field
     set_invite_target_users(self, code: 'str', user_ids: 'Sequence[int]') -> 'None'
     stats(self) -> 'RestStats'
     take_failures(self) -> 'Counter[tuple[str, int]]'
@@ -4083,6 +4095,7 @@ luna.rest.endpoints.lobbies
     raw(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'bytes'
     remove_lobby_member(self, lobby_id: 'int', user_id: 'int') -> 'None'
     request(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'RestResponse'
+    rewrite: field
     set_lobby_message_moderation_metadata(self, lobby_id: 'int', message_id: 'int', metadata: 'Mapping[str, str]') -> 'None'
     stats(self) -> 'RestStats'
     take_failures(self) -> 'Counter[tuple[str, int]]'
@@ -4095,6 +4108,7 @@ luna.rest.endpoints.lobbies
     native: property
     raw(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'bytes'
     request(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'RestResponse'
+    rewrite: field
     send_lobby_message(self, lobby_id: 'int', payload: 'LobbyMessagePayload') -> 'LobbyMessage'
     stats(self) -> 'RestStats'
     take_failures(self) -> 'Counter[tuple[str, int]]'
@@ -4114,6 +4128,7 @@ luna.rest.endpoints.members
     raw(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'bytes'
     remove_member_role(self, guild_id: 'int', user_id: 'int', role_id: 'int', *, reason: 'str | None' = None) -> 'None'
     request(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'RestResponse'
+    rewrite: field
     search_members(self, guild_id: 'int', query: 'str', *, limit: 'int | None' = None) -> 'list[Member]'
     stats(self) -> 'RestStats'
     take_failures(self) -> 'Counter[tuple[str, int]]'
@@ -4122,6 +4137,7 @@ luna.rest.endpoints.members
     native: property
     raw(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'bytes'
     request(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'RestResponse'
+    rewrite: field
     stats(self) -> 'RestStats'
     take_failures(self) -> 'Counter[tuple[str, int]]'
 
@@ -4146,6 +4162,7 @@ luna.rest.endpoints.messages
     pin_message(self, channel_id: 'int', message_id: 'int', *, reason: 'str | None' = None) -> 'None'
     raw(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'bytes'
     request(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'RestResponse'
+    rewrite: field
     search_guild_messages(self, guild_id: 'int', search: 'MessageSearchQuery') -> 'MessageSearch'
     send_message(self, channel_id: 'int', payload: 'MessagePayload', files: 'Sequence[File]' = ()) -> 'Message'
     stats(self) -> 'RestStats'
@@ -4196,6 +4213,7 @@ luna.rest.endpoints.moderation
     native: property
     raw(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'bytes'
     request(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'RestResponse'
+    rewrite: field
     stats(self) -> 'RestStats'
     take_failures(self) -> 'Counter[tuple[str, int]]'
     unban(self, guild_id: 'int', user_id: 'int', *, reason: 'str | None' = None) -> 'None'
@@ -4213,6 +4231,7 @@ luna.rest.endpoints.monetization
     native: property
     raw(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'bytes'
     request(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'RestResponse'
+    rewrite: field
     stats(self) -> 'RestStats'
     take_failures(self) -> 'Counter[tuple[str, int]]'
 
@@ -4229,6 +4248,7 @@ luna.rest.endpoints.roles
     native: property
     raw(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'bytes'
     request(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'RestResponse'
+    rewrite: field
     stats(self) -> 'RestStats'
     take_failures(self) -> 'Counter[tuple[str, int]]'
 
@@ -4243,6 +4263,7 @@ luna.rest.endpoints.scheduled_events
     native: property
     raw(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'bytes'
     request(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'RestResponse'
+    rewrite: field
     stats(self) -> 'RestStats'
     take_failures(self) -> 'Counter[tuple[str, int]]'
 
@@ -4256,6 +4277,7 @@ luna.rest.endpoints.templates
     native: property
     raw(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'bytes'
     request(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'RestResponse'
+    rewrite: field
     stats(self) -> 'RestStats'
     sync_guild_template(self, guild_id: 'int', code: 'str') -> 'GuildTemplate'
     take_failures(self) -> 'Counter[tuple[str, int]]'
@@ -4275,6 +4297,7 @@ luna.rest.endpoints.threads
     raw(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'bytes'
     remove_thread_member(self, channel_id: 'int', user_id: 'int') -> 'None'
     request(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'RestResponse'
+    rewrite: field
     start_forum_thread(self, channel_id: 'int', payload: 'ForumThreadCreatePayload', files: 'Sequence[File]' = (), *, reason: 'str | None' = None) -> 'ForumThread'
     start_thread(self, channel_id: 'int', payload: 'ThreadCreatePayload', *, reason: 'str | None' = None) -> 'Channel'
     start_thread_from_message(self, channel_id: 'int', message_id: 'int', payload: 'ThreadFromMessagePayload', *, reason: 'str | None' = None) -> 'Channel'
@@ -4287,6 +4310,7 @@ luna.rest.endpoints.users
     native: property
     raw(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'bytes'
     request(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'RestResponse'
+    rewrite: field
     stats(self) -> 'RestStats'
     take_failures(self) -> 'Counter[tuple[str, int]]'
   class CurrentUserEndpoints(native: 'RestClient', *, bearer: 'str | None' = None) -> 'None'
@@ -4295,6 +4319,7 @@ luna.rest.endpoints.users
     native: property
     raw(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'bytes'
     request(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'RestResponse'
+    rewrite: field
     stats(self) -> 'RestStats'
     take_failures(self) -> 'Counter[tuple[str, int]]'
   class UserEndpoints(native: 'RestClient', *, bearer: 'str | None' = None) -> 'None'
@@ -4306,6 +4331,7 @@ luna.rest.endpoints.users
     native: property
     raw(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'bytes'
     request(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'RestResponse'
+    rewrite: field
     stats(self) -> 'RestStats'
     take_failures(self) -> 'Counter[tuple[str, int]]'
 
@@ -4324,6 +4350,7 @@ luna.rest.endpoints.voice
     native: property
     raw(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'bytes'
     request(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'RestResponse'
+    rewrite: field
     send_soundboard_sound(self, channel_id: 'int', sound_id: 'int', *, source_guild_id: 'int | None' = None) -> 'None'
     stats(self) -> 'RestStats'
     take_failures(self) -> 'Counter[tuple[str, int]]'
@@ -4348,6 +4375,7 @@ luna.rest.endpoints.webhooks
     native: property
     raw(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'bytes'
     request(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'RestResponse'
+    rewrite: field
     stats(self) -> 'RestStats'
     take_failures(self) -> 'Counter[tuple[str, int]]'
 
@@ -4369,6 +4397,7 @@ luna.rest.oauth2
     native: property
     raw(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'bytes'
     request(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'RestResponse'
+    rewrite: field
     send_lobby_message(self, lobby_id: 'int', payload: 'LobbyMessagePayload') -> 'LobbyMessage'
     stats(self) -> 'RestStats'
     take_failures(self) -> 'Counter[tuple[str, int]]'
@@ -4391,6 +4420,7 @@ luna.rest.transport
     native: property
     raw(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'bytes'
     request(self, route: 'Route', *, json: 'msgspec.Struct | Sequence[msgspec.Struct] | bytes | None' = None, query: 'Sequence[tuple[str, str]]' = (), form: 'Sequence[tuple[str, str]]' = (), files: 'Sequence[File] | Mapping[str, File]' = (), reason: 'str | None' = None, authenticated: 'bool' = True, headers: 'Sequence[tuple[str, str]]' = ()) -> 'RestResponse'
+    rewrite: field
     stats(self) -> 'RestStats'
     take_failures(self) -> 'Counter[tuple[str, int]]'
   def decoder(kind: 'type[T]') -> 'msgspec.json.Decoder[T]'
