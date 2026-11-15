@@ -46,8 +46,6 @@ from deploy_lib.fleet import DeployError, Fleet, Machine, ProviderName, Role, Se
 from deploy_lib.pki import certificate_authority, workspace_secret
 from deploy_lib.providers import TOOLS, Provider, Runner, providers
 
-# Commands
-
 
 @dataclass
 class Deploy:

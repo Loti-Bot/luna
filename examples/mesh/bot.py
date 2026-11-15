@@ -52,9 +52,6 @@ XP_PER_MESSAGE = 15
 XP_COOLDOWN = 60.0
 
 
-# Database
-
-
 class MemberXp(Model, primary_key=("guild_id", "user_id")):
     guild_id: int
     user_id: int
@@ -72,9 +69,6 @@ class Blocked(Model):
 class Db(Database):
     xp = Table(MemberXp)
     blocked = Table(Blocked)
-
-
-# Mesh payloads
 
 
 class ClusterStats(msgspec.Struct):
@@ -158,8 +152,6 @@ class MeshCog(Cog["MeshBot"]):
         missed = await self.bot.cluster.publish("blocklist-changed")
         state = "Unblocked" if removed else "Was not blocked:"
         _ = await ctx.send(f"{state} {user.display_name}{_missed(missed)}")
-
-    # Mesh
 
     @hybrid_command(description="Stats from every cluster, on every cloud")
     async def clusters(self, ctx: Context[MeshBot]) -> None:

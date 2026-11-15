@@ -633,8 +633,6 @@ class Supervisor:
         layout = plan_clusters(count, clusters or self.clusters, self.max_concurrency)
         return [ClusterSpec(i, tuple(ids), count) for i, ids in enumerate(layout)]
 
-    # Nodes
-
     async def listen(self, host: str, port: int, *, ssl: _ssl.SSLContext | None = None) -> tuple[str, int]:
         """Accepts ``luna-node`` agents on ``host:port``. Returns the bound address."""
         if self._secret is None:
@@ -707,8 +705,6 @@ class Supervisor:
             raise WorkerError(msg)
         load = self._load()
         return min(alive, key=lambda n: (load[n.name] / n.capacity, -n.capacity, n.name))
-
-    # Workers
 
     def _env(self, spec: ClusterSpec, generation: int, node: Node, peers: int | None) -> dict[str, str]:
         return {

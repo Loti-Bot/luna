@@ -22,9 +22,6 @@ class DeployError(RuntimeError):
     pass
 
 
-# Fleet file
-
-
 class Machine(msgspec.Struct, forbid_unknown_fields=True, frozen=True):
     provider: ProviderName
     region: str
@@ -82,9 +79,6 @@ class Fleet(msgspec.Struct, forbid_unknown_fields=True, frozen=True):
                 "live on one server, so clusters on other servers would each see a different database"
             )
             raise DeployError(msg)
-
-
-# State
 
 
 class Server(msgspec.Struct):
