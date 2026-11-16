@@ -35,6 +35,7 @@ class AuditLogEntryInfo(Model, kw_only=True):
     members_removed: str | None = None
     message_id: int | None = None
     role_name: str | None = None
+    status: str | None = None
     type: str | None = None
     integration_type: str | None = None
 
