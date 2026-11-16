@@ -13,6 +13,9 @@ Nothing has been published yet. The first release will be 0.1.0.
 
 ### Added
 
+- `Message.message_snapshots`: the forwarded message a forward carries, as `MessageSnapshot` and
+  `ForwardedMessage`. A forward's own `content` is empty, so this is where its text and files are.
+- `AuditLogEntryInfo.status`: the status a voice channel was given.
 - `bot.rest.rewrite`: a function given each request's route and encoded JSON body as it is about to be
   sent, returning the body to send. A bot can change what it says in one place, such as wording every
   message in the reader's language.

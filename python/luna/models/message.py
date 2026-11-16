@@ -31,11 +31,13 @@ __all__ = (
     "EmbedField",
     "EmbedFooter",
     "EmbedImage",
+    "ForwardedMessage",
     "Message",
     "MessagePayload",
     "MessagePin",
     "MessageReference",
     "MessageSearch",
+    "MessageSnapshot",
     "PinList",
     "Poll",
     "PollAnswer",
@@ -175,6 +177,24 @@ class PollCreatePayload(Payload, kw_only=True):
     layout_type: int | UnsetType = UNSET
 
 
+class ForwardedMessage(Model, kw_only=True):
+    """What a forward carried over from the original. Discord sends only these fields: there is
+    no author and no id, since the original may be somewhere the reader cannot see."""
+
+    content: str = ""
+    timestamp: datetime | None = None
+    edited_timestamp: datetime | None = None
+    attachments: list[Attachment] = msgspec.field(default_factory=list[Attachment])
+    embeds: list[msgspec.Raw] = msgspec.field(default_factory=list[msgspec.Raw])
+    sticker_items: list[StickerItem] = msgspec.field(default_factory=list[StickerItem])
+    flags: int = 0
+    type: int = 0
+
+
+class MessageSnapshot(Model, kw_only=True):
+    message: ForwardedMessage
+
+
 class Message(Model, kw_only=True):
     id: int
     channel_id: int
@@ -199,6 +219,8 @@ class Message(Model, kw_only=True):
     flags: int = 0
     application_id: int | None = None
     message_reference: MessageReference | None = None
+    #: The forwarded message, when ``message_reference.type`` is 1; ``content`` is then empty.
+    message_snapshots: list[MessageSnapshot] = msgspec.field(default_factory=list[MessageSnapshot])
     sticker_items: list[StickerItem] = msgspec.field(default_factory=list[StickerItem])
     poll: Poll | None = None
     thread: Channel | None = None
