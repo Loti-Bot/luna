@@ -8,8 +8,26 @@ import pytest
 
 from luna import Bot
 from luna.errors import LunaError
-from luna.models import Interaction, InteractionData, SelectOption
-from luna.views import ButtonStyle, ComponentContext, View, ViewItem, ViewStore, button, select
+from luna.models import (
+    Interaction,
+    InteractionData,
+    MessagePayload,
+    OverflowMenu,
+    SelectOption,
+    needs_components_v2,
+)
+from luna.testing.records import SentMessage
+from luna.views import (
+    ButtonStyle,
+    ComponentContext,
+    MenuItemStyle,
+    View,
+    ViewItem,
+    ViewStore,
+    button,
+    menu_item,
+    select,
+)
 from tests.fakes import AUTHOR, FakeBot, message
 
 
@@ -227,3 +245,89 @@ def test_message_scoped_templates() -> None:
     store.remove(here, message_id=99)
     assert len(store) == 0
     assert store.find("tickets:close:3", 99) is None
+
+
+class Server(View[FakeBot]):
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict[str, str]]] = []
+
+    @button("Join")
+    async def join(self, ctx: ComponentContext[FakeBot]) -> None:
+        self.calls.append(("join", ctx.params))
+
+    @menu_item("Rename", menu="manage", group="Edit", custom_id="server:rename:{server}")
+    async def rename(self, ctx: ComponentContext[FakeBot]) -> None:
+        self.calls.append(("rename", ctx.params))
+
+    @menu_item("Report", menu="manage", description="Tell the moderators")
+    async def report(self, ctx: ComponentContext[FakeBot]) -> None:
+        self.calls.append(("report", ctx.params))
+
+    @menu_item("Delete", menu="manage", group="Edit", style=MenuItemStyle.DANGER, custom_id="server:delete:{server}")
+    async def delete(self, ctx: ComponentContext[FakeBot]) -> None:
+        self.calls.append(("delete", ctx.params))
+
+
+def test_menu_items_render_as_one_grouped_overflow_menu() -> None:
+    rows = Server().rows(server=5)
+    assert msgspec.json.decode(msgspec.json.encode(rows)) == [
+        {
+            "type": 1,
+            "components": [
+                {"type": 2, "style": 2, "label": "Join", "custom_id": "Server.join"},
+                {
+                    "type": 25,
+                    "groups": [
+                        {
+                            "label": "Edit",
+                            "components": [
+                                {"type": 26, "label": "Rename", "style": 1, "custom_id": "server:rename:5"},
+                                {"type": 26, "label": "Delete", "style": 2, "custom_id": "server:delete:5"},
+                            ],
+                        },
+                        {
+                            "components": [
+                                {
+                                    "type": 26,
+                                    "label": "Report",
+                                    "style": 1,
+                                    "custom_id": "Server.report",
+                                    "description": "Tell the moderators",
+                                }
+                            ]
+                        },
+                    ],
+                },
+            ],
+        }
+    ]
+    assert needs_components_v2(rows)
+    sent = SentMessage(body=MessagePayload(components=list(rows)), channel_id=1, message_id=1)
+    assert sent.custom_ids() == ["Server.join", "server:rename:5", "server:delete:5", "Server.report"]
+    assert isinstance(Server().component("manage", server=5), OverflowMenu)
+    with pytest.raises(LunaError, match="render the menu"):
+        _ = Server().component("rename", server=5)
+
+
+def test_menu_items_dispatch_and_pin_their_menu() -> None:
+    async def main() -> None:
+        store: ViewStore[FakeBot] = ViewStore()
+        view = Server()
+        store.add(view)
+        assert await store.dispatch(FakeBot(), click("server:delete:9"))
+        assert await store.dispatch(FakeBot(), click("Server.report"))
+        assert view.calls == [("delete", {"server": "9"}), ("report", {})]
+
+    asyncio.run(main())
+
+    async def noop(view: View, ctx: ComponentContext[FakeBot]) -> None:
+        del view, ctx
+
+    pinned = type("Pinned", (View,), {"a": button("a")(noop), "b": menu_item("b", menu="m", row=1)(noop)})
+    assert [len(row.components) for row in pinned().rows()] == [1, 1]
+    with pytest.raises(ValueError, match="pinned to rows"):
+        _ = type(
+            "Split", (View,), {"a": menu_item("a", menu="m", row=0)(noop), "b": menu_item("b", menu="m", row=1)(noop)}
+        )
+    with pytest.raises(ValueError, match="named like an item"):
+        _ = type("Clash", (View,), {"a": menu_item("a", menu="noop")(noop)})

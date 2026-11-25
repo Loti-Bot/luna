@@ -1,7 +1,7 @@
 """Message and modal components, including the Components v2 layout components.
 
 Layout components (:class:`Container`, :class:`Section`, :class:`TextDisplay`,
-:class:`MediaGallery`, :class:`FileDisplay`, :class:`Separator`) need the
+:class:`MediaGallery`, :class:`FileDisplay`, :class:`Separator`) and :class:`OverflowMenu` need the
 ``IS_COMPONENTS_V2`` message flag, and a message with that flag can carry no ``content``,
 ``embeds``, ``poll`` or stickers; :func:`needs_components_v2` tells whether a list of
 components requires it. Media refer to uploads as ``attachment://<filename>``.
@@ -35,6 +35,9 @@ __all__ = (
     "MediaGallery",
     "MediaGalleryItem",
     "MentionableSelect",
+    "MenuActionItem",
+    "OverflowMenu",
+    "OverflowMenuGroup",
     "RadioGroup",
     "RoleSelect",
     "Section",
@@ -62,6 +65,34 @@ class Button(Payload, tag_field="type", tag=2, kw_only=True):
     url: str | UnsetType = UNSET
     sku_id: int | UnsetType = UNSET
     disabled: bool = False
+    id: int | UnsetType = UNSET
+
+
+class MenuActionItem(Payload, tag_field="type", tag=26, kw_only=True):
+    """One entry of an :class:`OverflowMenu`. ``style`` is 1 (default), 2 (danger) or 3 (link);
+    a link item has a ``url`` and no ``custom_id``, and its clicks never reach the bot."""
+
+    label: str
+    style: int
+    custom_id: str | UnsetType = UNSET
+    description: str | UnsetType = UNSET
+    url: str | UnsetType = UNSET
+    emoji: PartialEmoji | UnsetType = UNSET
+    disabled: bool = False
+    id: int | UnsetType = UNSET
+
+
+class OverflowMenuGroup(Payload, kw_only=True):
+    components: list[MenuActionItem]
+    label: str | UnsetType = UNSET
+
+
+class OverflowMenu(Payload, tag_field="type", tag=25, kw_only=True):
+    """A button that opens a menu of grouped :class:`MenuActionItem` entries. It sits in an
+    :class:`ActionRow` like a button, or beside a :class:`Section`, and needs
+    :data:`IS_COMPONENTS_V2`. Its items count towards the message's component limit."""
+
+    groups: list[OverflowMenuGroup]
     id: int | UnsetType = UNSET
 
 
@@ -155,7 +186,7 @@ class Section(Payload, tag_field="type", tag=9, kw_only=True):
     """One to three text displays with a button or thumbnail beside them."""
 
     components: list[TextDisplay]
-    accessory: Button | Thumbnail
+    accessory: Button | Thumbnail | OverflowMenu
     id: int | UnsetType = UNSET
 
 
@@ -187,7 +218,9 @@ class Separator(Payload, tag_field="type", tag=14, kw_only=True):
 
 
 class ActionRow(Payload, tag_field="type", tag=1, kw_only=True):
-    components: list[Button | StringSelect | TextInput | UserSelect | RoleSelect | MentionableSelect | ChannelSelect]
+    components: list[
+        Button | OverflowMenu | StringSelect | TextInput | UserSelect | RoleSelect | MentionableSelect | ChannelSelect
+    ]
     id: int | UnsetType = UNSET
 
 
@@ -271,5 +304,10 @@ _V2_LAYOUT = (Container, Section, TextDisplay, MediaGallery, FileDisplay, Separa
 
 
 def needs_components_v2(components: Sequence[Component]) -> bool:
-    """Whether a message with these components must set :data:`IS_COMPONENTS_V2`."""
-    return any(isinstance(c, _V2_LAYOUT) for c in components)
+    """Whether a message with these components must set :data:`IS_COMPONENTS_V2`: any layout
+    component, or an action row holding an :class:`OverflowMenu`."""
+    return any(
+        isinstance(c, _V2_LAYOUT)
+        or (isinstance(c, ActionRow) and any(isinstance(i, OverflowMenu) for i in c.components))
+        for c in components
+    )

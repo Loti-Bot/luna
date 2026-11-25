@@ -1815,6 +1815,7 @@ luna.models
   MemberAddPayload = luna.models.member.MemberAddPayload
   MemberEditPayload = luna.models.member.MemberEditPayload
   MentionableSelect = luna.models.components.MentionableSelect
+  MenuActionItem = luna.models.components.MenuActionItem
   Message = luna.models.message.Message
   MessagePayload = luna.models.message.MessagePayload
   MessagePin = luna.models.message.MessagePin
@@ -1828,6 +1829,8 @@ luna.models
   OnboardingEditPayload = luna.models.guild.OnboardingEditPayload
   OnboardingPrompt = luna.models.guild.OnboardingPrompt
   OnboardingPromptOption = luna.models.guild.OnboardingPromptOption
+  OverflowMenu = luna.models.components.OverflowMenu
+  OverflowMenuGroup = luna.models.components.OverflowMenuGroup
   OverwritePayload = luna.models.channel.OverwritePayload
   PartialChannel = luna.models.channel.PartialChannel
   PartialEmoji = luna.models.expressions.PartialEmoji
@@ -2263,7 +2266,7 @@ luna.models.command
     permissions: field
 
 luna.models.components
-  class ActionRow(*, components: list[luna.models.components.Button | luna.models.components.StringSelect | luna.models.components.TextInput | luna.models.components.UserSelect | luna.models.components.RoleSelect | luna.models.components.MentionableSelect | luna.models.components.ChannelSelect], id: int | msgspec.UnsetType = UNSET)
+  class ActionRow(*, components: list[luna.models.components.Button | luna.models.components.OverflowMenu | luna.models.components.StringSelect | luna.models.components.TextInput | luna.models.components.UserSelect | luna.models.components.RoleSelect | luna.models.components.MentionableSelect | luna.models.components.ChannelSelect], id: int | msgspec.UnsetType = UNSET)
     components: field
     id: field
   class Button(*, style: int, label: str | msgspec.UnsetType = UNSET, emoji: luna.models.expressions.PartialEmoji | msgspec.UnsetType = UNSET, custom_id: str | msgspec.UnsetType = UNSET, url: str | msgspec.UnsetType = UNSET, sku_id: int | msgspec.UnsetType = UNSET, disabled: bool = False, id: int | msgspec.UnsetType = UNSET)
@@ -2341,6 +2344,21 @@ luna.models.components
     min_values: field
     placeholder: field
     required: field
+  class MenuActionItem(*, label: str, style: int, custom_id: str | msgspec.UnsetType = UNSET, description: str | msgspec.UnsetType = UNSET, url: str | msgspec.UnsetType = UNSET, emoji: luna.models.expressions.PartialEmoji | msgspec.UnsetType = UNSET, disabled: bool = False, id: int | msgspec.UnsetType = UNSET)
+    custom_id: field
+    description: field
+    disabled: field
+    emoji: field
+    id: field
+    label: field
+    style: field
+    url: field
+  class OverflowMenu(*, groups: list[luna.models.components.OverflowMenuGroup], id: int | msgspec.UnsetType = UNSET)
+    groups: field
+    id: field
+  class OverflowMenuGroup(*, components: list[luna.models.components.MenuActionItem], label: str | msgspec.UnsetType = UNSET)
+    components: field
+    label: field
   class RadioGroup(*, custom_id: str, options: list[luna.models.components.ChoiceOption] = <factory>, required: bool = True, id: int | msgspec.UnsetType = UNSET)
     custom_id: field
     id: field
@@ -2355,7 +2373,7 @@ luna.models.components
     min_values: field
     placeholder: field
     required: field
-  class Section(*, components: list[luna.models.components.TextDisplay], accessory: luna.models.components.Button | luna.models.components.Thumbnail, id: int | msgspec.UnsetType = UNSET)
+  class Section(*, components: list[luna.models.components.TextDisplay], accessory: luna.models.components.Button | luna.models.components.Thumbnail | luna.models.components.OverflowMenu, id: int | msgspec.UnsetType = UNSET)
     accessory: field
     components: field
     id: field
@@ -4961,15 +4979,20 @@ luna.views
     message: property
     params: field
     values: property
+  class MenuItemStyle(*values)
+    DANGER: MenuItemStyle
+    DEFAULT: MenuItemStyle
   class View()
-    component(self, name: 'str', **params: 'str | int') -> 'ItemComponent'
+    component(self, name: 'str', **params: 'str | int') -> 'ViewComponent'
     interaction_check(self, ctx: 'ComponentContext[BotT]') -> 'bool'
     on_error(self, ctx: 'ComponentContext[BotT]', item: 'ViewItem[object, BotT]', error: 'Exception') -> 'None'
     rows(self, **params: 'str | int') -> 'list[ActionRow]'
-  class ViewItem(callback: 'ItemCallback[S, B]', prototype: 'ItemComponent', custom_id: 'str | None', row: 'int | None') -> 'None'
+  class ViewItem(callback: 'ItemCallback[S, B]', prototype: 'ItemComponent', custom_id: 'str | None', row: 'int | None', *, menu: 'str | None' = None, group: 'str | None' = None) -> 'None'
     callback: field
     custom_id: field
+    group: field
     match(self, custom_id: 'str') -> 'dict[str, str] | None'
+    menu: field
     name: field
     placeholders: property
     prototype: field
@@ -4983,6 +5006,7 @@ luna.views
     find(self, custom_id: 'str', message_id: 'int | None') -> '_Match[B] | None'
     remove(self, view: 'View[B]', *, message_id: 'int | None' = None) -> 'None'
   def button(label: 'str | None' = None, *, style: 'ButtonStyle' = <ButtonStyle.SECONDARY: 2>, emoji: 'PartialEmoji | None' = None, custom_id: 'str | None' = None, disabled: 'bool' = False, row: 'int | None' = None) -> 'Callable[[ItemCallback[S, B]], ViewItem[S, B]]'
+  def menu_item(label: 'str', *, menu: 'str', group: 'str | None' = None, style: 'MenuItemStyle' = <MenuItemStyle.DEFAULT: 1>, description: 'str | None' = None, emoji: 'PartialEmoji | None' = None, custom_id: 'str | None' = None, disabled: 'bool' = False, row: 'int | None' = None) -> 'Callable[[ItemCallback[S, B]], ViewItem[S, B]]'
   def select(kind: 'SelectKind' = 'string', *, options: 'Sequence[SelectOption]' = (), placeholder: 'str | None' = None, min_values: 'int' = 1, max_values: 'int' = 1, channel_types: 'Sequence[int] | None' = None, disabled: 'bool' = False, custom_id: 'str | None' = None, row: 'int | None' = None) -> 'Callable[[ItemCallback[S, B]], ViewItem[S, B]]'
 
 luna.voice

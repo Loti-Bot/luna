@@ -17,7 +17,17 @@ from typing import ClassVar
 import msgspec
 from msgspec import UNSET
 
-from luna.models import ActionRow, Button, Component, Container, Embed, MessagePayload, ModalPayload, Section
+from luna.models import (
+    ActionRow,
+    Button,
+    Component,
+    Container,
+    Embed,
+    MessagePayload,
+    ModalPayload,
+    OverflowMenu,
+    Section,
+)
 
 __all__ = (
     "Choice",
@@ -67,14 +77,25 @@ def _custom_ids(components: Sequence[Component]) -> Iterator[str]:
     for component in components:
         match component:
             case ActionRow(components=items):
-                # Link and premium buttons have no custom_id; every other item does.
-                yield from (item.custom_id for item in items if isinstance(item.custom_id, str))
+                for item in items:
+                    if isinstance(item, OverflowMenu):
+                        yield from _menu_ids(item)
+                    # Link and premium buttons have no custom_id; every other item does.
+                    elif isinstance(item.custom_id, str):
+                        yield item.custom_id
             case Section(accessory=Button(custom_id=str() as custom_id)):
                 yield custom_id
+            case Section(accessory=OverflowMenu() as menu):
+                yield from _menu_ids(menu)
             case Container(components=children):
                 yield from _custom_ids([c for c in children if isinstance(c, ActionRow | Section)])
             case _:
                 pass
+
+
+def _menu_ids(menu: OverflowMenu) -> Iterator[str]:
+    for group in menu.groups:
+        yield from (item.custom_id for item in group.components if isinstance(item.custom_id, str))
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,7 +121,7 @@ class _Carries:
         return isinstance(self.body.flags, int) and bool(self.body.flags & EPHEMERAL)
 
     def custom_ids(self) -> list[str]:
-        """The ``custom_id`` of every button and select, in layout order, ready for ``harness.click``."""
+        """The ``custom_id`` of every button, select and menu item, in layout order, ready for ``harness.click``."""
         return list(_custom_ids(self.components))
 
 
