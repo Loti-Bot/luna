@@ -1367,7 +1367,7 @@ luna.events
     location: field
     shard_id: field
     stack: field
-  class MessageCreate(*, id: int, channel_id: int, guild_id: int | None = None, author: luna.models.user.User, member: luna.models.member.Member | None = None, content: str = '', timestamp: datetime.datetime | None = None, edited_timestamp: datetime.datetime | None = None, tts: bool = False, mention_everyone: bool = False, mentions: list[luna.models.user.User] = <factory>, mention_roles: list[int] = <factory>, attachments: list[luna.models.message.Attachment] = <factory>, embeds: list[msgspec.Raw] = <factory>, components: list[msgspec.Raw] = <factory>, reactions: list[luna.models.message.Reaction] = <factory>, pinned: bool = False, webhook_id: int | None = None, type: int = 0, flags: int = 0, application_id: int | None = None, message_reference: luna.models.message.MessageReference | None = None, sticker_items: list[luna.models.expressions.StickerItem] = <factory>, poll: luna.models.message.Poll | None = None, thread: luna.models.channel.Channel | None = None, position: int | None = None, shard_id: int = -1)
+  class MessageCreate(*, id: int, channel_id: int, guild_id: int | None = None, author: luna.models.user.User, member: luna.models.member.Member | None = None, content: str = '', timestamp: datetime.datetime | None = None, edited_timestamp: datetime.datetime | None = None, tts: bool = False, mention_everyone: bool = False, mentions: list[luna.models.user.User] = <factory>, mention_roles: list[int] = <factory>, attachments: list[luna.models.message.Attachment] = <factory>, embeds: list[msgspec.Raw] = <factory>, components: list[msgspec.Raw] = <factory>, reactions: list[luna.models.message.Reaction] = <factory>, pinned: bool = False, webhook_id: int | None = None, type: int = 0, flags: int = 0, application_id: int | None = None, message_reference: luna.models.message.MessageReference | None = None, message_snapshots: list[luna.models.message.MessageSnapshot] = <factory>, sticker_items: list[luna.models.expressions.StickerItem] = <factory>, poll: luna.models.message.Poll | None = None, thread: luna.models.channel.Channel | None = None, position: int | None = None, shard_id: int = -1)
     add_reaction(self, emoji: 'str | PartialEmoji') -> 'None'
     application_id: field
     attachments: field
@@ -1396,6 +1396,7 @@ luna.events
     mention_roles: field
     mentions: field
     message_reference: field
+    message_snapshots: field
     pin(self, *, reason: 'str | None' = None) -> 'None'
     pinned: field
     poll: field
@@ -1767,6 +1768,7 @@ luna.models
   ForumTag = luna.models.channel.ForumTag
   ForumThread = luna.models.thread.ForumThread
   ForumThreadCreatePayload = luna.models.thread.ForumThreadCreatePayload
+  ForwardedMessage = luna.models.message.ForwardedMessage
   Gateway = luna.models.gateway.Gateway
   GatewayBot = luna.models.gateway.GatewayBot
   Guild = luna.models.guild.Guild
@@ -1818,6 +1820,7 @@ luna.models
   MessagePin = luna.models.message.MessagePin
   MessageReference = luna.models.message.MessageReference
   MessageSearch = luna.models.message.MessageSearch
+  MessageSnapshot = luna.models.message.MessageSnapshot
   ModalPayload = luna.models.interaction.ModalPayload
   Model = luna.models.base.Model
   Nameplate = luna.models.user.Nameplate
@@ -2036,7 +2039,7 @@ luna.models.audit_log
     reason: field
     target_id: field
     user_id: field
-  class AuditLogEntryInfo(*, application_id: int | None = None, auto_moderation_rule_name: str | None = None, auto_moderation_rule_trigger_type: str | None = None, channel_id: int | None = None, count: str | None = None, delete_member_days: str | None = None, id: int | None = None, members_removed: str | None = None, message_id: int | None = None, role_name: str | None = None, type: str | None = None, integration_type: str | None = None)
+  class AuditLogEntryInfo(*, application_id: int | None = None, auto_moderation_rule_name: str | None = None, auto_moderation_rule_trigger_type: str | None = None, channel_id: int | None = None, count: str | None = None, delete_member_days: str | None = None, id: int | None = None, members_removed: str | None = None, message_id: int | None = None, role_name: str | None = None, status: str | None = None, type: str | None = None, integration_type: str | None = None)
     application_id: field
     auto_moderation_rule_name: field
     auto_moderation_rule_trigger_type: field
@@ -2048,6 +2051,7 @@ luna.models.audit_log
     members_removed: field
     message_id: field
     role_name: field
+    status: field
     type: field
 
 luna.models.base
@@ -3007,7 +3011,16 @@ luna.models.message
     text: field
   class EmbedImage(*, url: str)
     url: field
-  class Message(*, id: int, channel_id: int, guild_id: int | None = None, author: luna.models.user.User, member: luna.models.member.Member | None = None, content: str = '', timestamp: datetime.datetime | None = None, edited_timestamp: datetime.datetime | None = None, tts: bool = False, mention_everyone: bool = False, mentions: list[luna.models.user.User] = <factory>, mention_roles: list[int] = <factory>, attachments: list[luna.models.message.Attachment] = <factory>, embeds: list[msgspec.Raw] = <factory>, components: list[msgspec.Raw] = <factory>, reactions: list[luna.models.message.Reaction] = <factory>, pinned: bool = False, webhook_id: int | None = None, type: int = 0, flags: int = 0, application_id: int | None = None, message_reference: luna.models.message.MessageReference | None = None, sticker_items: list[luna.models.expressions.StickerItem] = <factory>, poll: luna.models.message.Poll | None = None, thread: luna.models.channel.Channel | None = None, position: int | None = None)
+  class ForwardedMessage(*, content: str = '', timestamp: datetime.datetime | None = None, edited_timestamp: datetime.datetime | None = None, attachments: list[luna.models.message.Attachment] = <factory>, embeds: list[msgspec.Raw] = <factory>, sticker_items: list[luna.models.expressions.StickerItem] = <factory>, flags: int = 0, type: int = 0)
+    attachments: field
+    content: field
+    edited_timestamp: field
+    embeds: field
+    flags: field
+    sticker_items: field
+    timestamp: field
+    type: field
+  class Message(*, id: int, channel_id: int, guild_id: int | None = None, author: luna.models.user.User, member: luna.models.member.Member | None = None, content: str = '', timestamp: datetime.datetime | None = None, edited_timestamp: datetime.datetime | None = None, tts: bool = False, mention_everyone: bool = False, mentions: list[luna.models.user.User] = <factory>, mention_roles: list[int] = <factory>, attachments: list[luna.models.message.Attachment] = <factory>, embeds: list[msgspec.Raw] = <factory>, components: list[msgspec.Raw] = <factory>, reactions: list[luna.models.message.Reaction] = <factory>, pinned: bool = False, webhook_id: int | None = None, type: int = 0, flags: int = 0, application_id: int | None = None, message_reference: luna.models.message.MessageReference | None = None, message_snapshots: list[luna.models.message.MessageSnapshot] = <factory>, sticker_items: list[luna.models.expressions.StickerItem] = <factory>, poll: luna.models.message.Poll | None = None, thread: luna.models.channel.Channel | None = None, position: int | None = None)
     add_reaction(self, emoji: 'str | PartialEmoji') -> 'None'
     application_id: field
     attachments: field
@@ -3036,6 +3049,7 @@ luna.models.message
     mention_roles: field
     mentions: field
     message_reference: field
+    message_snapshots: field
     pin(self, *, reason: 'str | None' = None) -> 'None'
     pinned: field
     poll: field
@@ -3080,6 +3094,8 @@ luna.models.message
     messages: field
     threads: field
     total_results: field
+  class MessageSnapshot(*, message: luna.models.message.ForwardedMessage)
+    message: field
   class PinList(*, items: list[luna.models.message.MessagePin] = <factory>, has_more: bool = False)
     has_more: field
     items: field
