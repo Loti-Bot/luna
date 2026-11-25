@@ -10,6 +10,9 @@ from luna.models import (
     Label,
     MediaGallery,
     MediaGalleryItem,
+    MenuActionItem,
+    OverflowMenu,
+    OverflowMenuGroup,
     RadioGroup,
     Section,
     Separator,
@@ -68,3 +71,40 @@ def test_only_layout_components_need_the_v2_flag() -> None:
     row = ActionRow(components=[Button(style=1, label="ok", custom_id="ok")])
     assert not needs_components_v2([row])
     assert needs_components_v2([row, TextDisplay(content="hi")])
+
+
+def test_overflow_menu_encodes_and_needs_the_v2_flag() -> None:
+    menu = OverflowMenu(
+        groups=[
+            OverflowMenuGroup(
+                label="Manage",
+                components=[
+                    MenuActionItem(label="Rename", style=1, custom_id="rename", description="Pick a new name"),
+                    MenuActionItem(label="Delete", custom_id="delete", style=2),
+                ],
+            ),
+            OverflowMenuGroup(components=[MenuActionItem(label="Docs", style=3, url="https://example.com")]),
+        ]
+    )
+    assert msgspec.json.decode(msgspec.json.encode(menu)) == {
+        "type": 25,
+        "groups": [
+            {
+                "label": "Manage",
+                "components": [
+                    {
+                        "type": 26,
+                        "label": "Rename",
+                        "style": 1,
+                        "custom_id": "rename",
+                        "description": "Pick a new name",
+                    },
+                    {"type": 26, "label": "Delete", "style": 2, "custom_id": "delete"},
+                ],
+            },
+            {"components": [{"type": 26, "label": "Docs", "style": 3, "url": "https://example.com"}]},
+        ],
+    }
+    assert needs_components_v2([ActionRow(components=[Button(style=1, label="ok", custom_id="ok"), menu])])
+    section = Section(components=[TextDisplay(content="Server")], accessory=menu)
+    assert msgspec.json.decode(msgspec.json.encode(section))["accessory"]["type"] == 25

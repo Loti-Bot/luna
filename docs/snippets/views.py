@@ -7,7 +7,7 @@ from typing import override
 from luna import Bot, Cog, Context
 from luna.commands import hybrid_command
 from luna.models import Button, Container, Section, SelectOption, TextDisplay
-from luna.views import ButtonStyle, ComponentContext, View, button, select
+from luna.views import ButtonStyle, ComponentContext, MenuItemStyle, View, button, menu_item, select
 
 TICKETS: dict[int, str] = {}
 
@@ -95,3 +95,32 @@ class Cards(Cog[Bot]):
 
 
 # [/docs:layout]
+
+
+# [docs:menu]
+class ServerCard(View[Bot]):
+    @button("Join", style=ButtonStyle.PRIMARY, custom_id="server:join:{server}")
+    async def join(self, ctx: ComponentContext[Bot]) -> None:
+        _ = await ctx.interaction.respond(f"Joining server {ctx.params['server']}.", ephemeral=True)
+
+    @menu_item("Rename", menu="manage", group="Edit", custom_id="server:rename:{server}")
+    async def rename(self, ctx: ComponentContext[Bot]) -> None:
+        _ = await ctx.interaction.respond("What should it be called?", ephemeral=True)
+
+    @menu_item("Delete", menu="manage", group="Edit", style=MenuItemStyle.DANGER, custom_id="server:delete:{server}")
+    async def delete(self, ctx: ComponentContext[Bot]) -> None:
+        _ = await ctx.interaction.update_message(components=[TextDisplay(content="Deleted.")])
+
+    @menu_item("Report", menu="manage", description="Tell the moderators", custom_id="server:report:{server}")
+    async def report(self, ctx: ComponentContext[Bot]) -> None:
+        _ = await ctx.interaction.respond("Reported.", ephemeral=True)
+
+
+class Servers(Cog[Bot]):
+    @hybrid_command(description="Show a server")
+    async def server(self, ctx: Context[Bot], number: int) -> None:
+        # The menu makes this a Components v2 message, so the text goes in a TextDisplay.
+        _ = await ctx.send(components=[TextDisplay(content=f"Server #{number}"), *ServerCard().rows(server=number)])
+
+
+# [/docs:menu]
