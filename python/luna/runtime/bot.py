@@ -297,9 +297,7 @@ class Bot:
         self._redis = None
         self._cluster = ClusterClient(lambda: (self._shard_ids, self._shard_count), settings=MeshSettings.from_env())
         self._budget = (
-            RestBudget(self._cluster, self._rest.native, global_total, workers)
-            if rest.shared_budget and workers > 1
-            else None
+            RestBudget(self._cluster, self._rest.native, global_total) if rest.shared_budget and workers > 1 else None
         )
         self._manager = None
         self._application_id = None

@@ -84,17 +84,15 @@ class RestBudget:
     _cluster: ClusterClient
     _rest: RestClient
     _total: int
-    _expected: int
     _reports: dict[int, deque[tuple[float, float]]]
     _task: asyncio.Task[None] | None
     _counted: tuple[float, int] | None
     share: int
 
-    def __init__(self, cluster: ClusterClient, rest: RestClient, total: int, clusters: int) -> None:
+    def __init__(self, cluster: ClusterClient, rest: RestClient, total: int) -> None:
         self._cluster = cluster
         self._rest = rest
         self._total = total
-        self._expected = clusters
         self._reports = {}
         self._task = None
         self._counted = None
@@ -148,7 +146,9 @@ class RestBudget:
     def rebalance(self) -> int:
         clusters = self._cluster.clusters
         # Until the peer table arrives a worker sees only itself, and would take the whole limit.
-        if len(clusters) < self._expected:
+        # LUNA_CLUSTER_COUNT can't say how many to expect: it counts the workers alive at spawn,
+        # old ones included during a rolling restart.
+        if len(clusters) < 2:  # noqa: PLR2004
             return self.share
         shares = allocate(self._total, clusters, self.demands())
         mine = shares.get(self._cluster.id, self.share)

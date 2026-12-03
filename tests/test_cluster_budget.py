@@ -81,7 +81,7 @@ def test_a_busy_cluster_raises_its_own_share_after_a_round() -> None:
             http = HTTPClient(native)
             # Cluster 6 still runs an older release and answers with an error.
             clusters = _Clusters(2, list(range(7)), {0: 0.0, 1: 0.0, 3: 0.0, 4: 0.0, 5: 0.0, 6: None})
-            budget = RestBudget(clusters, native, 49, 7)
+            budget = RestBudget(clusters, native, 49)
             _ = budget.measure()
             _ = await asyncio.gather(
                 *(http.raw(Route.of("GET", "/channels/{channel_id}", channel_id=i)) for i in range(7))
@@ -95,8 +95,18 @@ def test_a_busy_cluster_raises_its_own_share_after_a_round() -> None:
     asyncio.run(main())
 
 
-def test_no_share_changes_until_every_cluster_is_known() -> None:
+def test_no_share_changes_until_the_peer_table_arrives() -> None:
     native = RestClient("t", global_per_second=7)
-    budget = RestBudget(_Clusters(0, [0], {}), native, 49, 7)
+    budget = RestBudget(_Clusters(0, [0], {}), native, 49)
     assert budget.rebalance() == 7
     assert native.stats().global_per_second == 7
+
+
+def test_shares_move_once_peers_are_known_whatever_the_spawn_count_said() -> None:
+    # During a rolling restart LUNA_CLUSTER_COUNT counts old workers too (8 for 7 clusters).
+    native = RestClient("t", global_per_second=50 // 8)
+    budget = RestBudget(_Clusters(0, list(range(7)), {}), native, 50)
+    for cluster in range(7):
+        budget._record(cluster, 0.0)  # pyright: ignore[reportPrivateUsage]
+    assert budget.rebalance() == 50 // 7 + (1 if 50 % 7 else 0)
+    assert native.stats().global_per_second == budget.share
