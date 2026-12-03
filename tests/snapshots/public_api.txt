@@ -250,7 +250,7 @@ luna.cluster.autoscale
   def decide(policy: 'AutoScalePolicy', shard_count: 'int', clusters: 'int', gateway: 'GatewayBot') -> 'ScaleDecision | None'
 
 luna.cluster.budget
-  class RestBudget(cluster: 'ClusterClient', rest: 'RestClient', total: 'int', clusters: 'int') -> 'None'
+  class RestBudget(cluster: 'ClusterClient', rest: 'RestClient', total: 'int') -> 'None'
     demands(self) -> 'dict[int, float]'
     exchange(self) -> 'None'
     measure(self) -> 'float'
@@ -4474,7 +4474,7 @@ luna.rest.transport
 
 luna.rest.urgency
   def is_urgent() -> 'bool'
-  def urgent(enabled: 'bool' = True) -> 'Iterator[None]'
+  def urgent(enabled: 'bool' = True) -> 'Generator[None]'
 
 luna.runtime
   Activity = luna.runtime.config.Activity
