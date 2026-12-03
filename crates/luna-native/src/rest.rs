@@ -8,7 +8,7 @@ use pyo3::pybacked::PyBackedBytes;
 use pyo3::types::PyBytes;
 
 use luna_core::http::{Attachment, Auth, RestClient as CoreClient, RestConfig, RestRequest};
-use luna_core::ratelimit::{InvalidRequestConfig, Route};
+use luna_core::ratelimit::{InvalidRequestConfig, Lane, Route};
 
 use crate::errors;
 
@@ -57,6 +57,15 @@ pub struct RestStats {
     invalid_limit: u32,
     buckets: usize,
     token_rejected: bool,
+    /// This process's current share of the global limit, per second.
+    global_per_second: u32,
+    urgent_requests: u64,
+    urgent_queued: usize,
+    /// Seconds urgent requests spent waiting for the global limit, summed.
+    urgent_waited: f64,
+    normal_requests: u64,
+    normal_queued: usize,
+    normal_waited: f64,
 }
 
 #[pyclass(frozen, module = "luna._native")]
@@ -118,7 +127,7 @@ impl RestClient {
     /// `headers` only accepts `x-` names.
     #[pyo3(signature = (
         method, template, params, *, query = Vec::new(), json = None, form = Vec::new(), files = Vec::new(),
-        reason = None, authenticated = true, bearer = None, headers = Vec::new(),
+        reason = None, authenticated = true, bearer = None, headers = Vec::new(), urgent = false,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn request<'py>(
@@ -135,6 +144,7 @@ impl RestClient {
         authenticated: bool,
         bearer: Option<String>,
         headers: Vec<(String, String)>,
+        urgent: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let refs: Vec<(&str, &str)> = params.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         let route = Route::new(method, template, &refs).map_err(|e| errors::InvalidRoute::new_err(e.to_string()))?;
@@ -154,6 +164,7 @@ impl RestClient {
             })
             .collect();
         req.reason = reason;
+        req.lane = if urgent { Lane::Urgent } else { Lane::Normal };
         req = match (bearer, authenticated) {
             (Some(token), true) => req.with_bearer(&token).map_err(errors::rest)?,
             (Some(_), false) => {
@@ -201,7 +212,19 @@ impl RestClient {
             invalid_limit: s.invalid_limit,
             buckets: s.buckets,
             token_rejected: s.token_rejected,
+            global_per_second: s.global.per_second,
+            urgent_requests: s.global.urgent.requests,
+            urgent_queued: s.global.urgent.queued,
+            urgent_waited: s.global.urgent.waited.as_secs_f64(),
+            normal_requests: s.global.normal.requests,
+            normal_queued: s.global.normal.queued,
+            normal_waited: s.global.normal.waited.as_secs_f64(),
         }
+    }
+
+    /// Moves this client's share of the global limit, for workers that split one token's budget.
+    fn set_global_per_second(&self, per_second: u32) {
+        self.inner.set_global_per_second(per_second);
     }
 
     /// Drops idle rate limit buckets. Returns how many were removed.

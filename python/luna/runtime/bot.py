@@ -32,6 +32,7 @@ from luna._native import (
 )
 from luna._native import RedisStore as NativeRedis
 from luna.cache import CachePolicy
+from luna.cluster.budget import RestBudget
 from luna.cluster.mesh import ClusterClient, MeshSettings
 from luna.cluster.worker import run_worker, supervised
 from luna.commands import (
@@ -81,6 +82,7 @@ from luna.models import AllowedMentions, Interaction, InteractionOption, User
 from luna.models._state import bind
 from luna.rest import HTTPClient, Route
 from luna.rest.transport import query
+from luna.rest.urgency import urgent
 from luna.runtime.config import Presence, RestConfig, ShardConfig, SnapshotConfig, WatchdogConfig
 from luna.runtime.intents import Intents
 from luna.runtime.watchdog import BlockReport, LoopWatchdog
@@ -183,6 +185,7 @@ class Bot:
     _redis_prefix: str
     _redis: NativeRedis | None
     _cluster: ClusterClient
+    _budget: RestBudget | None
     _manager: ShardManager | None
     _application_id: int | None
     _shard_count: int
@@ -230,6 +233,7 @@ class Bot:
         # request ban is per IP, so only the workers on this host split that one.
         workers = max(1, int(os.environ.get("LUNA_CLUSTER_COUNT", "1")))
         host_workers = max(1, int(os.environ.get("LUNA_HOST_CLUSTER_COUNT", str(workers))))
+        global_total = int(os.environ.get("LUNA_GLOBAL_PER_SECOND", "0")) or rest.global_per_second
         self.token = token
         self.intents = intents if intents is not None else Intents.default()
         self._prefix = prefix
@@ -243,7 +247,7 @@ class Bot:
             RestClient(
                 token,
                 base_url=rest.base_url,
-                global_per_second=max(1, rest.global_per_second // workers),
+                global_per_second=max(1, global_total // workers),
                 invalid_limit=max(1, 10_000 // host_workers),
                 invalid_warn_ratio=rest.invalid_warn_ratio,
                 invalid_halt_ratio=rest.invalid_halt_ratio,
@@ -292,6 +296,11 @@ class Bot:
         self._redis_prefix = redis_prefix
         self._redis = None
         self._cluster = ClusterClient(lambda: (self._shard_ids, self._shard_count), settings=MeshSettings.from_env())
+        self._budget = (
+            RestBudget(self._cluster, self._rest.native, global_total, workers)
+            if rest.shared_budget and workers > 1
+            else None
+        )
         self._manager = None
         self._application_id = None
         self._shard_count = 0
@@ -360,6 +369,11 @@ class Bot:
     def cluster(self) -> ClusterClient:
         """Requests and messages to the bot's other clusters. See :mod:`luna.cluster.mesh`."""
         return self._cluster
+
+    @property
+    def rest_budget(self) -> RestBudget | None:
+        """How this cluster shares the global REST limit, or ``None`` when it runs alone."""
+        return self._budget
 
     @property
     def scheduler(self) -> Scheduler:
@@ -660,6 +674,9 @@ class Bot:
                 self._scheduler.store.attach(self._redis)
         await self._metrics.start()
         await self._cluster.start()
+        # Without a mesh node there is nobody to share with; the even split stays.
+        if self._budget is not None and self._cluster.address is not None:
+            self._budget.start()
         match self._jishaku_option:
             case False:
                 pass
@@ -941,6 +958,8 @@ class Bot:
                     await task
             if self._watchdog is not None:
                 self._watchdog.stop()
+            if self._budget is not None:
+                await self._budget.stop()
             # Last, so a frozen worker keeps answering other clusters until it exits.
             await self._cluster.close()
             await self._metrics.close()
@@ -1022,14 +1041,19 @@ class Bot:
             _log.warning("could not decode %s: %s", name, e)
             return
         event.shard_id = ev.shard_id
+        if isinstance(event, InteractionCreate):
+            # Someone is waiting on every answer to an interaction, listeners' included.
+            with urgent():
+                await self.dispatch(event)
+                await self._spawn(self.process_interaction(event), "interaction")
+            return
         await self.dispatch(event)
         if isinstance(event, MessageCreate) and (self._prefix is not None or self.mention_prefix):
             # With static prefixes, plain chat is ruled out here instead of in a task per message.
             prefixes = self._static_sorted_prefixes()
             if prefixes is None or _may_be_command(event, prefixes):
-                await self._spawn(self.process_message(event), "command")
-        elif isinstance(event, InteractionCreate):
-            await self._spawn(self.process_interaction(event), "interaction")
+                with urgent():
+                    await self._spawn(self.process_message(event), "command")
 
     async def process_message(self, message: MessageCreate) -> None:
         if message.author.bot or message.webhook_id is not None or not message.content:

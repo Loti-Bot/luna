@@ -30,6 +30,9 @@ class ShardConfig:
 class RestConfig:
     base_url: str | None = None
     global_per_second: int = 50
+    """Discord's global limit for the whole token. ``LUNA_GLOBAL_PER_SECOND`` overrides it."""
+    shared_budget: bool = True
+    """Clusters share the global limit by demand instead of splitting it evenly."""
     invalid_warn_ratio: float = 0.5
     invalid_halt_ratio: float = 0.9
     """Requests stop at this fraction of Discord's 10,000 invalid requests per 10 minutes."""

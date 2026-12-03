@@ -15,8 +15,8 @@ use sha2::{Digest, Sha256};
 
 use crate::ratelimit::bucket::{parse_seconds, seconds};
 use crate::ratelimit::{
-    BucketHeaders, Buckets, GlobalLimiter, GuardState, InvalidKind, InvalidRequestConfig, InvalidRequestGuard,
-    InvalidSnapshot, Route, RouteError,
+    BucketHeaders, Buckets, GlobalLimiter, GlobalStats, GuardState, InvalidKind, InvalidRequestConfig,
+    InvalidRequestGuard, InvalidSnapshot, Lane, Route, RouteError,
 };
 
 pub const DEFAULT_BASE_URL: &str = "https://discord.com/api/v10";
@@ -98,6 +98,8 @@ pub struct RestRequest {
     pub files: Vec<Attachment>,
     pub reason: Option<String>,
     pub auth: Auth,
+    /// Which queue of the global limiter the request waits in when the limit is reached.
+    pub lane: Lane,
     /// Extra `x-` headers, added through [`RestRequest::with_header`] only.
     headers: Vec<(HeaderName, HeaderValue)>,
 }
@@ -113,6 +115,7 @@ impl RestRequest {
             files: Vec::new(),
             reason: None,
             auth: Auth::Bot,
+            lane: Lane::Normal,
             headers: Vec::new(),
         }
     }
@@ -212,6 +215,7 @@ pub struct RestStats {
     pub invalid_limit: u32,
     pub buckets: usize,
     pub token_rejected: bool,
+    pub global: GlobalStats,
 }
 
 #[derive(Deserialize)]
@@ -301,7 +305,13 @@ impl RestClient {
             invalid_limit: self.config.invalid.limit,
             buckets: self.buckets.len(),
             token_rejected: self.token_rejected.load(Ordering::Relaxed),
+            global: self.global.stats(),
         }
+    }
+
+    /// Moves this client's share of the global limit, for processes that split one token's budget.
+    pub fn set_global_per_second(&self, per_second: u32) {
+        self.global.set_per_second(per_second);
     }
 
     #[must_use]
@@ -381,7 +391,7 @@ impl RestClient {
         loop {
             self.preflight(&req)?;
             if !req.route.exempt_from_global() {
-                self.global.acquire().await;
+                self.global.acquire(req.lane).await;
             }
             let ticket = self.buckets.acquire(&req.route).await;
             let builder = self.build(&req)?;

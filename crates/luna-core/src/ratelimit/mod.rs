@@ -14,6 +14,6 @@ pub mod invalid;
 pub mod route;
 
 pub use bucket::{BucketHeaders, Buckets};
-pub use global::GlobalLimiter;
+pub use global::{GlobalLimiter, GlobalStats, Lane, LaneStats};
 pub use invalid::{GuardState, InvalidKind, InvalidRequestConfig, InvalidRequestGuard, InvalidSnapshot};
 pub use route::{Route, RouteError};

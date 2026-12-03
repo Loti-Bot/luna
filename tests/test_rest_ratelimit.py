@@ -13,7 +13,7 @@ import pytest
 
 from luna._native import RestClient
 from luna.errors import RateLimited, RequestsHalted
-from luna.rest import File, HTTPClient, Route
+from luna.rest import File, HTTPClient, Route, urgent
 from tests.fakes import FakeDiscord, Reply
 
 OK = b'{"ok": true}'
@@ -223,3 +223,47 @@ class _Ok(BaseHTTPRequestHandler):
     @override
     def log_message(self, format: str, *args: object) -> None:
         pass
+
+
+def test_urgent_requests_overtake_queued_background_requests() -> None:
+    async def main() -> None:
+        async with FakeDiscord(lambda _m, _p: (200, {}, OK)) as fake:
+            http = HTTPClient(RestClient("t", base_url=fake.base_url, global_per_second=2))
+            finished: list[str] = []
+
+            async def send(name: str, channel: int) -> None:
+                _ = await http.raw(_route(channel))
+                finished.append(name)
+
+            await send("first", 1)
+            await send("second", 2)
+            background = [asyncio.create_task(send(f"background {i}", 10 + i)) for i in range(3)]
+            await asyncio.sleep(0.05)
+            with urgent():
+                reply = asyncio.create_task(send("reply", 20))
+            _ = await asyncio.gather(*background, reply)
+            # Two slots free up together, so the reply races background 0 but beats the rest.
+            assert finished.index("reply") < finished.index("background 1"), finished
+            stats = http.stats()
+            assert (stats.urgent_requests, stats.normal_requests) == (1, 5)
+            assert (stats.urgent_queued, stats.normal_queued) == (0, 0)
+            assert stats.normal_waited > stats.urgent_waited
+
+    asyncio.run(main())
+
+
+def test_a_raised_share_lets_queued_requests_go_at_once() -> None:
+    async def main() -> None:
+        async with FakeDiscord(lambda _m, _p: (200, {}, OK)) as fake:
+            native = RestClient("t", base_url=fake.base_url, global_per_second=1)
+            http = HTTPClient(native)
+            _ = await http.raw(_route(1))
+            queued = asyncio.create_task(http.raw(_route(2)))
+            await asyncio.sleep(0.05)
+            start = time.perf_counter()
+            native.set_global_per_second(10)
+            assert await queued == OK
+            assert time.perf_counter() - start < 0.5, "waited out the old one-second window"
+            assert http.stats().global_per_second == 10
+
+    asyncio.run(main())
