@@ -249,6 +249,16 @@ luna.cluster.autoscale
     shard_count: field
   def decide(policy: 'AutoScalePolicy', shard_count: 'int', clusters: 'int', gateway: 'GatewayBot') -> 'ScaleDecision | None'
 
+luna.cluster.budget
+  class RestBudget(cluster: 'ClusterClient', rest: 'RestClient', total: 'int', clusters: 'int') -> 'None'
+    demands(self) -> 'dict[int, float]'
+    exchange(self) -> 'None'
+    measure(self) -> 'float'
+    rebalance(self) -> 'int'
+    start(self) -> 'None'
+    stop(self) -> 'None'
+  def allocate(total: 'int', clusters: 'Iterable[int]', demands: 'Mapping[int, float]') -> 'dict[int, int]'
+
 luna.cluster.link
   class Kill(key: str)
     key: field
@@ -3688,6 +3698,8 @@ luna.rest
   MessageSearchQuery = luna.rest.endpoints.messages.MessageSearchQuery
   OAuth2Client = luna.rest.oauth2.OAuth2Client
   Route = luna.rest.route.Route
+  is_urgent = luna.rest.urgency.is_urgent
+  urgent = luna.rest.urgency.urgent
 
 luna.rest.client
   class HTTPClient(native: 'RestClient') -> 'None'
@@ -4460,6 +4472,10 @@ luna.rest.transport
   def decoder(kind: 'type[T]') -> 'msgspec.json.Decoder[T]'
   def query(**values: 'QueryValue') -> 'list[tuple[str, str]]'
 
+luna.rest.urgency
+  def is_urgent() -> 'bool'
+  def urgent(enabled: 'bool' = True) -> 'Iterator[None]'
+
 luna.runtime
   Activity = luna.runtime.config.Activity
   Intents = luna.runtime.intents.Intents
@@ -4515,6 +4531,7 @@ luna.runtime.bot
     remove_loop(self, task: 'Loop') -> 'None'
     remove_view(self, view: 'View[Self]', *, message_id: 'int | None' = None) -> 'None'
     rest: property
+    rest_budget: property
     restore_snapshot(self) -> 'list[SessionState]'
     run(self) -> 'None'
     scheduler: property
@@ -4545,12 +4562,13 @@ luna.runtime.config
     since: field
     status: field
     to_json(self) -> 'str'
-  class RestConfig(base_url: 'str | None' = None, global_per_second: 'int' = 50, invalid_warn_ratio: 'float' = 0.5, invalid_halt_ratio: 'float' = 0.9, max_retries: 'int' = 3, timeout: 'float' = 30.0) -> None
+  class RestConfig(base_url: 'str | None' = None, global_per_second: 'int' = 50, shared_budget: 'bool' = True, invalid_warn_ratio: 'float' = 0.5, invalid_halt_ratio: 'float' = 0.9, max_retries: 'int' = 3, timeout: 'float' = 30.0) -> None
     base_url: field
     global_per_second: field
     invalid_halt_ratio: field
     invalid_warn_ratio: field
     max_retries: field
+    shared_budget: field
     timeout: field
   class ShardConfig(count: 'int | None' = None, ids: 'Sequence[int] | None' = None, compress: 'bool' = True, compression: "Literal['zlib-stream', 'zstd-stream']" = 'zlib-stream', large_threshold: 'int' = 250, identify_reserve: 'int' = 10, event_buffer: 'int' = 8192, max_message_size: 'int' = 134217728) -> None
     compress: field

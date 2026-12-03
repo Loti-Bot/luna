@@ -15,6 +15,7 @@ import msgspec
 from luna._native import RestClient, RestResponse, RestStats
 from luna.errors import http_error
 from luna.rest.route import File, Route
+from luna.rest.urgency import is_urgent
 
 __all__ = ("Transport", "decoder", "query")
 
@@ -113,6 +114,7 @@ class Transport:
             authenticated=authenticated,
             bearer=self._bearer if authenticated else None,
             headers=headers,
+            urgent=is_urgent(),
         )
         if 200 <= response.status < 300:  # noqa: PLR2004
             return response
