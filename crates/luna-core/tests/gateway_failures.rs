@@ -293,18 +293,44 @@ async fn missed_heartbeat_ack_is_a_zombie_and_resumes() {
 
     let mut peer = ready_peer(&gateway, &resume.url).await;
     peer.dispatch(2, "TYPING_START", json!({"channel_id": "1", "user_id": "2", "timestamp": 0})).await;
-    // Never acknowledge: the next beat must notice and drop the connection instead of beating.
+    // Never acknowledge: one late ACK is tolerated with another beat, the second drops the connection.
     let Inbound::Json(beat) = peer.recv().await else { panic!("expected a heartbeat") };
     assert_eq!(beat["op"], 1);
     let unacked_at = Instant::now();
+    let Inbound::Json(again) = peer.recv().await else { panic!("expected a second heartbeat") };
+    assert_eq!(again["op"], 1);
+    assert!(unacked_at.elapsed().abs_diff(INTERVAL) < SLACK, "second beat after {:?}", unacked_at.elapsed());
     let closed = peer.recv().await;
     assert_resumable_close(&closed);
-    assert!(unacked_at.elapsed().abs_diff(INTERVAL) < SLACK, "zombie detected after {:?}", unacked_at.elapsed());
+    let zombie_after = INTERVAL * 2;
+    assert!(unacked_at.elapsed().abs_diff(zombie_after) < SLACK, "zombie detected after {:?}", unacked_at.elapsed());
 
     let mut peer = expect_resume(&resume, 2).await;
-    assert!(unacked_at.elapsed() < INTERVAL + Duration::from_secs(1), "resume must not wait for a backoff");
+    assert!(unacked_at.elapsed() < zombie_after + Duration::from_secs(1), "resume must not wait for a backoff");
     peer.dispatch(3, "RESUMED", json!({})).await;
     wait_status(&mut events, 0, ShardStatus::Resumed).await;
+    manager.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_late_heartbeat_ack_keeps_the_connection() {
+    let gateway = Gateway::bind().await;
+    let resume = Gateway::bind().await;
+    let manager = manager(&gateway.url);
+    manager.start(Vec::new()).unwrap();
+
+    let mut peer = ready_peer(&gateway, &resume.url).await;
+    let Inbound::Json(beat) = peer.recv().await else { panic!("expected a heartbeat") };
+    assert_eq!(beat["op"], 1);
+    // The first ACK is lost; the one for the next beat arrives, so nothing reconnects.
+    let Inbound::Json(again) = peer.recv().await else { panic!("expected a second heartbeat") };
+    assert_eq!(again["op"], 1);
+    peer.send(&json!({"op": 11})).await;
+    let Inbound::Json(third) = peer.recv().await else { panic!("expected the connection to stay up") };
+    assert_eq!(third["op"], 1);
+    peer.send(&json!({"op": 11})).await;
+    let Inbound::Json(fourth) = peer.recv().await else { panic!("expected the connection to stay up") };
+    assert_eq!(fourth["op"], 1);
     manager.shutdown().await;
 }
 
