@@ -35,6 +35,9 @@ const MAX_OUTGOING: usize = 4096;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Client close code used when the session must stay resumable. 1000 and 1001 end it.
 const RESUMABLE_CLOSE: u16 = 4000;
+/// A resume Discord refuses costs one of the day's 1000 session starts, and running out resets
+/// the token, so a late ACK on a briefly lossy network gets one more interval.
+const MAX_MISSED_ACKS: u32 = 2;
 const BACKOFF_BASE: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
 /// How long a connection must stay up after READY or RESUMED before it resets the backoff.
@@ -423,6 +426,7 @@ struct Conn<'a> {
     received_seq: Option<u64>,
     handled_seq: Option<u64>,
     acked: bool,
+    missed_acks: u32,
     heartbeat_sent: Option<Instant>,
     established_at: Option<Instant>,
 }
@@ -577,6 +581,7 @@ async fn connect(
         received_seq: session.as_ref().map(|s| s.sequence),
         handled_seq: session.as_ref().map(|s| s.sequence),
         acked: true,
+        missed_acks: 0,
         heartbeat_sent: None,
         established_at: None,
     };
@@ -607,9 +612,13 @@ async fn connect(
             biased;
             () = sleep_until(next_beat) => {
                 if !conn.acked {
-                    tracing::warn!(shard = id, "heartbeat not acknowledged; reconnecting");
-                    conn.close(RESUMABLE_CLOSE).await;
-                    break Exit::Reconnect { resume: true, delay: Duration::ZERO };
+                    conn.missed_acks += 1;
+                    if conn.missed_acks >= MAX_MISSED_ACKS {
+                        tracing::warn!(shard = id, missed = conn.missed_acks, "heartbeat not acknowledged; reconnecting");
+                        conn.close(RESUMABLE_CLOSE).await;
+                        break Exit::Reconnect { resume: true, delay: Duration::ZERO };
+                    }
+                    tracing::info!(shard = id, "heartbeat not acknowledged yet; beating again before reconnecting");
                 }
                 conn.acked = false;
                 next_beat += interval;
@@ -799,6 +808,7 @@ async fn handle(
         }
         11 => {
             conn.acked = true;
+            conn.missed_acks = 0;
             if let Some(sent) = conn.heartbeat_sent {
                 let ms = u64::try_from(sent.elapsed().as_millis()).unwrap_or(u64::MAX - 1);
                 ctx.info.latency_ms.store(ms, Ordering::Relaxed);

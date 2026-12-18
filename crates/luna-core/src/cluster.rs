@@ -177,12 +177,26 @@ pub mod redis_backend {
         store: RedisStore,
         limit: SessionStartLimit,
         reserve: u32,
+        reset_at: tokio::time::Instant,
     }
 
     impl RedisIdentifyGate {
         #[must_use]
         pub fn new(store: RedisStore, limit: SessionStartLimit, reserve: u32) -> Self {
-            Self { store, limit, reserve }
+            let reset_at = tokio::time::Instant::now() + limit.reset_after;
+            Self { store, limit, reserve, reset_at }
+        }
+
+        /// The count and lifetime to give the counter when no process has it. `limit` was read
+        /// when this process started, possibly days ago: once Discord's window has passed since,
+        /// the day starts afresh with every start, and until then the counter must expire with it.
+        fn seed(&self) -> (u32, Duration) {
+            let now = tokio::time::Instant::now();
+            if now < self.reset_at {
+                (self.limit.remaining, self.reset_at - now)
+            } else {
+                (self.limit.total, Duration::from_hours(24))
+            }
         }
 
         async fn acquire_inner(&self, shard_id: u32) -> Result<(), GateError> {
@@ -208,10 +222,11 @@ pub mod redis_backend {
                 let wait = u64::try_from(ttl).unwrap_or(50).clamp(50, interval_ms);
                 tokio::time::sleep(Duration::from_millis(wait)).await;
             }
+            let (seed, lifetime) = self.seed();
             let remaining: i64 = redis::Script::new(TAKE_SESSION_START)
                 .key(self.store.key("session_starts"))
-                .arg(self.limit.remaining)
-                .arg(u64::try_from(self.limit.reset_after.as_millis()).unwrap_or(86_400_000).max(1))
+                .arg(seed)
+                .arg(u64::try_from(lifetime.as_millis()).unwrap_or(86_400_000).max(1))
                 .arg(self.reserve)
                 .invoke_async(&mut c)
                 .await
