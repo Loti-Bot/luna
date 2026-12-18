@@ -764,7 +764,7 @@ async fn identify_refusal_waits_and_still_shuts_down() {
         }
     });
     let detail = loop {
-        if let Some(detail) = wait_status(&mut events, 0, ShardStatus::WaitingToIdentify).await {
+        if let Some(detail) = wait_status(&mut events, 0, ShardStatus::IdentifyRefused).await {
             break detail;
         }
     };
@@ -799,7 +799,7 @@ async fn refused_identify_asks_again_within_a_minute_not_at_the_daily_reset() {
         }
     });
     loop {
-        if wait_status(&mut events, 0, ShardStatus::WaitingToIdentify).await.is_some() {
+        if wait_status(&mut events, 0, ShardStatus::IdentifyRefused).await.is_some() {
             break;
         }
     }

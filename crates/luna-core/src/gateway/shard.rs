@@ -101,6 +101,8 @@ pub enum ShardStatus {
     Frozen = 8,
     Stopped = 9,
     Fatal = 10,
+    /// Refused by the daily session-start limit; it asks again every minute.
+    IdentifyRefused = 11,
 }
 
 impl ShardStatus {
@@ -117,6 +119,7 @@ impl ShardStatus {
             8 => Self::Frozen,
             9 => Self::Stopped,
             10 => Self::Fatal,
+            11 => Self::IdentifyRefused,
             _ => Self::Idle,
         }
     }
@@ -135,6 +138,7 @@ impl ShardStatus {
             Self::Frozen => "frozen",
             Self::Stopped => "stopped",
             Self::Fatal => "fatal",
+            Self::IdentifyRefused => "identify_refused",
         }
     }
 }
@@ -302,7 +306,11 @@ pub async fn run(cfg: ShardConfig, mut session: Option<SessionState>, mut ctx: S
             }
             Exit::Refused(e) => {
                 tracing::error!(shard = id, error = %e, "identify refused");
-                ctx.status(id, ShardStatus::WaitingToIdentify, Some(e.to_string()));
+                let status = match e {
+                    GateError::DailyLimit { .. } => ShardStatus::IdentifyRefused,
+                    GateError::Backend(_) => ShardStatus::WaitingToIdentify,
+                };
+                ctx.status(id, status, Some(e.to_string()));
                 match e {
                     GateError::DailyLimit { reset_in, .. } => reset_in.min(REFUSED_RETRY),
                     GateError::Backend(_) => GATE_RETRY,

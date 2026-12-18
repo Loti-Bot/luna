@@ -41,6 +41,9 @@ __all__ = ("WorkerBot", "WorkerChannel", "run_worker", "stdin_lines", "supervise
 
 _log = logging.getLogger("luna.cluster")
 _READY_STATUSES = frozenset({"ready", "resumed"})
+# A shard refused by the daily session-start limit retries on its own; restarting the worker
+# would only drop its other shards, so it counts as settled for reporting Ready.
+_SETTLED_STATUSES = _READY_STATUSES | {"identify_refused"}
 
 
 class WorkerBot(Protocol):
@@ -140,7 +143,7 @@ class WorkerChannel:
 async def _report_ready(bot: WorkerBot, channel: WorkerChannel) -> None:
     while True:
         shards = bot.shards.shards()
-        if shards and all(s.status in _READY_STATUSES for s in shards):
+        if shards and all(s.status in _SETTLED_STATUSES for s in shards):
             channel.send(Ready([s.shard_id for s in shards]))
             return
         await asyncio.sleep(0.5)
