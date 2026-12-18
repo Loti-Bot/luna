@@ -44,6 +44,10 @@ const BACKOFF_MAX: Duration = Duration::from_secs(60);
 const STABLE_CONNECTION: Duration = Duration::from_secs(30);
 /// Wait after the identify coordinator itself failed, as opposed to refusing.
 const GATE_RETRY: Duration = Duration::from_secs(5);
+/// The shared counter can be raised by hand (or by another process learning Discord's real
+/// count), so a refused shard asks again instead of sleeping until the daily reset.
+const REFUSED_RETRY: Duration = Duration::from_secs(60);
+const BACKLOG_WARN: Duration = Duration::from_secs(2);
 /// User commands kept while the shard is disconnected or rate limited.
 const MAX_QUEUED: usize = 1024;
 
@@ -300,7 +304,7 @@ pub async fn run(cfg: ShardConfig, mut session: Option<SessionState>, mut ctx: S
                 tracing::error!(shard = id, error = %e, "identify refused");
                 ctx.status(id, ShardStatus::WaitingToIdentify, Some(e.to_string()));
                 match e {
-                    GateError::DailyLimit { reset_in, .. } => reset_in,
+                    GateError::DailyLimit { reset_in, .. } => reset_in.min(REFUSED_RETRY),
                     GateError::Backend(_) => GATE_RETRY,
                 }
             }
@@ -604,6 +608,10 @@ async fn connect(
     }
 
     let mut pending: Option<(ShardEvent, u64)> = None;
+    // While an event waits for room in the channel the socket is not read, ACKs included, so a
+    // missed heartbeat is either Discord going quiet or the bot falling behind: these tell which.
+    let mut pending_at = Instant::now();
+    let mut last_frame = Instant::now();
 
     let exit = loop {
         // User commands wait until Identify or Resume is out; anything earlier closes with 4003.
@@ -614,7 +622,9 @@ async fn connect(
                 if !conn.acked {
                     conn.missed_acks += 1;
                     if conn.missed_acks >= MAX_MISSED_ACKS {
-                        tracing::warn!(shard = id, missed = conn.missed_acks, "heartbeat not acknowledged; reconnecting");
+                        let silent_s = last_frame.elapsed().as_secs();
+                        let backed_up_s = pending.as_ref().map_or(0, |_| pending_at.elapsed().as_secs());
+                        tracing::warn!(shard = id, missed = conn.missed_acks, silent_s, backed_up_s, "heartbeat not acknowledged; reconnecting");
                         conn.close(RESUMABLE_CLOSE).await;
                         break Exit::Reconnect { resume: true, delay: Duration::ZERO };
                     }
@@ -658,6 +668,10 @@ async fn connect(
                 if let Some((event, seq)) = pending.take() {
                     permit.send(event);
                     conn.handled_seq = Some(seq);
+                    let waited = pending_at.elapsed();
+                    if waited >= BACKLOG_WARN {
+                        tracing::warn!(shard = id, waited_ms = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX), "events backed up; the gateway was not read meanwhile");
+                    }
                 }
             }
             () = async { if let Some(w) = queue_wake { sleep_until(w).await } }, if queue_wake.is_some() => {}
@@ -670,6 +684,7 @@ async fn connect(
                     }
                     Some(Ok(m)) => m,
                 };
+                last_frame = Instant::now();
                 let bytes: &[u8] = match &msg {
                     Message::Close(frame) => {
                         let code = frame.as_ref().map_or(1006, |f| u16::from(f.code));
@@ -695,7 +710,10 @@ async fn connect(
                     _ => continue,
                 };
                 match handle(&mut conn, session, ctx, bytes).await {
-                    Ok(Some(ev)) => pending = Some(ev),
+                    Ok(Some(ev)) => {
+                        pending = Some(ev);
+                        pending_at = Instant::now();
+                    }
                     Ok(None) => {}
                     Err(exit) => break exit,
                 }

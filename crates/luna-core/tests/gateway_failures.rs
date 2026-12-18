@@ -777,3 +777,42 @@ async fn identify_refusal_waits_and_still_shuts_down() {
     assert!(started.elapsed() < Duration::from_secs(1), "shutdown took {:?}", started.elapsed());
     wait_status(&mut events, 0, ShardStatus::Stopped).await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn refused_identify_asks_again_within_a_minute_not_at_the_daily_reset() {
+    let gateway = Gateway::bind().await;
+    // The gate's day resets in an hour; a refused shard must still come back long before that.
+    let manager = manager_with(&gateway.url, &[0], 1, gate(1, 1));
+    manager.start(Vec::new()).unwrap();
+    let mut events = events(&manager);
+
+    let mut peer = ready_peer(&gateway, &gateway.url).await;
+    peer.close(4009).await;
+    let (dialed, mut dials) = mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        let mut held = Vec::new();
+        loop {
+            let mut peer = gateway.accept().await;
+            let _ = dialed.send(Instant::now());
+            peer.hello().await;
+            held.push(peer);
+        }
+    });
+    loop {
+        if wait_status(&mut events, 0, ShardStatus::WaitingToIdentify).await.is_some() {
+            break;
+        }
+    }
+    let refused_at = Instant::now();
+    let mut again = None;
+    while let Ok(Some(at)) = timeout(Duration::from_secs(300), dials.recv()).await {
+        if at > refused_at {
+            again = Some(at - refused_at);
+            break;
+        }
+    }
+    let again = again.expect("the refused shard never dialed again");
+    assert!(again <= Duration::from_secs(90), "asked again after {again:?}");
+    server.abort();
+    manager.shutdown().await;
+}
