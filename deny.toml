@@ -13,9 +13,9 @@ all-features = true
 unmaintained = "workspace"
 unsound = "workspace"
 yanked = "deny"
-# Each entry is reachable only through songbird 0.6.1 (the default voice feature), which is the
-# latest release and pins these versions. Remove an entry once songbird moves past it; cargo-deny
-# warns about an ignore that no longer matches anything.
+# Except for chrono, each entry is reachable only through songbird 0.6.1 (the default voice
+# feature), which is the latest release and pins these versions. Remove an entry once songbird moves
+# past it; cargo-deny warns about an ignore that no longer matches anything.
 ignore = [
     # crypto-bigint 0.5 timing side channels, via elliptic-curve 0.13 in DAVE's MLS (davey).
     # Needs a local observer of the voice process; fixed only in crypto-bigint 0.7.
@@ -25,9 +25,14 @@ ignore = [
     # libcrux-sha3 incremental SHAKE squeeze and AVX2 SHAKE-256 panic, via hpke-rs 0.6 in davey.
     { id = "RUSTSEC-2026-0207", reason = "pinned by songbird -> davey -> hpke-rs 0.6" },
     { id = "RUSTSEC-2026-0208", reason = "pinned by songbird -> davey -> hpke-rs 0.6" },
+    # Wrong scalar multiplication on the AVX-512 backend only, which 4.1 enables on nightly Rust.
+    # Luna builds on stable.
+    { id = "RUSTSEC-2026-0620", reason = "pinned by songbird -> davey; AVX-512 backend is nightly only" },
     # ringbuf double free only when an element's Drop panics; songbird's only ring buffer holds
     # bytes, which have no Drop.
     { id = "RUSTSEC-2026-0293", reason = "pinned by songbird 0.6; elements have no Drop" },
+    # chrono is unmaintained, with no known vulnerability. sqlx and scylla take its types too.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained; no patched release to move to" },
 ]
 
 [licenses]
