@@ -51,7 +51,7 @@ impl RestConfig {
         Self {
             token: token.into(),
             base_url: DEFAULT_BASE_URL.to_owned(),
-            user_agent: format!("DiscordBot (https://github.com/parelite/luna, {})", env!("CARGO_PKG_VERSION")),
+            user_agent: format!("DiscordBot (https://github.com/Loti-Bot/luna, {})", env!("CARGO_PKG_VERSION")),
             global_per_second: 50,
             invalid: InvalidRequestConfig::default(),
             max_retries: 3,
