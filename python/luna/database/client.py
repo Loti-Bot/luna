@@ -227,7 +227,8 @@ class Table[M: Model]:
         self._db = db
         self._key = None
         self._one = msgspec.json.Decoder(model)
-        self._many = msgspec.json.Decoder(list[model])
+        rows: type[list[M]] = list[model]
+        self._many = msgspec.json.Decoder(rows)
 
     @overload
     def __get__(self, instance: None, owner: type[object], /) -> Self: ...
