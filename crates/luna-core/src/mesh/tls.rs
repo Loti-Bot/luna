@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
@@ -47,10 +48,15 @@ fn read_certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>, MeshEr
 impl Tls {
     pub(crate) fn load(files: &TlsFiles) -> Result<Self, MeshError> {
         crate::install_crypto_provider();
+        let provider = CryptoProvider::get_default()
+            .ok_or_else(|| MeshError::Config("no TLS provider is installed".to_owned()))?;
+        let version_error = |error| MeshError::Config(format!("TLS versions: {error}"));
 
         let chain = read_certificates(&files.cert)?;
         let key = PrivateKeyDer::from_pem_file(&files.key).map_err(|error| file_error(&files.key, error))?;
-        let server = rustls::ServerConfig::builder()
+        let server = rustls::ServerConfig::builder_with_provider(Arc::clone(provider))
+            .with_safe_default_protocol_versions()
+            .map_err(version_error)?
             .with_no_client_auth()
             .with_single_cert(chain, key)
             .map_err(|error| MeshError::Config(format!("TLS certificate: {error}")))?;
@@ -59,7 +65,11 @@ impl Tls {
         for authority in read_certificates(&files.ca)? {
             roots.add(authority).map_err(|error| file_error(&files.ca, error))?;
         }
-        let client = rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+        let client = rustls::ClientConfig::builder_with_provider(Arc::clone(provider))
+            .with_safe_default_protocol_versions()
+            .map_err(version_error)?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
 
         Ok(Self { acceptor: TlsAcceptor::from(Arc::new(server)), connector: TlsConnector::from(Arc::new(client)) })
     }

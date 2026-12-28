@@ -152,6 +152,7 @@ fn check_schema(schema: &Schema) -> Result<()> {
     Ok(())
 }
 
+#[expect(deprecated, reason = "aws-lc, the provider rustls recommends, needs a C toolchain")]
 fn tls_config() -> Result<rustls::ClientConfig> {
     let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
