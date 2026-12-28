@@ -5,8 +5,8 @@
 [![Rust 1.94+](https://img.shields.io/badge/rust-1.94%2B-b7410e)](Cargo.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-A typed Discord library for large bots. You write Python; the gateway, REST rate limiting, cache
-and snapshots run in Rust.
+
+A typed Discord library built for large bots. Write your bot in Python, backed by native Rust bindings for the gateway, REST rate limiting, caching, and snapshots.
 
 [Quickstart](docs/quickstart.md) ·
 [Documentation](docs/index.md) ·
@@ -43,12 +43,12 @@ MyBot(
 ```
 
 `!avatar @someone` and `/avatar user:@someone` both work from that one definition.
-[`examples/bot.py`](examples/bot.py) is a fuller bot, and [`examples/mesh`](examples/mesh) runs one
-across AWS, DigitalOcean and Google Cloud.
+[`examples/bot.py`](examples/bot.py) provides a bot implementation, while [`examples/mesh`](examples/mesh) provides a distributed bot example
+ran across AWS, DigitalOcean and Google Cloud.
 
 ## Install
 
-Luna is not on PyPI yet, so it builds from source. You need [uv](https://docs.astral.sh/uv/), Rust
+Luna is not yet available on PyPI and must be built from source. You need [uv](https://docs.astral.sh/uv/), Rust
 1.94 or newer, a C compiler and CMake; [CONTRIBUTING.md](CONTRIBUTING.md#prerequisites) has the
 steps for each system.
 
