@@ -13,7 +13,7 @@ license = "MIT"
 license-files = ["LICENSE"]
 keywords = ["discord", "discord-api", "bot", "asyncio", "rust"]
 dependencies = [
-    "msgspec>=0.19",
+    "msgspec>=0.23.0",
 ]
 classifiers = [
     "Programming Language :: Python :: 3",
@@ -28,7 +28,7 @@ Issues = "https://github.com/Loti-Bot/luna/issues"
 Changelog = "https://github.com/Loti-Bot/luna/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
-otel = ["opentelemetry-api>=1.27"]
+otel = ["opentelemetry-api>=1.46.2"]
 
 [project.scripts]
 luna = "luna.cli:run"
@@ -41,7 +41,7 @@ luna = "luna.testing.pytest_plugin"
 
 [dependency-groups]
 # opentelemetry-sdk is here so the otel sink is type checked and tested; users opt in via the extra.
-dev = ["basedpyright>=1.31", "opentelemetry-sdk>=1.27", "pytest>=8.4", "pytest-cov>=6", "ruff>=0.17.4"]
+dev = ["basedpyright>=1.40.3", "opentelemetry-sdk>=1.27", "pytest>=8.4", "pytest-cov>=6", "ruff>=0.17.8"]
 
 [tool.maturin]
 manifest-path = "crates/luna-native/Cargo.toml"
