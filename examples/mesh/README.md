@@ -35,7 +35,8 @@ Then in Discord:
 - `!clusters`: every cluster's region, host, shards and guild count, gathered with one `broadcast`
 - `!meshping`: round-trip time from this cluster to every other one, across clouds
 - `!whereis <guild id>`: asks only the cluster that owns the guild (`request_guild`)
-- `!announce hello`: a `publish` that every cluster logs
+- `!rank`, `!top` and `!globaltop`: XP kept in the one database every cluster shares
+- `!block <user>` and `!unblock <user>` (owner only): stop or resume a user's XP on every cluster
 
 When you're done:
 

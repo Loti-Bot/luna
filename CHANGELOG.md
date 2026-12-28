@@ -47,4 +47,4 @@ Nothing has been published yet. The first release will be 0.1.0.
   over a Rust core with REST rate limiting, Cloudflare ban protection, gateway shards, cache
   and snapshots, exposed through PyO3 as `luna._native`.
 
-[Unreleased]: https://github.com/parelite/luna/commits/main
+[Unreleased]: https://github.com/Loti-Bot/luna/commits/main

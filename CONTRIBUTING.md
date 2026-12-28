@@ -8,7 +8,7 @@ toolchains to work on either half, because the Python tests import the compiled 
 | Tool | Version | Why |
 | --- | --- | --- |
 | [uv](https://docs.astral.sh/uv/getting-started/installation/) | recent | Installs Python 3.13, the dev tools and builds the extension. |
-| [Rust](https://rustup.rs) via rustup | 1.88 or newer | Compiles `crates/`. |
+| [Rust](https://rustup.rs) via rustup | 1.94 or newer | Compiles `crates/`. |
 | C compiler and CMake | CMake newer than your Visual Studio | Builds the bundled Opus codec for voice support. |
 | [just](https://just.systems) | any | Task runner. Optional: `uvx --from rust-just just <recipe>` works without installing it. |
 
@@ -46,7 +46,7 @@ cargo install just   # or your package manager's just
 ## First build
 
 ```sh
-git clone <repo> luna && cd luna
+git clone https://github.com/Loti-Bot/luna.git && cd luna
 just setup        # = uv sync: creates .venv, installs dev tools, builds luna._native
 just check        # everything CI runs
 uvx pre-commit install   # optional: ruff and whitespace checks on every commit
@@ -87,6 +87,7 @@ touch the bindings, `just test-rust` skips Python entirely.
 | `just types` | basedpyright in `all` mode: no `Any`, no unused call results |
 | `just test` | pytest; pass arguments through: `just test -k cache -x` |
 | `just test-debug` | pytest on a dev-profile build of the extension |
+| `just fmt-rust` / `just fmt-check-rust` | rustfmt |
 | `just clippy` | clippy on the workspace, warnings are errors |
 | `just test-rust` | `cargo test` for `luna-core` and `luna-db` |
 | `just check` | all of the above |
