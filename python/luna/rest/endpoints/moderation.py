@@ -71,9 +71,8 @@ class ModerationEndpoints(Transport):
     async def get_prune_count(
         self, guild_id: int, *, days: int | None = None, include_roles: Sequence[int] = ()
     ) -> int:
-        """How many members a prune with these settings would remove."""
         route = Route.of("GET", "/guilds/{guild_id}/prune", guild_id=guild_id)
-        roles = ",".join(str(role) for role in include_roles) or None
+        roles = ",".join(str(role_id) for role_id in include_roles) or None
         body = await self.raw(route, query=query(days=days, include_roles=roles))
         return _pruned.decode(body).pruned or 0
 

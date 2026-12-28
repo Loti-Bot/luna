@@ -1,7 +1,6 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-/// Limits for one kind of cached resource.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResourcePolicy {
     pub enabled: bool,

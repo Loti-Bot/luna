@@ -180,6 +180,7 @@ def user_data(
     env = f"DISCORD_TOKEN={token}\nLUNA_CLUSTER_SECRET={secret}\n"
     if database:
         env += f"DATABASE_URL={database}\n"
+
     variables = {
         "ROLE": role,
         "NAME": name,
@@ -198,7 +199,8 @@ def user_data(
     }
     if db_password is not None:
         variables["DB_PASSWORD"] = db_password
-    header = "\n".join(f"{k}={shlex.quote(v)}" for k, v in variables.items())
+
+    header = "\n".join(f"{variable}={shlex.quote(value)}" for variable, value in variables.items())
     postgres = POSTGRES if db_password is not None else ""
     preamble = f"#!/bin/bash\n# Luna fleet {fleet.name}: {role} {name}\nset -euo pipefail\n{header}\n"
     script = preamble + postgres + BOOTSTRAP

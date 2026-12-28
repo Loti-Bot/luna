@@ -1,7 +1,4 @@
-"""Argument conversion and validation for prefix text and slash options.
-
-Command parsing as a whole is covered in test_commands.py; this file pins the converters.
-"""
+"""Argument conversion and validation for prefix text and slash options."""
 
 from __future__ import annotations
 
@@ -80,23 +77,21 @@ _REQUIRED, _OPTIONAL, _REST = parameters(_signature)
 
 
 def param(annotation: object, *, default: object = ..., keyword_only: bool = False) -> Parameter:
-    """Resolves a parameter named ``value`` annotated with ``annotation``.
-
-    Starts from real introspected parameters so "no default" is represented as in a command.
-    """
-    base = _REST if keyword_only else _REQUIRED if default is ... else _OPTIONAL
+    """Starts from a real introspected parameter, so "no default" is represented as in a command."""
+    without_rest = _REQUIRED if default is ... else _OPTIONAL
+    base = _REST if keyword_only else without_rest
     raw = replace(base, name="value", annotation=annotation)
     if default is not ...:
         raw = replace(raw, default=default)
     return resolve_parameter(raw)
 
 
-def text(p: Parameter, raw: str, bot: FakeBot | None = None, *, guild_id: int | None = GUILD) -> object:
-    return asyncio.run(p.convert_text(context(bot or seeded_bot(), guild_id=guild_id), raw))
+def text(parameter: Parameter, raw: str, bot: FakeBot | None = None, *, guild_id: int | None = GUILD) -> object:
+    return asyncio.run(parameter.convert_text(context(bot or seeded_bot(), guild_id=guild_id), raw))
 
 
-def option(p: Parameter, value: str | float | bool, resolved: Resolved | None = None) -> object:
-    return asyncio.run(p.convert_option(context(seeded_bot()), value, resolved))
+def option(parameter: Parameter, value: str | float | bool, resolved: Resolved | None = None) -> object:
+    return asyncio.run(parameter.convert_option(context(seeded_bot()), value, resolved))
 
 
 @pytest.mark.parametrize(
@@ -260,7 +255,9 @@ def test_members_need_a_guild_and_come_from_cache_or_rest() -> None:
         _ = text(member, str(AUTHOR.id), guild_id=None)
 
     async def main() -> None:
-        async with FakeDiscord(lambda _m, _p: (404, {}, b'{"code": 10007, "message": "Unknown Member"}')) as fake:
+        async with FakeDiscord(
+            lambda _method, _path: (404, {}, b'{"code": 10007, "message": "Unknown Member"}')
+        ) as fake:
             ctx = context(seeded_bot(fake.base_url), mentions=[User(id=OTHER_USER, username="gone")])
             with pytest.raises(BadArgument, match="gone is not in this server"):
                 _ = await member.convert_text(ctx, f"<@{OTHER_USER}>")

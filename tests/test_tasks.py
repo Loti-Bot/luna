@@ -42,14 +42,14 @@ def test_loop_keeps_running_after_an_error_and_stops_at_count() -> None:
 
     async def main() -> None:
         task = Loop(tick, Schedule(interval=0.01), name="tick", count=4)
-        task.on_error(lambda _loop, e: errors.append(e))
+        task.on_error(lambda _loop, error: errors.append(error))
         task.start()
         await asyncio.sleep(0.2)
         assert not task.is_running
 
     asyncio.run(main())
     assert calls == [0, 1, 2, 3]
-    assert [str(e) for e in errors] == ["boom"]
+    assert [str(error) for error in errors] == ["boom"]
 
 
 def test_overrunning_loop_skips_missed_slots_instead_of_bursting() -> None:
@@ -65,7 +65,7 @@ def test_overrunning_loop_skips_missed_slots_instead_of_bursting() -> None:
         await asyncio.sleep(0.4)
 
     asyncio.run(main())
-    gaps = [b - a for a, b in itertools.pairwise(starts)]
+    gaps = [current - previous for previous, current in itertools.pairwise(starts)]
     assert len(starts) == 3
     assert all(gap >= 0.05 for gap in gaps), "runs must not overlap or fire back to back"
 

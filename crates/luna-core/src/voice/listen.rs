@@ -1,9 +1,6 @@
 //! Hearing a voice channel: the speech of chosen members, cut into utterances.
-//!
-//! Nobody is heard until [`Listener::allow`] names them. A packet from anyone else is dropped
-//! before its audio is decoded, so only the members a caller vouches for are ever turned into
-//! sound. Nothing here writes audio anywhere; an utterance lives in memory until it is taken.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -11,6 +8,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use opus2::{Channels, Decoder};
 use parking_lot::Mutex;
+use songbird::events::context_data::RtpData;
 use songbird::events::{Event, EventContext, EventHandler};
 use songbird::packet::Packet;
 use tokio::sync::mpsc;
@@ -25,10 +23,12 @@ const LONGEST: usize = SAMPLE_RATE as usize * 15;
 const SHORTEST: usize = SAMPLE_RATE as usize * 3 / 10;
 /// The longest Opus frame is 120 ms.
 const FRAME: usize = SAMPLE_RATE as usize * 120 / 1000;
-/// Discord's clients send `F8 FF FE` while a speaker trails off.
+/// Length of the `F8 FF FE` frame Discord's clients send while a speaker trails off.
 const SILENCE: usize = 3;
 /// Utterances nobody took yet. Past this the newest are dropped rather than queued without end.
 const BACKLOG: usize = 64;
+/// The least time between two reports of what a listener is receiving.
+const REPORT_EVERY: Duration = Duration::from_secs(30);
 
 /// One stretch of speech from one member: 16 kHz mono samples.
 #[derive(Clone, PartialEq, Eq)]
@@ -63,21 +63,25 @@ struct Tally {
     out_of_order: u64,
     undecodable: u64,
     decoded: u64,
-    /// Per unnamed stream: packets, bytes of audio and the RTP payload type last seen.
-    strangers: HashMap<u32, (u64, u64, u8)>,
+    unnamed_streams: HashMap<u32, UnnamedStream>,
 }
 
-/// How often a listener says what it is receiving.
-const REPORT_EVERY: Duration = Duration::from_secs(30);
+#[derive(Default)]
+struct UnnamedStream {
+    packets: u64,
+    bytes: u64,
+    last_payload_type: u8,
+}
 
 /// Who may be heard and what they have said so far.
 #[derive(Default)]
 pub(crate) struct Segmenter {
     allowed: HashSet<u64>,
+    /// User ids by SSRC.
     speakers: HashMap<u32, u64>,
     streams: HashMap<u32, Stream>,
     tally: Tally,
-    reported: Option<Instant>,
+    reported_at: Option<Instant>,
 }
 
 impl Segmenter {
@@ -100,13 +104,10 @@ impl Segmenter {
     }
 
     /// Takes one Opus frame. Returns an utterance only when the speaker has gone on for
-    /// [`LONGEST`] without a pause.
-    pub(crate) fn packet(&mut self, ssrc: u32, sequence: u16, opus: &[u8], now: Instant) -> Option<Utterance> {
-        self.packet_of(ssrc, sequence, 0, opus, now)
-    }
-
-    /// [`Segmenter::packet`] with the RTP payload type, which is only kept for the report.
-    pub(crate) fn packet_of(
+    /// [`LONGEST`] without a pause. The payload type is only kept for the report.
+    ///
+    /// Audio from anyone not allowed must be dropped before it is decoded.
+    pub(crate) fn packet(
         &mut self,
         ssrc: u32,
         sequence: u16,
@@ -117,8 +118,10 @@ impl Segmenter {
         self.tally.packets += 1;
         let Some(&user_id) = self.speakers.get(&ssrc) else {
             self.tally.unnamed += 1;
-            let seen = self.tally.strangers.entry(ssrc).or_default();
-            *seen = (seen.0 + 1, seen.1 + opus.len() as u64, payload_type);
+            let unnamed = self.tally.unnamed_streams.entry(ssrc).or_default();
+            unnamed.packets += 1;
+            unnamed.bytes += opus.len() as u64;
+            unnamed.last_payload_type = payload_type;
             return None;
         };
         if !self.allowed.contains(&user_id) {
@@ -131,7 +134,7 @@ impl Segmenter {
         }
 
         let stream = match self.streams.entry(ssrc) {
-            std::collections::hash_map::Entry::Occupied(entry) => {
+            Entry::Occupied(entry) => {
                 let stream = entry.into_mut();
                 // A packet that arrives after a later one would be decoded out of place.
                 if sequence.wrapping_sub(stream.sequence).cast_signed() <= 0 {
@@ -140,7 +143,7 @@ impl Segmenter {
                 }
                 stream
             }
-            std::collections::hash_map::Entry::Vacant(entry) => {
+            Entry::Vacant(entry) => {
                 let decoder = Decoder::new(SAMPLE_RATE, Channels::Mono).ok()?;
                 entry.insert(Stream { user_id, decoder, pcm: Vec::new(), sequence, heard: now })
             }
@@ -149,12 +152,13 @@ impl Segmenter {
         stream.heard = now;
 
         let mut frame = [0i16; FRAME];
-        let Ok(samples) = stream.decoder.decode(opus, &mut frame, false) else {
+        let Ok(sample_count) = stream.decoder.decode(opus, &mut frame, false) else {
             self.tally.undecodable += 1;
             return None;
         };
         self.tally.decoded += 1;
-        stream.pcm.extend_from_slice(&frame[..samples]);
+        stream.pcm.extend_from_slice(&frame[..sample_count]);
+
         if stream.pcm.len() < LONGEST {
             return None;
         }
@@ -162,22 +166,28 @@ impl Segmenter {
     }
 
     /// One line on what arrived since the last one, at most every [`REPORT_EVERY`] and only when
-    /// something did. A listener that hears nobody says why here: no packets at all, packets
-    /// from streams without a name, or audio that would not decode.
+    /// something did.
     pub(crate) fn report(&mut self, now: Instant) -> Option<String> {
-        if self.tally.packets == 0 || self.reported.is_some_and(|at| now.duration_since(at) < REPORT_EVERY) {
+        if self.tally.packets == 0 || self.reported_at.is_some_and(|at| now.duration_since(at) < REPORT_EVERY) {
             return None;
         }
-        self.reported = Some(now);
+
+        self.reported_at = Some(now);
         let tally = std::mem::take(&mut self.tally);
-        let strangers: Vec<String> = tally
-            .strangers
+        let unnamed: Vec<String> = tally
+            .unnamed_streams
             .iter()
-            .map(|(ssrc, (count, bytes, kind))| {
-                format!("ssrc {ssrc}: {count} packets, type {kind}, {} bytes each", bytes / count)
+            .map(|(ssrc, stream)| {
+                format!(
+                    "ssrc {ssrc}: {} packets, type {}, {} bytes each",
+                    stream.packets,
+                    stream.last_payload_type,
+                    stream.bytes / stream.packets
+                )
             })
             .collect();
         let named: Vec<String> = self.speakers.iter().map(|(ssrc, user)| format!("{ssrc}={user}")).collect();
+
         Some(format!(
             "voice packets: {} received, {} decoded, {} from unnamed streams, {} from members not allowed, \
              {} silence, {} out of order, {} undecodable; {} streams named, {} members allowed; \
@@ -191,7 +201,7 @@ impl Segmenter {
             tally.undecodable,
             self.speakers.len(),
             self.allowed.len(),
-            strangers.join("; "),
+            unnamed.join("; "),
             named.join(", "),
         ))
     }
@@ -204,6 +214,7 @@ impl Segmenter {
             .filter(|(_, stream)| now.duration_since(stream.heard) >= PAUSE)
             .map(|(ssrc, _)| *ssrc)
             .collect();
+
         paused
             .into_iter()
             .filter_map(|ssrc| self.streams.remove(&ssrc))
@@ -229,22 +240,23 @@ impl Listener {
     /// Starts the task that ends utterances, and returns the handler to give the driver.
     pub(crate) fn start(names: Names) -> (Self, Ear) {
         let segmenter = Arc::new(Mutex::new(Segmenter::default()));
-        let (tx, rx) = mpsc::channel(BACKLOG);
+        let (utterances, heard) = mpsc::channel(BACKLOG);
 
-        let (watched, out) = (Arc::clone(&segmenter), tx.clone());
+        let swept_segmenter = Arc::clone(&segmenter);
+        let swept_utterances = utterances.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_millis(100));
-            while !out.is_closed() {
+            while !swept_utterances.is_closed() {
                 tick.tick().await;
-                let finished = watched.lock().sweep(Instant::now());
+                let finished = swept_segmenter.lock().sweep(Instant::now());
                 for utterance in finished {
-                    let _ = out.try_send(utterance);
+                    let _ = swept_utterances.try_send(utterance);
                 }
             }
         });
 
-        let ear = Ear { segmenter: Arc::clone(&segmenter), out: tx, names };
-        (Self { segmenter, heard: tokio::sync::Mutex::new(rx) }, ear)
+        let ear = Ear { segmenter: Arc::clone(&segmenter), utterances, names };
+        (Self { segmenter, heard: tokio::sync::Mutex::new(heard) }, ear)
     }
 
     /// Replaces the members who may be heard. Everyone else's audio is dropped undecoded.
@@ -289,11 +301,42 @@ impl EventHandler for Names {
 #[derive(Clone)]
 pub(crate) struct Ear {
     segmenter: Arc<Mutex<Segmenter>>,
-    out: mpsc::Sender<Utterance>,
-    /// The call's own record of stream names. Discord names the members already in a channel
-    /// just as the bot joins, and that can reach the call before or after this listener is
-    /// attached, so a stream nobody here has named yet is looked up there.
+    utterances: mpsc::Sender<Utterance>,
+    /// The call's own record, consulted for streams that were named before this listener was
+    /// attached.
     names: Names,
+}
+
+impl Ear {
+    fn hear(&self, data: &RtpData) -> Option<()> {
+        let rtp = data.rtp();
+        let body = rtp.payload();
+        let opus = body.get(data.payload_offset..body.len().saturating_sub(data.payload_end_pad))?;
+        let payload_type = rtp.packet().get(1).map_or(0, |byte| byte & 0x7f);
+        let ssrc = rtp.get_ssrc();
+        let now = Instant::now();
+
+        let (utterance, report) = {
+            let mut segmenter = self.segmenter.lock();
+            if !segmenter.knows(ssrc)
+                && let Some(user_id) = self.names.of(ssrc)
+            {
+                segmenter.identify(ssrc, user_id);
+                tracing::info!(ssrc, user = user_id, "voice stream named from the call's record");
+            }
+
+            let utterance = segmenter.packet(ssrc, rtp.get_sequence().into(), payload_type, opus, now);
+            (utterance, segmenter.report(now))
+        };
+
+        if let Some(line) = report {
+            tracing::info!("{line}");
+        }
+        if let Some(utterance) = utterance {
+            let _ = self.utterances.try_send(utterance);
+        }
+        Some(())
+    }
 }
 
 #[async_trait]
@@ -308,36 +351,7 @@ impl EventHandler for Ear {
             }
             EventContext::ClientDisconnect(gone) => self.segmenter.lock().forget(gone.user_id.0),
             EventContext::RtpPacket(data) => {
-                let rtp = data.rtp();
-                let body = rtp.payload();
-                let opus = body.get(data.payload_offset..body.len().saturating_sub(data.payload_end_pad))?;
-                let now = Instant::now();
-                let ssrc = rtp.get_ssrc();
-                let (utterance, report) = {
-                    let mut segmenter = self.segmenter.lock();
-                    if !segmenter.knows(ssrc)
-                        && let Some(user_id) = self.names.of(ssrc)
-                    {
-                        segmenter.identify(ssrc, user_id);
-                        tracing::info!(ssrc, user = user_id, "voice stream named from the call's record");
-                    }
-                    (
-                        segmenter.packet_of(
-                            rtp.get_ssrc(),
-                            rtp.get_sequence().into(),
-                            rtp.packet().get(1).map_or(0, |byte| byte & 0x7f),
-                            opus,
-                            now,
-                        ),
-                        segmenter.report(now),
-                    )
-                };
-                if let Some(line) = report {
-                    tracing::info!("{line}");
-                }
-                if let Some(utterance) = utterance {
-                    let _ = self.out.try_send(utterance);
-                }
+                self.hear(data);
             }
             _ => {}
         }
@@ -361,9 +375,9 @@ mod tests {
         (0..millis / 20)
             .map(|frame| {
                 let pcm: Vec<i16> = (0..320)
-                    .map(|i| {
-                        let t = (frame * 320 + i) as f32 / SAMPLE_RATE as f32;
-                        ((t * 440.0 * std::f32::consts::TAU).sin() * 8000.0) as i16
+                    .map(|sample| {
+                        let seconds = (frame * 320 + sample) as f32 / SAMPLE_RATE as f32;
+                        ((seconds * 440.0 * std::f32::consts::TAU).sin() * 8000.0) as i16
                     })
                     .collect();
                 encoder.encode_vec(&pcm, 400).unwrap()
@@ -374,7 +388,7 @@ mod tests {
     fn say(segmenter: &mut Segmenter, ssrc: u32, frames: &[Vec<u8>], at: Instant) -> Vec<Utterance> {
         let mut cut = Vec::new();
         for (sequence, frame) in frames.iter().enumerate() {
-            cut.extend(segmenter.packet(ssrc, sequence as u16 + 1, frame, at));
+            cut.extend(segmenter.packet(ssrc, sequence as u16 + 1, 0, frame, at));
         }
         cut
     }

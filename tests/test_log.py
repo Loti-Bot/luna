@@ -33,7 +33,7 @@ async def _hit(handler: Callable[[str, str], Reply], route: Route, expected: typ
 
 
 def _core_records(caplog: pytest.LogCaptureFixture, name: str) -> list[logging.LogRecord]:
-    return [r for r in caplog.records if r.name == name]
+    return [record for record in caplog.records if record.name == name]
 
 
 def test_rust_events_reach_python_logging(caplog: pytest.LogCaptureFixture) -> None:
@@ -43,7 +43,7 @@ def test_rust_events_reach_python_logging(caplog: pytest.LogCaptureFixture) -> N
     asyncio.run(_hit(_rate_limited, Route.of("GET", "/channels/{channel_id}", channel_id=1), RateLimited))
     asyncio.run(
         _hit(
-            lambda _m, _p: (401, {}, b'{"code": 0, "message": "401: Unauthorized"}'),
+            lambda _method, _path: (401, {}, b'{"code": 0, "message": "401: Unauthorized"}'),
             Route.of("GET", "/x"),
             Unauthorized,
         )
@@ -51,13 +51,13 @@ def test_rust_events_reach_python_logging(caplog: pytest.LogCaptureFixture) -> N
     log.flush()
 
     records = _core_records(caplog, "luna.core.http")
-    warning = next(r for r in records if r.getMessage().startswith("rate limited"))
+    warning = next(record for record in records if record.getMessage().startswith("rate limited"))
     assert warning.levelno == logging.WARNING
     fields = cast("dict[str, str]", warning.__dict__["fields"])
     assert fields["route"] == "GET /channels/{channel_id}"
     assert "route=GET /channels/{channel_id}" in warning.getMessage()
     assert warning.pathname.endswith("http.rs")
-    error = next(r for r in records if "rejected the bot token" in r.getMessage())
+    error = next(record for record in records if "rejected the bot token" in record.getMessage())
     assert error.levelno == logging.ERROR
 
 
@@ -83,4 +83,4 @@ def test_child_logger_level_overrides_parent(caplog: pytest.LogCaptureFixture) -
     asyncio.run(_hit(_rate_limited, Route.of("GET", "/x"), RateLimited))
     log.flush()
 
-    assert any(r.levelno == logging.WARNING for r in _core_records(caplog, "luna.core.http"))
+    assert any(record.levelno == logging.WARNING for record in _core_records(caplog, "luna.core.http"))

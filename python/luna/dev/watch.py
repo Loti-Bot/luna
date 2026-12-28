@@ -1,5 +1,3 @@
-"""File signatures for extension modules, compared between polls to spot edits."""
-
 from __future__ import annotations
 
 import contextlib
@@ -13,13 +11,11 @@ type Signature = tuple[tuple[str, int, int], ...]
 
 
 def source_paths(module: ModuleType) -> list[Path]:
-    """The files whose edits should reload ``module``.
-
-    A package extension is watched as a whole, since its submodules are re-imported with it.
-    """
+    """The files whose edits should reload ``module``: for a package, every file in it."""
     file = module.__file__
     if file is None:
         return []
+
     path = Path(file)
     if path.name == "__init__.py":
         return sorted(path.parent.rglob("*.py"))
@@ -29,25 +25,22 @@ def source_paths(module: ModuleType) -> list[Path]:
 def signature(paths: list[Path]) -> Signature:
     """Nanosecond mtimes and sizes, so two saves within the same second still differ.
 
-    A file that disappears mid-poll is left out rather than raised on; the next poll sees
-    the editor's finished write.
+    A file that disappears mid-poll is left out; the next poll sees the editor's finished write.
     """
     entries: list[tuple[str, int, int]] = []
     for path in paths:
         try:
-            st = path.stat()
+            status = path.stat()
         except OSError:
             continue
-        entries.append((str(path), st.st_mtime_ns, st.st_size))
+        entries.append((str(path), status.st_mtime_ns, status.st_size))
+
     return tuple(entries)
 
 
 def drop_bytecode(paths: list[Path]) -> None:
-    """Deletes cached bytecode for ``paths``.
-
-    The import system trusts a ``.pyc`` whose recorded mtime (whole seconds) and size match the
-    source, so an edit that keeps the size within the same second would load the old code.
-    """
+    """Python trusts a ``.pyc`` whose mtime (whole seconds) and size match the source, so an edit
+    that keeps the size within the same second would load the old code."""
     for path in paths:
         with contextlib.suppress(OSError, ValueError, NotImplementedError):
             Path(importlib.util.cache_from_source(str(path))).unlink(missing_ok=True)

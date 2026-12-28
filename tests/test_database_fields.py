@@ -32,8 +32,7 @@ class Entry(Model, table="fields_entries"):
     text: str = ""
 
 
-# Type checkers read field expressions as plain bools and ints (see luna.database.fields), so
-# these helpers take ``object`` and recover the runtime type.
+# Type checkers read field expressions as plain bools and ints, so these take ``object`` and narrow it.
 def as_condition(value: object) -> Condition:
     assert isinstance(value, Condition)
     return value

@@ -45,10 +45,11 @@ async def send_text(
 
     Mentions are off: the text may be anything an owner's code or shell printed.
     """
-    nothing = AllowedMentions.none()
+    no_mentions = AllowedMentions.none()
     if not text.strip():
-        return await ctx.send(f"{header}*(no output)*", allowed_mentions=nothing)
+        return await ctx.send(f"{header}*(no output)*", allowed_mentions=no_mentions)
     if len(header) + len(codeblock(text, lang)) <= _MESSAGE_LIMIT:
-        return await ctx.send(header + codeblock(text, lang), allowed_mentions=nothing)
+        return await ctx.send(header + codeblock(text, lang), allowed_mentions=no_mentions)
+
     note = f"{header}{len(text):,} characters, attached as `{filename}`"
-    return await ctx.send(note, files=[File(filename, text.encode())], allowed_mentions=nothing)
+    return await ctx.send(note, files=[File(filename, text.encode())], allowed_mentions=no_mentions)

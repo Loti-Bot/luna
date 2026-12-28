@@ -1,9 +1,4 @@
 //! Route templates, path parameter encoding and bucket keys.
-//!
-//! Templates come from library code (`/channels/{channel_id}/messages`); parameter values
-//! can come from end users (emoji names, search strings), so each value is percent-encoded
-//! and dot segments are rejected outright. Without that, a value like `..` would be
-//! normalised by the URL parser and send the bot's token to a different endpoint.
 
 use std::fmt::Write as _;
 
@@ -50,45 +45,20 @@ impl Route {
         };
         if !template.starts_with('/')
             || template.contains(['?', '#', '\\'])
-            || template.split('/').any(|s| s == "." || s == "..")
+            || template.split('/').any(|segment| segment == "." || segment == "..")
         {
             return Err(RouteError::Template(template.to_owned()));
         }
 
-        let mut used = vec![false; params.len()];
-        let mut path = String::with_capacity(template.len() + 32);
-        let mut rest = template;
-        while let Some(open) = rest.find('{') {
-            path.push_str(&rest[..open]);
-            let close = rest[open..].find('}').ok_or_else(|| RouteError::Template(template.to_owned()))? + open;
-            let name = &rest[open + 1..close];
-            let idx =
-                params.iter().position(|(k, _)| *k == name).ok_or_else(|| RouteError::MissingParam(name.to_owned()))?;
-            used[idx] = true;
-            let value = params[idx].1;
-            if value.is_empty() || value == "." || value == ".." {
-                return Err(RouteError::InvalidValue(name.to_owned()));
-            }
-            encode_segment(value, &mut path);
-            rest = &rest[close + 1..];
-        }
-        path.push_str(rest);
-        if let Some(unused) = used.iter().position(|u| !u) {
-            return Err(RouteError::UnusedParam(params[unused].0.to_owned()));
-        }
-
-        let mut major = String::new();
-        for name in MAJOR_PARAMS {
-            if let Some((_, v)) = params.iter().find(|(k, _)| k == name) {
-                let _ = write!(major, "{name}={v};");
-            }
-        }
-        let webhook_id = template
-            .starts_with("/webhooks/{webhook_id}")
-            .then(|| params.iter().find(|(k, _)| *k == "webhook_id").and_then(|(_, v)| v.parse().ok()))
-            .flatten();
-
+        let path = fill_template(template, params)?;
+        let major = major_key(params);
+        let webhook_id = if template.starts_with("/webhooks/{webhook_id}") {
+            param_value(params, "webhook_id").and_then(|id| id.parse().ok())
+        } else {
+            None
+        };
         let key = format!("{method} {template}").into_boxed_str();
+
         Ok(Self { method, template: template.into(), path, key, major, webhook_id })
     }
 
@@ -117,12 +87,63 @@ impl Route {
     }
 }
 
-fn encode_segment(value: &str, out: &mut String) {
-    for b in value.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'~') {
-            out.push(char::from(b));
+fn param_value<'a>(params: &[(&str, &'a str)], name: &str) -> Option<&'a str> {
+    params.iter().find(|(param_name, _)| *param_name == name).map(|(_, value)| *value)
+}
+
+fn major_key(params: &[(&str, &str)]) -> String {
+    let mut major = String::new();
+
+    for name in MAJOR_PARAMS {
+        if let Some(value) = param_value(params, name) {
+            let _ = write!(major, "{name}={value};");
+        }
+    }
+
+    major
+}
+
+/// Values can come from end users (emoji names, search strings). The URL parser would normalise a
+/// value like `..` and send the bot's token to a different endpoint, so dot segments are rejected.
+fn fill_template(template: &str, params: &[(&str, &str)]) -> Result<String, RouteError> {
+    let mut is_used = vec![false; params.len()];
+    let mut path = String::with_capacity(template.len() + 32);
+    let mut rest = template;
+
+    while let Some(open) = rest.find('{') {
+        path.push_str(&rest[..open]);
+
+        let close = rest[open..].find('}').ok_or_else(|| RouteError::Template(template.to_owned()))? + open;
+        let name = &rest[open + 1..close];
+        let param_index = params
+            .iter()
+            .position(|(param_name, _)| *param_name == name)
+            .ok_or_else(|| RouteError::MissingParam(name.to_owned()))?;
+        is_used[param_index] = true;
+
+        let value = params[param_index].1;
+        if value.is_empty() || value == "." || value == ".." {
+            return Err(RouteError::InvalidValue(name.to_owned()));
+        }
+
+        encode_segment(value, &mut path);
+        rest = &rest[close + 1..];
+    }
+    path.push_str(rest);
+
+    if let Some(unused_index) = is_used.iter().position(|used| !used) {
+        return Err(RouteError::UnusedParam(params[unused_index].0.to_owned()));
+    }
+
+    Ok(path)
+}
+
+fn encode_segment(value: &str, path: &mut String) {
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'~') {
+            path.push(char::from(byte));
         } else {
-            let _ = write!(out, "%{b:02X}");
+            let _ = write!(path, "%{byte:02X}");
         }
     }
 }
@@ -133,22 +154,22 @@ mod tests {
 
     #[test]
     fn formats_and_encodes_params() {
-        let r = Route::new(
+        let route = Route::new(
             "put",
             "/channels/{channel_id}/messages/{message_id}/reactions/{emoji}/@me",
             &[("channel_id", "1"), ("message_id", "2"), ("emoji", "name:3/x")],
         )
         .unwrap();
-        assert_eq!(r.path, "/channels/1/messages/2/reactions/name%3A3%2Fx/@me");
-        assert_eq!(r.major(), "channel_id=1;");
-        assert_eq!(r.route_key(), "PUT /channels/{channel_id}/messages/{message_id}/reactions/{emoji}/@me");
+        assert_eq!(route.path, "/channels/1/messages/2/reactions/name%3A3%2Fx/@me");
+        assert_eq!(route.major(), "channel_id=1;");
+        assert_eq!(route.route_key(), "PUT /channels/{channel_id}/messages/{message_id}/reactions/{emoji}/@me");
     }
 
     #[test]
     fn rejects_dot_segments_and_bad_templates() {
-        let t = "/channels/{channel_id}/messages/{message_id}";
+        let template = "/channels/{channel_id}/messages/{message_id}";
         assert_eq!(
-            Route::new("GET", t, &[("channel_id", "1"), ("message_id", "..")]).unwrap_err(),
+            Route::new("GET", template, &[("channel_id", "1"), ("message_id", "..")]).unwrap_err(),
             RouteError::InvalidValue("message_id".into())
         );
         assert!(Route::new("GET", "/a/../b", &[]).is_err());
@@ -159,8 +180,8 @@ mod tests {
 
     #[test]
     fn dots_inside_values_are_encoded() {
-        let r = Route::new("GET", "/x/{v}", &[("v", "a.b")]).unwrap();
-        assert_eq!(r.path, "/x/a%2Eb");
+        let route = Route::new("GET", "/x/{v}", &[("v", "a.b")]).unwrap();
+        assert_eq!(route.path, "/x/a%2Eb");
     }
 
     #[test]
@@ -171,20 +192,20 @@ mod tests {
 
     #[test]
     fn interaction_routes_skip_global_limit() {
-        let r = Route::new(
+        let route = Route::new(
             "POST",
             "/interactions/{interaction_id}/{interaction_token}/callback",
             &[("interaction_id", "1"), ("interaction_token", "t")],
         )
         .unwrap();
-        assert!(r.exempt_from_global());
-        let w = Route::new(
+        assert!(route.exempt_from_global());
+        let webhook = Route::new(
             "POST",
             "/webhooks/{webhook_id}/{webhook_token}",
             &[("webhook_id", "9"), ("webhook_token", "t")],
         )
         .unwrap();
-        assert!(!w.exempt_from_global());
-        assert_eq!(w.webhook_id, Some(9));
+        assert!(!webhook.exempt_from_global());
+        assert_eq!(webhook.webhook_id, Some(9));
     }
 }

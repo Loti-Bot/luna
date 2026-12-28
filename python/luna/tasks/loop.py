@@ -1,17 +1,4 @@
-"""Recurring tasks.
-
-``@loop(minutes=5)`` runs a coroutine every five minutes; ``@loop(time=time(9, 0))`` runs it
-every day at 09:00 UTC. On a cog method the loop starts with the cog and stops when the cog
-is removed or its extension reloads; ``@bot.loop(...)`` does the same for plain functions.
-
-Loops only run while the bot is live: connected with event delivery on. During a rolling
-restart the old worker pauses its loops when it hands over, so a job never runs in both
-processes. Under a supervisor with several clusters every cluster is live at once; pass
-``shard=0`` to run a loop only in the process that owns that shard.
-
-A run that raises is logged and the loop carries on. Runs never overlap: if one takes longer
-than the interval, the missed slots are skipped rather than run back to back.
-"""
+"""Recurring tasks, run only while the bot is live."""
 
 from __future__ import annotations
 
@@ -45,24 +32,32 @@ class Schedule:
             raise ValueError("the interval must be positive")
         self.interval = interval
         # Naive times are read as UTC, so a schedule means the same thing on every host.
-        self.times = tuple(sorted(t if t.tzinfo is not None else t.replace(tzinfo=UTC) for t in times))
+        self.times = tuple(
+            sorted(
+                time_of_day if time_of_day.tzinfo is not None else time_of_day.replace(tzinfo=UTC)
+                for time_of_day in times
+            )
+        )
 
     def next_time_of_day(self, after: datetime) -> datetime:
         """The first scheduled time strictly after ``after``."""
         candidates: list[datetime] = []
-        for t in self.times:
-            tz = t.tzinfo or UTC
-            local = after.astimezone(tz)
-            for day in (local.date(), local.date() + timedelta(days=1)):
-                at = datetime.combine(day, t.replace(tzinfo=None), tzinfo=tz)
-                if at > after:
-                    candidates.append(at)
-                    break
-        return min(candidates)
+        for time_of_day in self.times:
+            timezone = time_of_day.tzinfo or UTC
+            today = after.astimezone(timezone).date()
+            candidates.extend(
+                datetime.combine(day, time_of_day.replace(tzinfo=None), tzinfo=timezone)
+                for day in (today, today + timedelta(days=1))
+            )
+
+        return min(candidate for candidate in candidates if candidate > after)
 
 
 class Loop:
-    """A running (or startable) recurring task around a zero-argument coroutine function."""
+    """A recurring task. Runs never overlap: slots missed while one overran are skipped.
+
+    Every live cluster runs its own copy unless ``shard`` limits it to that shard's process.
+    """
 
     __slots__: tuple[str, ...] = (
         "_callback",
@@ -117,7 +112,7 @@ class Loop:
         self._on_error = handler
 
     def start(self) -> None:
-        """Starts the loop on the running event loop. Does nothing if it is already running."""
+        """Does nothing if the loop is already running."""
         if self.is_running:
             return
         self._task = asyncio.get_running_loop().create_task(self._run(), name=f"luna-loop-{self.name}")
@@ -137,31 +132,43 @@ class Loop:
                 await task
 
     async def _run(self) -> None:
-        clock = asyncio.get_running_loop()
         interval = self.schedule.interval
-        next_at = clock.time() if self.now else clock.time() + (interval or 0)
+        if interval is None:
+            await self._run_daily()
+        else:
+            await self._run_every(interval)
+
+    @property
+    def _has_runs_left(self) -> bool:
+        return self.count is None or self.runs < self.count
+
+    async def _run_daily(self) -> None:
         last_slot = datetime.now(UTC)
-        while self.count is None or self.runs < self.count:
-            if interval is None:
-                # Wall clock, recomputed every time so DST changes and clock jumps are honoured.
-                # Searching from the last slot keeps a slightly early wake-up from running it twice.
-                last_slot = self.schedule.next_time_of_day(max(datetime.now(UTC), last_slot))
-                await asyncio.sleep(max(0.0, (last_slot - datetime.now(UTC)).total_seconds()))
-            else:
-                await asyncio.sleep(max(0.0, next_at - clock.time()))
+        while self._has_runs_left:
+            # Wall clock, recomputed every time so DST changes and clock jumps are honoured.
+            # Searching from the last slot keeps a slightly early wake-up from running it twice.
+            last_slot = self.schedule.next_time_of_day(max(datetime.now(UTC), last_slot))
+            await asyncio.sleep(max(0.0, (last_slot - datetime.now(UTC)).total_seconds()))
             await self._run_once()
-            if interval is not None:
-                # Fixed rate without drift; slots missed while a run overran are skipped.
-                missed = max(0, int((clock.time() - next_at) // interval))
-                next_at += interval * (missed + 1)
+
+    async def _run_every(self, interval: float) -> None:
+        clock = asyncio.get_running_loop()
+        next_at = clock.time() if self.now else clock.time() + interval
+        while self._has_runs_left:
+            await asyncio.sleep(max(0.0, next_at - clock.time()))
+            await self._run_once()
+
+            # Fixed rate without drift; slots missed while a run overran are skipped.
+            missed = max(0, int((clock.time() - next_at) // interval))
+            next_at += interval * (missed + 1)
 
     async def _run_once(self) -> None:
         self.runs += 1
         try:
             await self._callback()
-        except Exception as e:  # noqa: BLE001 - one failed run must not end the loop
+        except Exception as error:  # noqa: BLE001 - one failed run must not end the loop
             if self._on_error is not None:
-                self._on_error(self, e)
+                self._on_error(self, error)
             else:
                 _log.exception("loop %s raised", self.name)
 
@@ -205,15 +212,17 @@ class CogLoop[S]:
 
     def bind(self, instance: S) -> Loop:
         bound = self._bound.get(instance)
-        if bound is None:
-            callback = self.callback
+        if bound is not None:
+            return bound
 
-            async def run() -> None:
-                await callback(instance)
+        callback = self.callback
 
-            name = f"{type(instance).__name__}.{getattr(callback, '__name__', 'loop')}"
-            bound = Loop(run, self.schedule, name=name, count=self.count, now=self.now, shard=self.shard)
-            self._bound[instance] = bound
+        async def run() -> None:
+            await callback(instance)
+
+        name = f"{type(instance).__name__}.{getattr(callback, '__name__', 'loop')}"
+        bound = Loop(run, self.schedule, name=name, count=self.count, now=self.now, shard=self.shard)
+        self._bound[instance] = bound
         return bound
 
 

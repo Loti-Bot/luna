@@ -13,12 +13,12 @@ use crate::value::{Row, Value};
 pub struct Pg;
 
 pub async fn connect(url: &str) -> Result<SqlStore<Pg>> {
-    let pool = PgPoolOptions::new().connect(url).await.map_err(|e| DbError::Connect(e.to_string()))?;
+    let pool = PgPoolOptions::new().connect(url).await.map_err(|error| DbError::Connect(error.to_string()))?;
     Ok(SqlStore::new(pool))
 }
 
 fn bind(args: &mut PgArguments, value: &Value, kind: Kind) -> Result<()> {
-    let r = match value {
+    let bound = match value {
         Value::Null => match kind {
             Kind::Int => args.add(None::<i64>),
             Kind::Float => args.add(None::<f64>),
@@ -29,16 +29,17 @@ fn bind(args: &mut PgArguments, value: &Value, kind: Kind) -> Result<()> {
             Kind::Timestamp => args.add(None::<DateTime<Utc>>),
             Kind::Uuid => args.add(None::<Uuid>),
         },
-        Value::Int(i) => args.add(*i),
-        Value::Float(f) => args.add(*f),
-        Value::Bool(b) => args.add(*b),
-        Value::Text(s) => args.add(s.as_str()),
-        Value::Bytes(b) => args.add(b.as_slice()),
-        Value::Json(j) => args.add(sqlx::types::Json(j)),
-        Value::Timestamp(t) => args.add(*t),
-        Value::Uuid(u) => args.add(*u),
+        Value::Int(number) => args.add(*number),
+        Value::Float(number) => args.add(*number),
+        Value::Bool(flag) => args.add(*flag),
+        Value::Text(text) => args.add(text.as_str()),
+        Value::Bytes(bytes) => args.add(bytes.as_slice()),
+        Value::Json(document) => args.add(sqlx::types::Json(document)),
+        Value::Timestamp(timestamp) => args.add(*timestamp),
+        Value::Uuid(uuid) => args.add(*uuid),
     };
-    r.map_err(|e| DbError::query(e.to_string()))
+
+    bound.map_err(|error| DbError::query(error.to_string()))
 }
 
 fn arguments(stmt: &Stmt) -> Result<PgArguments> {
@@ -46,29 +47,31 @@ fn arguments(stmt: &Stmt) -> Result<PgArguments> {
     for (value, kind) in &stmt.params {
         bind(&mut args, value, *kind)?;
     }
+
     Ok(args)
 }
 
 fn decode(model: &Model, row: &PgRow) -> Result<Row> {
-    model
-        .fields
-        .iter()
-        .enumerate()
-        .map(|(i, f)| {
-            let v = match f.kind {
-                Kind::Int => row.try_get::<Option<i64>, _>(i)?.map(Value::Int),
-                Kind::Float => row.try_get::<Option<f64>, _>(i)?.map(Value::Float),
-                Kind::Bool => row.try_get::<Option<bool>, _>(i)?.map(Value::Bool),
-                Kind::Text => row.try_get::<Option<String>, _>(i)?.map(Value::Text),
-                Kind::Bytes => row.try_get::<Option<Vec<u8>>, _>(i)?.map(Value::Bytes),
-                Kind::Json => row.try_get::<Option<serde_json::Value>, _>(i)?.map(Value::Json),
-                Kind::Timestamp => row.try_get::<Option<DateTime<Utc>>, _>(i)?.map(Value::Timestamp),
-                Kind::Uuid => row.try_get::<Option<Uuid>, _>(i)?.map(Value::Uuid),
-            };
-            Ok(v.unwrap_or(Value::Null))
-        })
-        .collect::<std::result::Result<_, sqlx::Error>>()
-        .map_err(|e| DbError::Backend(format!("{}: {e}; the table may not match the model, run push()", model.name)))
+    let cells = model.fields.iter().enumerate().map(|(index, field)| decode_cell(row, index, field.kind));
+
+    cells.collect::<Result<_, sqlx::Error>>().map_err(|error| {
+        DbError::Backend(format!("{}: {error}; the table may not match the model, run push()", model.name))
+    })
+}
+
+fn decode_cell(row: &PgRow, index: usize, kind: Kind) -> Result<Value, sqlx::Error> {
+    let cell = match kind {
+        Kind::Int => row.try_get::<Option<i64>, _>(index)?.map(Value::Int),
+        Kind::Float => row.try_get::<Option<f64>, _>(index)?.map(Value::Float),
+        Kind::Bool => row.try_get::<Option<bool>, _>(index)?.map(Value::Bool),
+        Kind::Text => row.try_get::<Option<String>, _>(index)?.map(Value::Text),
+        Kind::Bytes => row.try_get::<Option<Vec<u8>>, _>(index)?.map(Value::Bytes),
+        Kind::Json => row.try_get::<Option<serde_json::Value>, _>(index)?.map(Value::Json),
+        Kind::Timestamp => row.try_get::<Option<DateTime<Utc>>, _>(index)?.map(Value::Timestamp),
+        Kind::Uuid => row.try_get::<Option<Uuid>, _>(index)?.map(Value::Uuid),
+    };
+
+    Ok(cell.unwrap_or(Value::Null))
 }
 
 #[async_trait]
@@ -81,13 +84,15 @@ impl Driver for Pg {
         let rows = sqlx::query_with(AssertSqlSafe(stmt.sql.as_str()), arguments(stmt)?)
             .fetch_all(conn)
             .await
-            .map_err(|e| Self::map_error(model, e))?;
-        rows.iter().map(|r| decode(model, r)).collect()
+            .map_err(|error| Self::map_error(model, error))?;
+
+        rows.iter().map(|row| decode(model, row)).collect()
     }
 
     async fn execute(conn: &mut PgConnection, stmt: &Stmt) -> Result<u64, sqlx::Error> {
-        let args = arguments(stmt).map_err(|e| sqlx::Error::Encode(e.to_string().into()))?;
+        let args = arguments(stmt).map_err(|error| sqlx::Error::Encode(error.to_string().into()))?;
         let done = sqlx::query_with(AssertSqlSafe(stmt.sql.as_str()), args).execute(conn).await?;
+
         Ok(done.rows_affected())
     }
 
@@ -103,18 +108,20 @@ impl Driver for Pg {
 
     async fn strings(conn: &mut PgConnection, sql: &'static str, arg: &str) -> Result<Vec<String>> {
         let rows = sqlx::query(sql).bind(arg).fetch_all(conn).await?;
-        rows.iter().map(|r| r.try_get::<String, _>(0).map_err(Into::into)).collect()
+        rows.iter().map(|row| row.try_get::<String, _>(0).map_err(Into::into)).collect()
     }
 
     async fn begin(pool: &sqlx::PgPool) -> Result<sqlx::Transaction<'static, Postgres>> {
         Ok(pool.begin().await?)
     }
 
-    /// Identity sequences do not move when a row sets the id itself; catch the sequence up so
-    /// the next generated id does not collide. It never moves backwards.
+    /// Identity sequences do not move when a row sets the id itself, so catch the sequence up or
+    /// the next generated id collides. It never moves backwards.
     async fn after_explicit_ids(conn: &mut PgConnection, model: &Model) -> Result<()> {
         let Some(auto) = model.auto_field() else { return Ok(()) };
-        let (table, column) = (&model.table, &model.fields[auto].column);
+
+        let table = &model.table;
+        let column = &model.fields[auto].column;
         let sql = format!(
             "SELECT setval(s.seq::regclass, GREATEST(s.top, COALESCE(pg_sequence_last_value(s.seq::regclass), 1))) \
              FROM (SELECT pg_get_serial_sequence('{}', '{column}') AS seq, MAX({}) AS top FROM {}) s \

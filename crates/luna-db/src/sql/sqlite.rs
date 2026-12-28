@@ -17,38 +17,40 @@ use crate::value::{Row, Value, format_timestamp, parse_timestamp};
 pub struct Lite;
 
 pub async fn connect(url: &str) -> Result<SqlStore<Lite>> {
-    let options = SqliteConnectOptions::from_str(url)
-        .map_err(|e| DbError::Connect(e.to_string()))?
+    let mut options = SqliteConnectOptions::from_str(url)
+        .map_err(|error| DbError::Connect(error.to_string()))?
         .create_if_missing(true)
         .foreign_keys(true)
         .busy_timeout(Duration::from_secs(10));
-    let in_memory = url.contains(":memory:") || url.contains("mode=memory");
-    let pool = if in_memory {
+    let mut pool_options = SqlitePoolOptions::new();
+
+    let is_in_memory = url.contains(":memory:") || url.contains("mode=memory");
+    if is_in_memory {
         // Every connection to :memory: is a separate database, so keep exactly one, forever.
-        SqlitePoolOptions::new().max_connections(1).min_connections(1).idle_timeout(None).max_lifetime(None)
+        pool_options = pool_options.max_connections(1).min_connections(1).idle_timeout(None).max_lifetime(None);
     } else {
-        SqlitePoolOptions::new()
-    };
-    let options = if in_memory { options } else { options.journal_mode(SqliteJournalMode::Wal) };
-    let pool = pool.connect_with(options).await.map_err(|e| DbError::Connect(e.to_string()))?;
+        options = options.journal_mode(SqliteJournalMode::Wal);
+    }
+
+    let pool = pool_options.connect_with(options).await.map_err(|error| DbError::Connect(error.to_string()))?;
     Ok(SqlStore::new(pool))
 }
 
-/// SQLite has no native timestamp, UUID or JSON type: they are stored as text, timestamps in a
-/// fixed-width UTC format so they sort chronologically.
+/// SQLite has no native timestamp, UUID or JSON type, so they are stored as text.
 fn bind(args: &mut SqliteArguments, value: &Value) -> Result<()> {
-    let r = match value {
+    let bound = match value {
         Value::Null => args.add(None::<i64>),
-        Value::Int(i) => args.add(*i),
-        Value::Float(f) => args.add(*f),
-        Value::Bool(b) => args.add(*b),
-        Value::Text(s) => args.add(s.clone()),
-        Value::Bytes(b) => args.add(b.clone()),
-        Value::Json(j) => args.add(j.to_string()),
-        Value::Timestamp(t) => args.add(format_timestamp(t)),
-        Value::Uuid(u) => args.add(u.to_string()),
+        Value::Int(number) => args.add(*number),
+        Value::Float(number) => args.add(*number),
+        Value::Bool(flag) => args.add(*flag),
+        Value::Text(text) => args.add(text.clone()),
+        Value::Bytes(bytes) => args.add(bytes.clone()),
+        Value::Json(document) => args.add(document.to_string()),
+        Value::Timestamp(timestamp) => args.add(format_timestamp(timestamp)),
+        Value::Uuid(uuid) => args.add(uuid.to_string()),
     };
-    r.map_err(|e| DbError::query(e.to_string()))
+
+    bound.map_err(|error| DbError::query(error.to_string()))
 }
 
 fn arguments(stmt: &Stmt) -> Result<SqliteArguments> {
@@ -56,37 +58,40 @@ fn arguments(stmt: &Stmt) -> Result<SqliteArguments> {
     for (value, _) in &stmt.params {
         bind(&mut args, value)?;
     }
+
     Ok(args)
 }
 
 fn decode(model: &Model, row: &SqliteRow) -> Result<Row> {
-    let corrupt = |f: &str| DbError::Backend(format!("{}.{f} holds a value that does not match the model", model.name));
-    let mut out = Vec::with_capacity(model.fields.len());
-    for (i, f) in model.fields.iter().enumerate() {
-        // Unchecked: SQLite columns are dynamically typed, and REAL affinity may hold integers.
-        let get_err = |e: sqlx::Error| DbError::Backend(format!("{}.{}: {e}", model.name, f.name));
-        let v = match f.kind {
-            Kind::Int => row.try_get_unchecked::<Option<i64>, _>(i).map_err(get_err)?.map(Value::Int),
-            Kind::Float => row.try_get_unchecked::<Option<f64>, _>(i).map_err(get_err)?.map(Value::Float),
-            Kind::Bool => row.try_get_unchecked::<Option<bool>, _>(i).map_err(get_err)?.map(Value::Bool),
-            Kind::Text => row.try_get_unchecked::<Option<String>, _>(i).map_err(get_err)?.map(Value::Text),
-            Kind::Bytes => row.try_get_unchecked::<Option<Vec<u8>>, _>(i).map_err(get_err)?.map(Value::Bytes),
-            Kind::Json => match row.try_get_unchecked::<Option<String>, _>(i).map_err(get_err)? {
-                Some(s) => Some(Value::Json(serde_json::from_str(&s).map_err(|_| corrupt(&f.name))?)),
-                None => None,
-            },
-            Kind::Timestamp => match row.try_get_unchecked::<Option<String>, _>(i).map_err(get_err)? {
-                Some(s) => Some(Value::Timestamp(parse_timestamp(&s).ok_or_else(|| corrupt(&f.name))?)),
-                None => None,
-            },
-            Kind::Uuid => match row.try_get_unchecked::<Option<String>, _>(i).map_err(get_err)? {
-                Some(s) => Some(Value::Uuid(Uuid::parse_str(&s).map_err(|_| corrupt(&f.name))?)),
-                None => None,
-            },
-        };
-        out.push(v.unwrap_or(Value::Null));
-    }
-    Ok(out)
+    (0..model.fields.len()).map(|index| decode_cell(model, row, index)).collect()
+}
+
+/// Reads unchecked: SQLite columns are dynamically typed, and REAL affinity may hold integers.
+fn decode_cell(model: &Model, row: &SqliteRow, index: usize) -> Result<Value> {
+    let field = &model.fields[index];
+    let unreadable = |error: sqlx::Error| DbError::Backend(format!("{}.{}: {error}", model.name, field.name));
+    let corrupt =
+        || DbError::Backend(format!("{}.{} holds a value that does not match the model", model.name, field.name));
+    let read_text = || row.try_get_unchecked::<Option<String>, _>(index).map_err(unreadable);
+
+    let cell = match field.kind {
+        Kind::Int => row.try_get_unchecked::<Option<i64>, _>(index).map_err(unreadable)?.map(Value::Int),
+        Kind::Float => row.try_get_unchecked::<Option<f64>, _>(index).map_err(unreadable)?.map(Value::Float),
+        Kind::Bool => row.try_get_unchecked::<Option<bool>, _>(index).map_err(unreadable)?.map(Value::Bool),
+        Kind::Text => read_text()?.map(Value::Text),
+        Kind::Bytes => row.try_get_unchecked::<Option<Vec<u8>>, _>(index).map_err(unreadable)?.map(Value::Bytes),
+        Kind::Json => {
+            read_text()?.map(|text| serde_json::from_str(&text).map(Value::Json).map_err(|_| corrupt())).transpose()?
+        }
+        Kind::Timestamp => {
+            read_text()?.map(|text| parse_timestamp(&text).map(Value::Timestamp).ok_or_else(corrupt)).transpose()?
+        }
+        Kind::Uuid => {
+            read_text()?.map(|text| Uuid::parse_str(&text).map(Value::Uuid).map_err(|_| corrupt())).transpose()?
+        }
+    };
+
+    Ok(cell.unwrap_or(Value::Null))
 }
 
 #[async_trait]
@@ -99,13 +104,15 @@ impl Driver for Lite {
         let rows = sqlx::query_with(AssertSqlSafe(stmt.sql.as_str()), arguments(stmt)?)
             .fetch_all(conn)
             .await
-            .map_err(|e| Self::map_error(model, e))?;
-        rows.iter().map(|r| decode(model, r)).collect()
+            .map_err(|error| Self::map_error(model, error))?;
+
+        rows.iter().map(|row| decode(model, row)).collect()
     }
 
     async fn execute(conn: &mut SqliteConnection, stmt: &Stmt) -> Result<u64, sqlx::Error> {
-        let args = arguments(stmt).map_err(|e| sqlx::Error::Encode(e.to_string().into()))?;
+        let args = arguments(stmt).map_err(|error| sqlx::Error::Encode(error.to_string().into()))?;
         let done = sqlx::query_with(AssertSqlSafe(stmt.sql.as_str()), args).execute(conn).await?;
+
         Ok(done.rows_affected())
     }
 
@@ -121,7 +128,7 @@ impl Driver for Lite {
 
     async fn strings(conn: &mut SqliteConnection, sql: &'static str, arg: &str) -> Result<Vec<String>> {
         let rows = sqlx::query(sql).bind(arg.to_owned()).fetch_all(conn).await?;
-        rows.iter().map(|r| r.try_get::<String, _>(0).map_err(Into::into)).collect()
+        rows.iter().map(|row| row.try_get::<String, _>(0).map_err(Into::into)).collect()
     }
 
     /// IMMEDIATE takes the write lock up front. A deferred transaction that reads and then

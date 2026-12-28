@@ -18,8 +18,6 @@ __all__ = (
 
 
 class ThreadEditPayload(Payload, kw_only=True):
-    """Body of Modify Channel for a thread."""
-
     name: str | UnsetType = UNSET
     archived: bool | UnsetType = UNSET
     auto_archive_duration: int | UnsetType = UNSET
@@ -31,15 +29,13 @@ class ThreadEditPayload(Payload, kw_only=True):
 
 
 class ThreadFromMessagePayload(Payload, kw_only=True):
-    """Body of Start Thread from Message."""
-
     name: str
     auto_archive_duration: int | UnsetType = UNSET
     rate_limit_per_user: int | UnsetType | None = UNSET
 
 
 class ThreadCreatePayload(ThreadFromMessagePayload, kw_only=True):
-    """Body of Start Thread without Message. Discord defaults ``type`` to a private thread."""
+    """Discord defaults ``type`` to a private thread."""
 
     type: int | UnsetType = UNSET
     invitable: bool | UnsetType = UNSET
@@ -54,13 +50,13 @@ class ThreadList(Model, kw_only=True):
 
 
 class ForumThreadCreatePayload(ThreadFromMessagePayload, kw_only=True):
-    """Body of Start Thread in Forum or Media Channel: a post and its first message."""
+    """A forum or media channel post and its first message."""
 
     message: MessagePayload
     applied_tags: list[int] | UnsetType = UNSET
 
 
 class ForumThread(Channel, kw_only=True):
-    """A thread returned by Start Thread in Forum or Media Channel, with its first message."""
+    """A new forum or media channel post, with its first message."""
 
     message: Message | None = None

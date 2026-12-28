@@ -1,9 +1,7 @@
 """Snapshot of Luna's public API, so an accidental break shows up as a diff in review.
 
-Every public module (no underscore anywhere in its dotted path) must define ``__all__``. The
-names it exports, and the signatures of the callables defined there, are rendered into
-tests/snapshots/public_api.txt. To accept an intended change, regenerate the file with
-``LUNA_UPDATE_SNAPSHOTS=1 uv run pytest tests/test_public_api.py`` and commit the diff.
+To accept an intended change, run ``LUNA_UPDATE_SNAPSHOTS=1 uv run pytest tests/test_public_api.py``
+and commit the diff.
 """
 
 from __future__ import annotations
@@ -27,7 +25,6 @@ _ADDRESS = re.compile(r" at 0x[0-9a-fA-F]+")
 
 
 def _is_public(module_name: str) -> bool:
-    # Private modules and __main__ entry points are excluded by the same underscore rule.
     return not any(part.startswith("_") for part in module_name.split("."))
 
 
@@ -37,7 +34,7 @@ def _public_modules() -> list[types.ModuleType]:
         if not _is_public(info.name):
             continue
         modules.append(importlib.import_module(info.name))
-    return sorted(modules, key=lambda m: m.__name__)
+    return sorted(modules, key=lambda module: module.__name__)
 
 
 def _exports(module: types.ModuleType) -> tuple[str, ...] | None:
@@ -93,8 +90,7 @@ def _module_lines(module: types.ModuleType, exports: tuple[str, ...]) -> list[st
         if isinstance(value, types.ModuleType):
             lines.append(f"  {name} = module {value.__name__}")
         elif isinstance(origin, str) and origin != module.__name__ and _is_public(origin):
-            # Re-exports point at the defining module, which records the details once. Objects
-            # from private modules are expanded here instead, since those modules are not listed.
+            # The defining module records the details. Private modules are not listed, so theirs expand here.
             lines.append(f"  {name} = {origin}.{name}")
         elif isinstance(value, type):
             lines.extend(_class_lines(value))
@@ -115,12 +111,17 @@ def render() -> str:
 
 
 def test_every_public_module_defines_all() -> None:
-    missing = [m.__name__ for m in _public_modules() if _exports(m) is None]
+    missing = [module.__name__ for module in _public_modules() if _exports(module) is None]
     assert missing == []
 
 
 def test_every_exported_name_exists() -> None:
-    broken = [f"{m.__name__}.{name}" for m in _public_modules() for name in _exports(m) or () if not hasattr(m, name)]
+    broken = [
+        f"{module.__name__}.{name}"
+        for module in _public_modules()
+        for name in _exports(module) or ()
+        if not hasattr(module, name)
+    ]
     assert broken == []
 
 

@@ -1,10 +1,4 @@
-"""Marks REST requests someone is waiting on, so the global rate limit serves them first.
-
-When a process reaches its share of Discord's global limit, requests queue. Urgent ones (a
-command's reply, a button's update) go ahead of the rest, so background work such as role
-syncs and log posts waits instead of the person who ran the command. The mark is a context
-variable: tasks started while it is set inherit it.
-"""
+"""Marks REST requests someone is waiting on, so the global rate limit serves them first."""
 
 from __future__ import annotations
 

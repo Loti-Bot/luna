@@ -43,8 +43,8 @@ pub trait Executor: Send + Sync {
 pub trait Store: Executor {
     fn backend(&self) -> &'static str;
 
-    /// Creates missing tables, columns and indexes. Never drops or rewrites anything.
-    /// Returns a line per change made.
+    /// Creates missing tables, columns and indexes, and returns a line per change made.
+    /// Never drops or rewrites anything.
     async fn push(&self, schema: &Schema) -> Result<Vec<String>>;
 
     async fn begin(&self) -> Result<Box<dyn Transaction>>;

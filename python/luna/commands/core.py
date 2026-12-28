@@ -113,10 +113,11 @@ class Cooldown:
         """Records a use. Returns seconds to wait if the bucket is exhausted."""
         now = time.monotonic() if now is None else now
         key = self.bucket.key(ctx)
-        window = [t for t in self._windows.pop(key, []) if now - t < self.per]
+        window = [used_at for used_at in self._windows.pop(key, []) if now - used_at < self.per]
         if len(window) >= self.rate:
             self._windows[key] = window
             return self.per - (now - window[0])
+
         window.append(now)
         self._windows[key] = window
         while len(self._windows) > self.max_buckets:
@@ -200,18 +201,22 @@ class Command:
 
     @property
     def parameters(self) -> tuple[Parameter, ...]:
-        if self._parameters is None:
-            raw = raw_parameters(self.callback)
-            skip = 2 if self.in_cog else 1
-            if len(raw) < skip:
-                msg = f"{self.qualified_name}: callback must accept {'self, ' if self.in_cog else ''}ctx"
-                raise TypeError(msg)
-            params = tuple(resolve_parameter(p) for p in raw[skip:])
-            if self.slash and any(p.kind == "variadic" for p in params):
-                msg = f"{self.qualified_name}: *args parameters are not supported by slash commands"
-                raise TypeError(msg)
-            self._parameters = params
-        return self._parameters
+        if self._parameters is not None:
+            return self._parameters
+
+        raw = raw_parameters(self.callback)
+        skip = 2 if self.in_cog else 1
+        if len(raw) < skip:
+            msg = f"{self.qualified_name}: callback must accept {'self, ' if self.in_cog else ''}ctx"
+            raise TypeError(msg)
+
+        parameters = tuple(resolve_parameter(parameter) for parameter in raw[skip:])
+        if self.slash and any(parameter.kind == "variadic" for parameter in parameters):
+            msg = f"{self.qualified_name}: *args parameters are not supported by slash commands"
+            raise TypeError(msg)
+
+        self._parameters = parameters
+        return parameters
 
     def error(self, handler: ErrorHandler) -> ErrorHandler:
         """Registers a handler for errors raised by this command."""
@@ -226,12 +231,12 @@ class Command:
         can be a cog method, so it reaches the cog's injected resources.
         """
 
-        def decorator(fn: Completer) -> Completer:
-            if not inspect.iscoroutinefunction(fn):
-                msg = f"autocomplete callback {fn!r} must be an async function"
+        def decorator(completer: Completer) -> Completer:
+            if not inspect.iscoroutinefunction(completer):
+                msg = f"autocomplete callback {completer!r} must be an async function"
                 raise TypeError(msg)
-            self.completers[param] = fn
-            return fn
+            self.completers[param] = completer
+            return completer
 
         return decorator
 
@@ -243,16 +248,17 @@ class Command:
 
     async def complete(self, ctx: AnyContext, option: str, current: str) -> Sequence[Choice]:
         """Suggestions for the slash option named ``option`` while the user has typed ``current``."""
-        p = next((p for p in self.parameters if p.display_name == option), None)
-        if p is None or not self.completes(p):
+        parameter = next((parameter for parameter in self.parameters if parameter.display_name == option), None)
+        if parameter is None or not self.completes(parameter):
             return ()
-        fn = self.completers.get(p.name)
-        if fn is None:
-            assert p.option.autocomplete is not None
-            return await p.option.autocomplete(ctx, current)
+
+        completer = self.completers.get(parameter.name)
+        if completer is None:
+            assert parameter.option.autocomplete is not None
+            return await parameter.option.autocomplete(ctx, current)
         if self.binding is not None:
-            return await fn(self.binding, ctx, current)
-        return await fn(ctx, current)
+            return await completer(self.binding, ctx, current)
+        return await completer(ctx, current)
 
     def bind(self, instance: object) -> Self:
         bound = copy(self)
@@ -279,67 +285,75 @@ class Command:
         lineage = self.lineage()
         if ctx.guild_id is None and any(command.guild_only for command in lineage):
             raise NoPrivateMessage
-        chain = [c for c in lineage if c is self or (isinstance(c, Group) and c.checks_cover_subcommands)]
+
         # hasattr, not isinstance against a runtime Protocol: that check costs ~10 µs per command.
         if hasattr(self.binding, "cog_check") and not await cast("_CogCheck", self.binding).cog_check(ctx):
             msg = "the cog check failed"
             raise CheckFailure(msg)
-        for command in chain:
+
+        for command in lineage:
+            if command is not self and not (isinstance(command, Group) and command.checks_cover_subcommands):
+                continue
             for predicate in command.checks:
                 outcome = predicate(ctx)
                 passed = await outcome if not isinstance(outcome, bool) else outcome
                 if not passed:
                     msg = f"a check for {command.qualified_name} failed"
                     raise CheckFailure(msg)
-        if cooldown and self.cooldown is not None:
-            retry = self.cooldown.hit(ctx)
-            if retry is not None:
-                raise CommandOnCooldown(retry)
+
+        if not cooldown or self.cooldown is None:
+            return
+        retry_after = self.cooldown.hit(ctx)
+        if retry_after is not None:
+            raise CommandOnCooldown(retry_after)
 
     async def parse_text(self, ctx: AnyContext, view: StringView) -> tuple[list[object], dict[str, object]]:
         args: list[object] = []
         kwargs: dict[str, object] = {}
-        for p in self.parameters:
-            match p.kind:
-                case "positional":
-                    word = view.get_word()
-                    if word is None:
-                        if p.required:
-                            raise MissingArgument(p.display_name)
-                        args.append(p.default)
-                    else:
-                        args.append(await p.convert_text(ctx, word))
-                case "variadic":
-                    while (word := view.get_word()) is not None:
-                        args.append(await p.convert_text(ctx, word))
-                case "rest":
-                    text = view.rest()
-                    if not text:
-                        if p.required:
-                            raise MissingArgument(p.display_name)
-                        kwargs[p.name] = p.default
-                    else:
-                        kwargs[p.name] = await p.convert_text(ctx, text)
+
+        for parameter in self.parameters:
+            if parameter.kind == "variadic":
+                while (word := view.get_word()) is not None:
+                    args.append(await parameter.convert_text(ctx, word))
+                continue
+
+            # A quoted empty word is still an argument; an empty rest of the line is not.
+            text = view.get_word() if parameter.kind == "positional" else view.rest() or None
+            if text is not None:
+                value = await parameter.convert_text(ctx, text)
+            elif parameter.required:
+                raise MissingArgument(parameter.display_name)
+            else:
+                value = parameter.default
+
+            if parameter.kind == "rest":
+                kwargs[parameter.name] = value
+            else:
+                args.append(value)
+
         return args, kwargs
 
     async def parse_options(
         self, ctx: AnyContext, options: Sequence[InteractionOption], resolved: Resolved | None
     ) -> tuple[list[object], dict[str, object]]:
-        by_name = {o.name: o for o in options}
+        by_name = {option.name: option for option in options}
         args: list[object] = []
         kwargs: dict[str, object] = {}
-        for p in self.parameters:
-            option = by_name.get(p.display_name)
-            if option is None or option.value is None:
-                if p.required:
-                    raise MissingArgument(p.display_name)
-                value = p.default
+
+        for parameter in self.parameters:
+            option = by_name.get(parameter.display_name)
+            if option is not None and option.value is not None:
+                value = await parameter.convert_option(ctx, option.value, resolved)
+            elif parameter.required:
+                raise MissingArgument(parameter.display_name)
             else:
-                value = await p.convert_option(ctx, option.value, resolved)
-            if p.kind == "rest":
-                kwargs[p.name] = value
+                value = parameter.default
+
+            if parameter.kind == "rest":
+                kwargs[parameter.name] = value
             else:
                 args.append(value)
+
         return args, kwargs
 
     async def invoke(self, ctx: AnyContext, args: Sequence[object], kwargs: dict[str, object]) -> None:
@@ -357,8 +371,7 @@ class Command:
 class Group(Command):
     children: dict[str, Command]
     invoke_without_command: bool
-    #: Whether this group's checks also guard its subcommands. Off by default: a group is often
-    #: stricter than some of what it holds (``giveaways`` to run them, ``giveaways list`` for all).
+    #: Off by default: a group is often stricter than some of its subcommands, such as a ``list`` for everyone.
     checks_cover_subcommands: bool
 
     def __init__(
@@ -395,22 +408,27 @@ class Group(Command):
         if self.slash:
             cmd.slash = True
             validate_slash_name(cmd.name)
+
         cmd.prefix = cmd.prefix and self.prefix
         cmd.parent = self
         cmd.in_cog = self.in_cog
+
         for key in (cmd.name, *cmd.aliases):
             if key in self.children:
                 msg = f"{self.qualified_name} already has a subcommand {key!r}"
                 raise ValueError(msg)
             self.children[key] = cmd
+
         return cmd
 
     def command(
         self, name: str | None = None, *, description: str = "", aliases: Sequence[str] = ()
     ) -> Callable[[Callback], Command]:
-        def decorator(fn: Callback) -> Command:
+        def decorator(callback: Callback) -> Command:
             return self.add(
-                Command(fn, name=name, description=description, aliases=aliases, prefix=self.prefix, slash=self.slash)
+                Command(
+                    callback, name=name, description=description, aliases=aliases, prefix=self.prefix, slash=self.slash
+                )
             )
 
         return decorator
@@ -418,9 +436,9 @@ class Group(Command):
     def group(
         self, name: str | None = None, *, description: str = "", invoke_without_command: bool = False
     ) -> Callable[[Callback], Group]:
-        def decorator(fn: Callback) -> Group:
+        def decorator(callback: Callback) -> Group:
             sub = Group(
-                fn,
+                callback,
                 name=name,
                 description=description,
                 prefix=self.prefix,
@@ -434,21 +452,23 @@ class Group(Command):
 
     def unique_children(self) -> list[Command]:
         seen: dict[int, Command] = {}
-        for c in self.children.values():
-            _ = seen.setdefault(id(c), c)
+        for child in self.children.values():
+            _ = seen.setdefault(id(child), child)
         return list(seen.values())
 
     @override
     def bind(self, instance: object) -> Self:
         bound = super().bind(instance)
         bound.children = {}
-        rebound: dict[int, Command] = {}
+
+        bound_by_id: dict[int, Command] = {}
         for key, child in self.children.items():
-            new = rebound.get(id(child))
-            if new is None:
-                new = rebound[id(child)] = child.bind(instance)
-                new.parent = bound
-            bound.children[key] = new
+            bound_child = bound_by_id.get(id(child))
+            if bound_child is None:
+                bound_child = bound_by_id[id(child)] = child.bind(instance)
+                bound_child.parent = bound
+            bound.children[key] = bound_child
+
         return bound
 
 
@@ -495,12 +515,13 @@ class ContextMenu(Command):
     async def parse_target(self, data: InteractionData) -> tuple[list[object], dict[str, object]]:
         resolved = data.resolved
         target_id = data.target_id
-        found: object | None = None
+
+        target: object | None = None
         if resolved is not None and target_id is not None:
-            found = (resolved.users if self.type == ContextMenu.USER else resolved.messages).get(target_id)
-        if found is None:
+            target = (resolved.users if self.type == ContextMenu.USER else resolved.messages).get(target_id)
+        if target is None:
             raise BadArgument("target", "Discord didn't send what this menu was used on")
-        return [found], {}
+        return [target], {}
 
 
 def command(
@@ -514,9 +535,9 @@ def command(
 ) -> Callable[[Callback], Command]:
     """A prefix-only command."""
 
-    def decorator(fn: Callback) -> Command:
+    def decorator(callback: Callback) -> Command:
         return Command(
-            fn,
+            callback,
             name=name,
             description=description,
             aliases=aliases,
@@ -537,9 +558,9 @@ def slash_command(
     default_member_permissions: Permissions | None = None,
     guild_only: bool = False,
 ) -> Callable[[Callback], Command]:
-    def decorator(fn: Callback) -> Command:
+    def decorator(callback: Callback) -> Command:
         return Command(
-            fn,
+            callback,
             name=name,
             description=description,
             prefix=False,
@@ -565,9 +586,9 @@ def hybrid_command(
 ) -> Callable[[Callback], Command]:
     """Available as both ``!name`` and ``/name`` from one definition."""
 
-    def decorator(fn: Callback) -> Command:
+    def decorator(callback: Callback) -> Command:
         return Command(
-            fn,
+            callback,
             name=name,
             description=description,
             aliases=aliases,
@@ -591,9 +612,9 @@ def group(
     guild_ids: Sequence[int] | None = None,
     checks_cover_subcommands: bool = False,
 ) -> Callable[[Callback], Group]:
-    def decorator(fn: Callback) -> Group:
+    def decorator(callback: Callback) -> Group:
         return Group(
-            fn,
+            callback,
             name=name,
             description=description,
             aliases=aliases,
@@ -619,9 +640,9 @@ def hybrid_group(
     """A group usable as ``!name sub`` and ``/name sub``. Discord does not run the group itself
     for slash invocations, only its subcommands."""
 
-    def decorator(fn: Callback) -> Group:
+    def decorator(callback: Callback) -> Group:
         return Group(
-            fn,
+            callback,
             name=name,
             description=description,
             aliases=aliases,
@@ -646,9 +667,9 @@ def user_command(
 ) -> Callable[[Callback], ContextMenu]:
     """A menu entry on users, called as ``(ctx, user)``."""
 
-    def decorator(fn: Callback) -> ContextMenu:
+    def decorator(callback: Callback) -> ContextMenu:
         return ContextMenu(
-            fn,
+            callback,
             type=ContextMenu.USER,
             name=name,
             guild_ids=guild_ids,
@@ -668,9 +689,9 @@ def message_command(
 ) -> Callable[[Callback], ContextMenu]:
     """A menu entry on messages, called as ``(ctx, message)``."""
 
-    def decorator(fn: Callback) -> ContextMenu:
+    def decorator(callback: Callback) -> ContextMenu:
         return ContextMenu(
-            fn,
+            callback,
             type=ContextMenu.MESSAGE,
             name=name,
             guild_ids=guild_ids,

@@ -29,21 +29,21 @@ pub enum DbError {
 }
 
 impl DbError {
-    pub(crate) fn query(msg: impl Into<String>) -> Self {
-        Self::Query(msg.into())
+    pub(crate) fn query(message: impl Into<String>) -> Self {
+        Self::Query(message.into())
     }
 
-    pub(crate) fn schema(msg: impl Into<String>) -> Self {
-        Self::Schema(msg.into())
+    pub(crate) fn schema(message: impl Into<String>) -> Self {
+        Self::Schema(message.into())
     }
 }
 
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 impl From<sqlx::Error> for DbError {
-    fn from(e: sqlx::Error) -> Self {
-        match e {
+    fn from(error: sqlx::Error) -> Self {
+        match error {
             sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed | sqlx::Error::Io(_) | sqlx::Error::Tls(_) => {
-                Self::Connect(e.to_string())
+                Self::Connect(error.to_string())
             }
             other => Self::Backend(other.to_string()),
         }

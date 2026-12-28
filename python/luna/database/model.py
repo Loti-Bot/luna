@@ -1,31 +1,4 @@
-"""Model declarations.
-
-A model is a msgspec struct with a table behind it. Field types map to columns: ``int``,
-``float``, ``bool``, ``str``, ``bytes``, ``datetime``, ``UUID``, int and str enums, and
-``Literal`` of ints or strings. Anything else (lists, dicts, nested structs) is stored as JSON.
-``X | None`` makes the column optional::
-
-    class Warning(Model, unique=[("guild_id", "case")]):
-        id: AutoId = 0
-        guild_id: Indexed[int]
-        case: int
-        reason: str | None = None
-
-Keys over several fields go on the class: ``primary_key=("guild_id", "user_id")``.
-
-Relations link models and are loaded with ``.include(...)``; they are never stored::
-
-    class Member(Model, primary_key=("guild_id", "user_id")):
-        guild_id: int
-        user_id: int
-        guild: Guild | None = belongs_to("guild_id")
-        warnings: list[Warning] = has_many(("guild_id", "user_id"))
-
-``has_many`` and ``has_one`` name the other model's fields that hold this model's key;
-``belongs_to`` names this model's fields that hold the other model's key. ``references=``
-picks fields other than the primary key on the side being pointed at. A relation that was not
-included is an empty list or ``None``.
-"""
+"""Model declarations: msgspec structs with a table behind them."""
 
 from __future__ import annotations
 
@@ -101,7 +74,6 @@ type AutoId = Annotated[int, _PRIMARY, _AUTO]
 type Unique[T] = Annotated[T, _UNIQUE]
 type Indexed[T] = Annotated[T, _INDEX]
 
-
 type RelationKind = Literal["has_many", "has_one", "belongs_to"]
 
 
@@ -158,6 +130,23 @@ def _snake(name: str) -> str:
     return re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", name).lower()
 
 
+def _take_relations(bases: tuple[type, ...], namespace: dict[str, object]) -> dict[str, _Relation]:
+    """Collects inherited and declared relations, giving each declared one an ordinary default."""
+    links: dict[str, _Relation] = {}
+    for base in bases:
+        if inherited := _OPTIONS.get(base):
+            links.update(inherited.relations)
+
+    for name, value in list(namespace.items()):
+        if not isinstance(value, _Relation):
+            continue
+        links[name] = value
+        # The default is what a relation that was not included reads as.
+        namespace[name] = msgspec.field(default_factory=list) if value.kind == "has_many" else None
+
+    return links
+
+
 @dataclass_transform(kw_only_default=True, field_specifiers=(msgspec.field,))
 class ModelMeta(msgspec.StructMeta):
     """Takes the table options as class keywords. Fields are keyword-only, so required fields
@@ -178,25 +167,19 @@ class ModelMeta(msgspec.StructMeta):
         frozen: bool = False,
         rename: Literal["lower", "upper", "camel", "pascal", "kebab"] | None = None,
     ) -> MM:
-        links: dict[str, _Relation] = {}
-        for base in bases:
-            if inherited := _OPTIONS.get(base):
-                links.update(inherited.relations)
-        for attr, value in list(namespace.items()):
-            if isinstance(value, _Relation):
-                links[attr] = value
-                # Not included means empty, so the field needs an ordinary default.
-                namespace[attr] = msgspec.field(default_factory=list) if value.kind == "has_many" else None
+        links = _take_relations(bases, namespace)
         cls = super().__new__(mcls, name, bases, namespace, kw_only=True, frozen=frozen, rename=rename)
-        if any(isinstance(b, ModelMeta) for b in bases):
+
+        if any(isinstance(base, ModelMeta) for base in bases):
             _OPTIONS[cls] = _Options(
                 table=table or _snake(name),
                 primary_key=_names(primary_key),
-                unique=tuple(_names(u) for u in unique),
-                indexes=tuple(_names(i) for i in indexes),
+                unique=tuple(_names(fields) for fields in unique),
+                indexes=tuple(_names(fields) for fields in indexes),
                 partition_key=_names(partition_key),
                 relations=links,
             )
+
         return cls
 
     if not TYPE_CHECKING:
@@ -204,67 +187,72 @@ class ModelMeta(msgspec.StructMeta):
         # instead. Instances never go through the metaclass, so attribute access stays native.
         def __getattribute__(cls, name: str) -> object:  # noqa: N805
             value = super().__getattribute__(name)
-            if type(value) is types.MemberDescriptorType:
-                options = _OPTIONS.get(cls)
-                if options is not None and name in options.relations:
-                    return RelationField(cls, name)
-                return Column(cls, name)
-            return value
+            if type(value) is not types.MemberDescriptorType:
+                return value
+
+            options = _OPTIONS.get(cls)
+            if options is not None and name in options.relations:
+                return RelationField(cls, name)
+            return Column(cls, name)
 
 
 class Model(msgspec.Struct, metaclass=ModelMeta):
     """Base class for database models. Instances are plain msgspec structs."""
 
 
-def _unwrap(tp: object) -> tuple[object, set[_Marker]]:
+def _unwrap(annotation: object) -> tuple[object, set[_Marker]]:
     markers: set[_Marker] = set()
     while True:
-        origin = get_origin(tp)
-        if isinstance(tp, TypeAliasType):
-            tp = cast("object", tp.__value__)
+        origin = get_origin(annotation)
+        if isinstance(annotation, TypeAliasType):
+            annotation = cast("object", annotation.__value__)
         elif isinstance(origin, TypeAliasType):
             # A generic alias such as PrimaryKey[int]: substitute the arguments into its value.
-            tp = cast("object", operator.getitem(origin.__value__, get_args(tp)))
+            annotation = cast("object", operator.getitem(origin.__value__, get_args(annotation)))
         elif origin is Annotated:
-            args = cast("tuple[object, ...]", get_args(tp))
-            markers.update(m for m in args[1:] if isinstance(m, _Marker))
-            tp = args[0]
+            args = cast("tuple[object, ...]", get_args(annotation))
+            markers.update(marker for marker in args[1:] if isinstance(marker, _Marker))
+            annotation = args[0]
         else:
-            return tp, markers
+            return annotation, markers
 
 
 def _literal_kind(values: tuple[object, ...]) -> Kind:
-    if all(isinstance(v, bool) for v in values):
+    if all(isinstance(value, bool) for value in values):
         return "bool"
-    if all(isinstance(v, int) and not isinstance(v, bool) for v in values):
+    if all(isinstance(value, int) and not isinstance(value, bool) for value in values):
         return "int"
-    if all(isinstance(v, str) for v in values):
+    if all(isinstance(value, str) for value in values):
         return "text"
     return "json"
 
 
-def _kind(tp: object) -> tuple[Kind, bool]:
-    origin = get_origin(tp)
+def _kind(annotation: object) -> tuple[Kind, bool]:
+    """The column kind, and whether it is nullable."""
+    origin = get_origin(annotation)
     # Optional[X] still has typing.Union as its origin; X | None has types.UnionType.
     if origin is types.UnionType or origin is typing.Union:  # pyright: ignore[reportDeprecated]
-        args = cast("tuple[object, ...]", get_args(tp))
-        rest = [a for a in args if a is not types.NoneType]
-        nullable = len(rest) < len(args)
-        if len(rest) == 1:
-            return _kind(_unwrap(rest[0])[0])[0], nullable
-        return "json", nullable
+        args = cast("tuple[object, ...]", get_args(annotation))
+        members = [member for member in args if member is not types.NoneType]
+        nullable = len(members) < len(args)
+        if len(members) != 1:
+            return "json", nullable
+
+        member, _ = _unwrap(members[0])
+        return _kind(member)[0], nullable
+
     if origin is Literal:
-        return _literal_kind(cast("tuple[object, ...]", get_args(tp))), False
-    if not isinstance(tp, type):
+        return _literal_kind(cast("tuple[object, ...]", get_args(annotation))), False
+    if not isinstance(annotation, type):
         return "json", False
+
     for base, kind in _KINDS:
-        if issubclass(tp, base):
+        if issubclass(annotation, base):
             return kind, False
     return "json", False
 
 
-# Order matters: bool is an int and datetime is a date. Dates and times are ISO strings, which
-# sort in time order.
+# Order matters: bool is an int and datetime is a date. ISO dates and times sort in time order as text.
 _KINDS: tuple[tuple[tuple[type, ...], Kind], ...] = (
     ((bool,), "bool"),
     ((int,), "int"),
@@ -278,15 +266,16 @@ _KINDS: tuple[tuple[tuple[type, ...], Kind], ...] = (
 )
 
 
-def _default(info: msgspec.structs.FieldInfo) -> tuple[bool, object]:
-    """The value existing rows get when the column is added. A ``default_factory`` (such as an empty
-    list) counts: it is called once, so a new ``list[int]`` field can join a table that has rows."""
-    default = cast("object", info.default)
+def _default(field: msgspec.structs.FieldInfo) -> tuple[bool, object]:
+    """Whether there is a default, and the value existing rows get from it when the column is added.
+    A ``default_factory`` is called once, so a new ``list[int]`` field can join a table that has rows."""
+    default = cast("object", field.default)
     if default is msgspec.NODEFAULT:
-        factory = cast("object", info.default_factory)
+        factory = cast("object", field.default_factory)
         if factory is msgspec.NODEFAULT or not callable(factory):
             return False, None
         default = factory()
+
     try:
         return True, msgspec.to_builtins(default)
     except TypeError:
@@ -304,39 +293,49 @@ def _hints(cls: type[Model]) -> dict[str, object]:
     return cast("dict[str, object]", get_type_hints(cls, include_extras=True))
 
 
+def _field_schema(field: msgspec.structs.FieldInfo, annotation: object, *, auto: bool) -> dict[str, object]:
+    kind, nullable = _kind(annotation)
+    schema: dict[str, object] = {
+        "name": field.name,
+        "column": field.encode_name,
+        "kind": kind,
+        "nullable": nullable,
+        "auto": auto,
+    }
+
+    has_default, default = _default(field)
+    if has_default:
+        schema["default"] = default
+    return schema
+
+
 def _columns(cls: type[Model]) -> _Columns:
     if cached := _COLUMNS.get(cls):
         return cached
+
     options = _options(cls)
     hints = _hints(cls)
     primary = list(options.primary_key)
-    unique = [list(u) for u in options.unique]
-    indexes = [list(i) for i in options.indexes]
+    unique = [list(names) for names in options.unique]
+    indexes = [list(names) for names in options.indexes]
     fields: list[dict[str, object]] = []
-    for info in msgspec.structs.fields(cls):
-        if info.name in options.relations:
+
+    for field in msgspec.structs.fields(cls):
+        if field.name in options.relations:
             continue
-        tp, markers = _unwrap(hints[info.name])
-        kind, nullable = _kind(tp)
-        entry: dict[str, object] = {
-            "name": info.name,
-            "column": info.encode_name,
-            "kind": kind,
-            "nullable": nullable,
-            "auto": _AUTO in markers,
-        }
-        has_default, default = _default(info)
-        if has_default:
-            entry["default"] = default
-        fields.append(entry)
+
+        annotation, markers = _unwrap(hints[field.name])
+        fields.append(_field_schema(field, annotation, auto=_AUTO in markers))
+
         if _PRIMARY in markers:
             if options.primary_key:
                 raise SchemaError(f"{cls.__name__}: use either primary_key= or a PrimaryKey field, not both")
-            primary.append(info.name)
+            primary.append(field.name)
         if _UNIQUE in markers:
-            unique.append([info.name])
+            unique.append([field.name])
         if _INDEX in markers:
-            indexes.append([info.name])
+            indexes.append([field.name])
+
     columns = _Columns(fields, primary, unique, indexes)
     _COLUMNS[cls] = columns
     return columns
@@ -344,9 +343,9 @@ def _columns(cls: type[Model]) -> _Columns:
 
 def relation_target(cls: type[Model], name: str) -> type[Model]:
     """The model a relation field points at, read from its annotation."""
-    tp, _ = _unwrap(_hints(cls)[name])
-    args = cast("tuple[object, ...]", get_args(tp))
-    target = next((a for a in (*args, tp) if isinstance(a, ModelMeta)), None)
+    annotation, _ = _unwrap(_hints(cls)[name])
+    args = cast("tuple[object, ...]", get_args(annotation))
+    target = next((candidate for candidate in (*args, annotation) if isinstance(candidate, ModelMeta)), None)
     if target is None:
         raise SchemaError(
             f"{cls.__name__}.{name}: annotate a relation with the model, as list[Warning] or Guild | None"
@@ -359,30 +358,34 @@ def relations(cls: type[Model]) -> dict[str, type[Model]]:
     return {name: relation_target(cls, name) for name in _options(cls).relations}
 
 
+def _relation_schema(cls: type[Model], name: str, link: _Relation, column: str) -> dict[str, object]:
+    target = relation_target(cls, name)
+    if link.kind == "belongs_to":
+        local = link.by
+        remote = link.references or primary_key(target)
+    else:
+        local = link.references or primary_key(cls)
+        remote = link.by
+
+    return {
+        "name": name,
+        "column": column,
+        "target": target.__name__,
+        "local": list(local),
+        "remote": list(remote),
+        "many": link.kind == "has_many",
+    }
+
+
 def model_schema(cls: type[Model]) -> dict[str, object]:
     """The JSON description the native engine validates and builds tables from."""
     if cached := _SCHEMAS.get(cls):
         return cached
+
     options = _options(cls)
     columns = _columns(cls)
-    encode_names = {f.name: f.encode_name for f in msgspec.structs.fields(cls)}
-    links: list[dict[str, object]] = []
-    for name, link in options.relations.items():
-        target = relation_target(cls, name)
-        if link.kind == "belongs_to":
-            local, remote = link.by, link.references or tuple(_columns(target).primary_key)
-        else:
-            local, remote = link.references or tuple(columns.primary_key), link.by
-        links.append(
-            {
-                "name": name,
-                "column": encode_names[name],
-                "target": target.__name__,
-                "local": list(local),
-                "remote": list(remote),
-                "many": link.kind == "has_many",
-            }
-        )
+    encode_names = {field.name: field.encode_name for field in msgspec.structs.fields(cls)}
+
     schema: dict[str, object] = {
         "name": cls.__name__,
         "table": options.table,
@@ -391,12 +394,13 @@ def model_schema(cls: type[Model]) -> dict[str, object]:
         "unique": columns.unique,
         "indexes": columns.indexes,
         "partition_key": list(options.partition_key),
-        "relations": links,
+        "relations": [
+            _relation_schema(cls, name, link, encode_names[name]) for name, link in options.relations.items()
+        ],
     }
     _SCHEMAS[cls] = schema
     return schema
 
 
 def primary_key(cls: type[Model]) -> tuple[str, ...]:
-    """The primary key's field names."""
     return tuple(_columns(cls).primary_key)

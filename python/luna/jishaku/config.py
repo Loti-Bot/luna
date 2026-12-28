@@ -49,13 +49,14 @@ class JishakuConfig:
         """Reads ``LUNA_JISHAKU_DISABLE`` (comma-separated feature names), ``LUNA_JISHAKU_RETAIN``,
         ``LUNA_JISHAKU_NO_UNDERSCORE`` and ``LUNA_JISHAKU_SHELL_TIMEOUT``."""
         env = os.environ if environ is None else environ
-        names = {n.strip().lower() for n in env.get("LUNA_JISHAKU_DISABLE", "").split(",") if n.strip()}
-        unknown = names - {f.value for f in Feature}
+        names = {name.strip().lower() for name in env.get("LUNA_JISHAKU_DISABLE", "").split(",") if name.strip()}
+        unknown = names - {feature.value for feature in Feature}
         if unknown:
             msg = f"LUNA_JISHAKU_DISABLE names unknown features: {', '.join(sorted(unknown))}"
             raise ValueError(msg)
+
         return cls(
-            disabled=frozenset(Feature(n) for n in names),
+            disabled=frozenset(Feature(name) for name in names),
             retain=env.get("LUNA_JISHAKU_RETAIN", "").lower() in _TRUE,
             underscore=env.get("LUNA_JISHAKU_NO_UNDERSCORE", "").lower() not in _TRUE,
             shell_timeout=float(env.get("LUNA_JISHAKU_SHELL_TIMEOUT", "120")),

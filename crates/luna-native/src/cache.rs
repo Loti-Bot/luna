@@ -17,16 +17,15 @@ pub struct ResourcePolicy {
 impl ResourcePolicy {
     #[new]
     fn new(enabled: bool, max_entries: Option<usize>, ttl: Option<f64>) -> PyResult<Self> {
-        let ttl = match ttl {
-            Some(t) if !t.is_finite() || t <= 0.0 => {
-                return Err(PyValueError::new_err("ttl must be a positive number of seconds"));
-            }
-            Some(t) => Some(Duration::from_secs_f64(t)),
-            None => None,
-        };
+        if ttl.is_some_and(|seconds| !seconds.is_finite() || seconds <= 0.0) {
+            return Err(PyValueError::new_err("ttl must be a positive number of seconds"));
+        }
+        let ttl = ttl.map(Duration::from_secs_f64);
+
         if max_entries == Some(0) {
             return Err(PyValueError::new_err("max_entries must be positive; disable the resource instead"));
         }
+
         Ok(Self { inner: core::ResourcePolicy { enabled, max_entries, ttl } })
     }
 
@@ -42,7 +41,7 @@ impl ResourcePolicy {
 
     #[getter]
     fn ttl(&self) -> Option<f64> {
-        self.inner.ttl.map(|d| d.as_secs_f64())
+        self.inner.ttl.map(|ttl| ttl.as_secs_f64())
     }
 }
 
@@ -112,39 +111,43 @@ macro_rules! model {
     };
 }
 
-fn hash(h: Option<&models::ImageHash>) -> Option<String> {
-    h.map(models::ImageHash::to_hash_string)
+fn image_hash(hash: Option<&models::ImageHash>) -> Option<String> {
+    hash.map(models::ImageHash::to_hash_string)
 }
 
-fn s(v: &str) -> String {
-    v.to_owned()
+fn owned(text: &str) -> String {
+    text.to_owned()
 }
 
-fn opt(v: Option<&str>) -> Option<String> {
-    v.map(str::to_owned)
+fn owned_option(text: Option<&str>) -> Option<String> {
+    text.map(str::to_owned)
 }
 
-fn id(v: Option<models::Id>) -> Option<u64> {
-    v.map(models::Id::get)
+fn raw_id(id: Option<models::Id>) -> Option<u64> {
+    id.map(models::Id::get)
 }
 
 model!(User, models::User { id: u64, discriminator: u16, bot: bool, system: bool, public_flags: u32 } {
     #[getter]
     fn username(&self) -> String {
-        s(&self.inner.username)
+        owned(&self.inner.username)
     }
+
     #[getter]
     fn global_name(&self) -> Option<String> {
-        opt(self.inner.global_name.as_deref())
+        owned_option(self.inner.global_name.as_deref())
     }
+
     #[getter]
     fn avatar(&self) -> Option<String> {
-        hash(self.inner.avatar.as_ref())
+        image_hash(self.inner.avatar.as_ref())
     }
+
     #[getter]
     fn created_at_ms(&self) -> i64 {
         models::snowflake_timestamp(self.inner.id)
     }
+
     fn __repr__(&self) -> String {
         format!("User(id={}, username={:?})", self.inner.id, self.inner.username)
     }
@@ -153,20 +156,24 @@ model!(User, models::User { id: u64, discriminator: u16, bot: bool, system: bool
 model!(Guild, models::Guild { id: u64, owner_id: u64, member_count: u32, premium_tier: u8, unavailable: bool, large: bool } {
     #[getter]
     fn name(&self) -> String {
-        s(&self.inner.name)
+        owned(&self.inner.name)
     }
+
     #[getter]
     fn icon(&self) -> Option<String> {
-        hash(self.inner.icon.as_ref())
+        image_hash(self.inner.icon.as_ref())
     }
+
     #[getter]
     fn features(&self) -> Vec<String> {
-        self.inner.features.iter().map(|f| s(f)).collect()
+        self.inner.features.iter().map(|feature| owned(feature)).collect()
     }
+
     #[getter]
     fn preferred_locale(&self) -> String {
-        s(&self.inner.preferred_locale)
+        owned(&self.inner.preferred_locale)
     }
+
     fn __repr__(&self) -> String {
         format!("Guild(id={}, name={:?})", self.inner.id, self.inner.name)
     }
@@ -185,28 +192,43 @@ model!(Channel, models::Channel {
 } {
     #[getter]
     fn guild_id(&self) -> Option<u64> {
-        id(self.inner.guild_id)
+        raw_id(self.inner.guild_id)
     }
+
     #[getter]
     fn parent_id(&self) -> Option<u64> {
-        id(self.inner.parent_id)
+        raw_id(self.inner.parent_id)
     }
+
     #[getter]
     fn owner_id(&self) -> Option<u64> {
-        id(self.inner.owner_id)
+        raw_id(self.inner.owner_id)
     }
+
     #[getter]
     fn name(&self) -> Option<String> {
-        opt(self.inner.name.as_deref())
+        owned_option(self.inner.name.as_deref())
     }
+
     #[getter]
     fn topic(&self) -> Option<String> {
-        opt(self.inner.topic.as_deref())
+        owned_option(self.inner.topic.as_deref())
     }
+
     #[getter]
     fn overwrites(&self) -> Vec<Overwrite> {
-        self.inner.overwrites.iter().map(|o| Overwrite { id: o.id, kind: o.kind, allow: o.allow, deny: o.deny }).collect()
+        self.inner
+            .overwrites
+            .iter()
+            .map(|overwrite| Overwrite {
+                id: overwrite.id,
+                kind: overwrite.kind,
+                allow: overwrite.allow,
+                deny: overwrite.deny,
+            })
+            .collect()
     }
+
     fn __repr__(&self) -> String {
         format!("Channel(id={}, name={:?})", self.inner.id, self.inner.name)
     }
@@ -217,19 +239,21 @@ model!(Role, models::Role {
 } {
     #[getter]
     fn name(&self) -> String {
-        s(&self.inner.name)
+        owned(&self.inner.name)
     }
+
     #[getter]
     fn icon(&self) -> Option<String> {
-        hash(self.inner.icon.as_ref())
+        image_hash(self.inner.icon.as_ref())
     }
 });
 
 model!(Emoji, models::Emoji { id: u64, guild_id: u64, animated: bool, available: bool, managed: bool } {
     #[getter]
     fn name(&self) -> String {
-        s(&self.inner.name)
+        owned(&self.inner.name)
     }
+
     #[getter]
     fn roles(&self) -> Vec<u64> {
         self.inner.roles.to_vec()
@@ -242,12 +266,14 @@ model!(Member, models::Member {
 } {
     #[getter]
     fn nick(&self) -> Option<String> {
-        opt(self.inner.nick.as_deref())
+        owned_option(self.inner.nick.as_deref())
     }
+
     #[getter]
     fn avatar(&self) -> Option<String> {
-        hash(self.inner.avatar.as_ref())
+        image_hash(self.inner.avatar.as_ref())
     }
+
     #[getter]
     fn roles(&self) -> Vec<u64> {
         self.inner.roles.to_vec()
@@ -260,16 +286,19 @@ model!(Message, models::Message {
 } {
     #[getter]
     fn guild_id(&self) -> Option<u64> {
-        id(self.inner.guild_id)
+        raw_id(self.inner.guild_id)
     }
+
     #[getter]
     fn webhook_id(&self) -> Option<u64> {
-        id(self.inner.webhook_id)
+        raw_id(self.inner.webhook_id)
     }
+
     #[getter]
     fn content(&self) -> String {
-        s(&self.inner.content)
+        owned(&self.inner.content)
     }
+
     #[getter]
     fn created_at_ms(&self) -> i64 {
         models::snowflake_timestamp(self.inner.id)
@@ -282,11 +311,12 @@ model!(VoiceState, models::VoiceState {
 } {
     #[getter]
     fn channel_id(&self) -> Option<u64> {
-        id(self.inner.channel_id)
+        raw_id(self.inner.channel_id)
     }
+
     #[getter]
     fn session_id(&self) -> String {
-        s(&self.inner.session_id)
+        owned(&self.inner.session_id)
     }
 });
 
@@ -303,7 +333,7 @@ pub struct Cache {
     pub(crate) inner: Arc<CoreCache>,
 }
 
-fn kind(name: &str) -> PyResult<ResourceKind> {
+fn resource_kind(name: &str) -> PyResult<ResourceKind> {
     ResourceKind::parse(name).ok_or_else(|| PyValueError::new_err(format!("unknown cache resource {name:?}")))
 }
 
@@ -369,7 +399,7 @@ impl Cache {
         self.inner
             .guild_channel_ids(guild_id)
             .into_iter()
-            .filter_map(|id| self.inner.channels.get(&id, now))
+            .filter_map(|channel_id| self.inner.channels.get(&channel_id, now))
             .map(|inner| Channel { inner })
             .collect()
     }
@@ -379,7 +409,7 @@ impl Cache {
         self.inner
             .guild_role_ids(guild_id)
             .into_iter()
-            .filter_map(|id| self.inner.roles.get(&id, now))
+            .filter_map(|role_id| self.inner.roles.get(&role_id, now))
             .map(|inner| Role { inner })
             .collect()
     }
@@ -397,7 +427,7 @@ impl Cache {
         py.detach(|| {
             self.inner
                 .voice_states
-                .filter_values(|v| id(v.channel_id) == Some(channel_id))
+                .filter_values(|voice_state| raw_id(voice_state.channel_id) == Some(channel_id))
                 .into_iter()
                 .map(|inner| VoiceState { inner })
                 .collect()
@@ -407,9 +437,9 @@ impl Cache {
     /// Feeds a dispatch by hand. Shards do this automatically.
     fn apply(&self, py: Python<'_>, event: &str, data: &str) -> PyResult<()> {
         // A large GUILD_CREATE takes hundreds of milliseconds; other Python threads keep running.
-        // The text is validated where it lies instead of being copied into an owned RawValue.
         py.detach(|| -> Result<(), String> {
-            let raw: &serde_json::value::RawValue = serde_json::from_str(data).map_err(|e| e.to_string())?;
+            // Borrowed, so the text is validated in place instead of copied.
+            let raw: &serde_json::value::RawValue = serde_json::from_str(data).map_err(|error| error.to_string())?;
             self.inner.apply(event, raw);
             Ok(())
         })
@@ -421,7 +451,7 @@ impl Cache {
     }
 
     fn clear(&self, py: Python<'_>, resource: &str) -> PyResult<()> {
-        let kind = kind(resource)?;
+        let kind = resource_kind(resource)?;
         py.detach(|| self.inner.clear(kind));
         Ok(())
     }
@@ -438,8 +468,10 @@ impl Cache {
         self.inner
             .stats()
             .into_iter()
-            .map(|(k, s)| {
-                (k.as_str(), StoreStats { len: s.len, hits: s.hits, misses: s.misses, evictions: s.evictions })
+            .map(|(kind, stats)| {
+                let stats =
+                    StoreStats { len: stats.len, hits: stats.hits, misses: stats.misses, evictions: stats.evictions };
+                (kind.as_str(), stats)
             })
             .collect()
     }

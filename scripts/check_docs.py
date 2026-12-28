@@ -73,13 +73,16 @@ def read_endpoints(source_root: Path) -> tuple[list[Endpoint], int]:
             path = MARKDOWN_LINK.sub(r"\1", match.group(2))
             path = html.unescape(path).replace(r"\{", "{").replace(r"\}", "}")
             path = re.sub(r"\s+", "", path)
-            if path.startswith("/"):
-                endpoint = Endpoint(match.group(1), normalize_path(path), source)
-                key = (endpoint.method, endpoint.path)
-                if is_excluded_endpoint(content, match):
-                    excluded.add(key)
-                else:
-                    _ = endpoints.setdefault(key, endpoint)
+            if not path.startswith("/"):
+                continue
+
+            endpoint = Endpoint(match.group(1), normalize_path(path), source)
+            key = (endpoint.method, endpoint.path)
+            if is_excluded_endpoint(content, match):
+                excluded.add(key)
+            else:
+                _ = endpoints.setdefault(key, endpoint)
+
     excluded.difference_update(endpoints)
     active_endpoints = sorted(
         endpoints.values(),
@@ -177,8 +180,7 @@ def render_coverage(
     for source, source_endpoints in sorted(groups.items()):
         relative = source.relative_to(source_root).as_posix()
         discord_path = f"developers/{relative.removesuffix('.mdx')}"
-        # Relative to coverage.md at the docs root: Read the Docs serves pages under /en/<version>/,
-        # so an absolute /_static/ path would point outside the build.
+        # Relative, because Read the Docs serves pages under /en/<version>/ and /_static/ would leave the build.
         mirrored_path = f"_static/developers/{relative}"
         lines.extend(
             [
@@ -190,7 +192,7 @@ def render_coverage(
                 "| --- | --- | --- | --- |",
             ],
         )
-        for endpoint in sorted(source_endpoints, key=lambda item: (item.method, item.path)):
+        for endpoint in sorted(source_endpoints, key=lambda endpoint: (endpoint.method, endpoint.path)):
             implementation = implementations.get((endpoint.method, endpoint.path))
             if implementation is None:
                 implementation_link = "-"

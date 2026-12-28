@@ -1,9 +1,7 @@
 """Conditions written as Python comparisons on model fields.
 
-On the class (not an instance), ``Guild.xp`` is a column, so ``Guild.xp >= 100`` is a
-condition, ``Guild.xp + 5`` is an atomic update, and conditions combine with ``&`` and ``|``.
-Type checkers read these as plain ``bool`` and ``int`` expressions, which is why the helpers
-below are typed the same way.
+Type checkers read ``Guild.xp >= 100`` as a plain ``bool`` and ``Guild.xp + 5`` as an ``int``,
+which is why the helpers below are typed the same way.
 """
 
 from __future__ import annotations
@@ -97,7 +95,7 @@ class Descending:
 
 @final
 class Column:
-    """A model field accessed on the class."""
+    """A model field accessed on the class. Comparing it returns a :class:`Condition`, not a bool."""
 
     __slots__: tuple[str, ...] = ("model", "name")
 
@@ -119,16 +117,17 @@ class Column:
     def condition(self, where: object) -> Condition:
         return Condition({self.name: where}, frozenset({self.model}))
 
-    def _compare(self, op: str, value: object) -> Condition:
+    def _reject_column(self, value: object) -> None:
         if isinstance(value, Column):
             raise QueryError(f"{self!r} cannot be compared with another field ({value!r}); compare it with a value")
+
+    def _compare(self, op: str, value: object) -> Condition:
+        self._reject_column(value)
         return self.condition({op: value})
 
-    # These return conditions, not bools: the point of a column. Hence the ignores.
     @override
     def __eq__(self, value: object) -> Condition:  # pyright: ignore[reportIncompatibleMethodOverride]
-        if isinstance(value, Column):
-            raise QueryError(f"{self!r} cannot be compared with another field ({value!r}); compare it with a value")
+        self._reject_column(value)
         return self.condition(value)
 
     @override
@@ -247,6 +246,7 @@ def related(
     """
     if not isinstance(field, RelationField):
         raise QueryError(f"related() takes a relation such as Member.warnings, got {field!r}")
+
     order = cast("tuple[object, ...]", order_by) if isinstance(order_by, tuple) else (order_by,)
     return Include(field, conditions=conditions_, order_by=order, limit=limit, offset=offset, include=tuple(include))
 
@@ -271,17 +271,16 @@ def _as_bool(condition: Condition) -> bool:
 
 
 def desc[T](field: T) -> T:
-    """Sorts by ``field`` from largest to smallest: ``order_by(desc(Member.xp))``."""
+    """Largest first: ``order_by(desc(Member.xp))``."""
     return cast("T", Descending(column(field)))
 
 
 def is_in[T](field: T, values: Iterable[T]) -> bool:
-    """``field`` equals one of ``values``."""
     return _as_bool(column(field).condition({"in": list(values)}))
 
 
 def is_none(field: object) -> bool:
-    """``field`` is ``None``. ``not_(is_none(...))`` asks for a value."""
+    """``not_(is_none(...))`` asks for a value."""
     return _as_bool(column(field).condition(None))
 
 
@@ -305,16 +304,16 @@ def equals(field: str | None, text: str, *, ignore_case: bool) -> bool:
 
 
 def not_(condition: bool) -> bool:
-    """Negates a condition. Like SQL, a ``None`` field matches neither a condition nor its negation."""
+    """Like SQL, a ``None`` field matches neither a condition nor its negation."""
     return _as_bool(~_condition(condition))
 
 
 def conditions(items: Iterable[object], model: type) -> list[dict[str, object]]:
     """Validates conditions for a query on ``model`` and returns their filters."""
-    out: list[dict[str, object]] = []
+    filters: list[dict[str, object]] = []
     for item in items:
-        cond = _condition(item)
-        if stray := next((m for m in cond.models if not issubclass(model, m)), None):
+        condition = _condition(item)
+        if stray := next((owner for owner in condition.models if not issubclass(model, owner)), None):
             raise QueryError(f"a {model.__name__} query got a condition on {stray.__name__}")
-        out.append(cond.where)
-    return out
+        filters.append(condition.where)
+    return filters

@@ -1,5 +1,3 @@
-"""The ``luna`` command. ``luna --help`` lists the subcommands; docs/cli.md has the details."""
-
 from __future__ import annotations
 
 import argparse
@@ -21,7 +19,7 @@ from luna.runtime.intents import Intents
 
 __all__ = ("main",)
 
-# Subcommands whose arguments belong to another parser entirely, so argparse never sees them.
+# These subcommands parse their own arguments, so argparse never sees them.
 _FORWARDED: dict[str, tuple[Callable[[], None], str]] = {
     "supervisor": (supervisor_main, "run a cluster supervisor (same as luna-supervisor)"),
     "node": (node_main, "run a node agent for a remote supervisor (same as luna-node)"),
@@ -30,18 +28,18 @@ _FORWARDED: dict[str, tuple[Callable[[], None], str]] = {
 
 class _Args(argparse.Namespace):
     command: str | None = None
-    # new
+
     directory: str = ""
     name: str | None = None
     luna_path: str | None = None
-    # doctor and commands
+
     env_file: str | None = None
     bot: str | None = None
-    # doctor
+
     online: bool = False
     token_file: str | None = None
     intents: int | None = None
-    # commands
+
     action: str = "diff"
     guild: int | None = None
     check: bool = False
@@ -58,16 +56,16 @@ def _err(line: str) -> None:
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="luna", description="Luna's command-line tools.")
-    sub = parser.add_subparsers(dest="command", metavar="COMMAND")
+    subcommands = parser.add_subparsers(dest="command", metavar="COMMAND")
 
-    new = sub.add_parser("new", help="scaffold a minimal bot project")
+    new = subcommands.add_parser("new", help="scaffold a minimal bot project")
     _ = new.add_argument("directory", help="where to create it; must be empty or missing")
     _ = new.add_argument("--name", default=None, help="project name (default: from the directory)")
     _ = new.add_argument(
         "--luna-path", default=None, help="depend on a local luna checkout instead of the published package"
     )
 
-    doctor = sub.add_parser("doctor", help="check the install, and with --online the token and application")
+    doctor = subcommands.add_parser("doctor", help="check the install, and with --online the token and application")
     _ = doctor.add_argument("--online", action="store_true", help="also check the token, intents and gateway limits")
     _ = doctor.add_argument("--token-file", default=None, help="read the token from this file instead of DISCORD_TOKEN")
     _ = doctor.add_argument("--env-file", default=None, help="load KEY=VALUE lines (e.g. .env) first")
@@ -76,26 +74,27 @@ def _parser() -> argparse.ArgumentParser:
     _ = intents.add_argument("--bot", default=None, help=f"compare the intents this bot requests, e.g. {DEFAULT_SPEC}")
     _ = intents.add_argument("--intents", type=int, default=None, help="compare this intents value instead")
 
-    commands = sub.add_parser("commands", help="diff or sync application commands with Discord")
+    commands = subcommands.add_parser("commands", help="diff or sync application commands with Discord")
     _ = commands.add_argument("action", choices=("diff", "sync"))
     _ = commands.add_argument("--bot", default=DEFAULT_SPEC, help=f"MODULE[:ATTRIBUTE] (default {DEFAULT_SPEC})")
     _ = commands.add_argument("--guild", type=int, default=None, help="only this guild's commands")
     _ = commands.add_argument("--env-file", default=None, help="load KEY=VALUE lines (e.g. .env) first")
     _ = commands.add_argument("--check", action="store_true", help="diff: exit 1 when anything differs")
 
-    for name, (_, text) in _FORWARDED.items():
-        _ = sub.add_parser(name, help=text, add_help=False)
+    for name, (_, help_text) in _FORWARDED.items():
+        _ = subcommands.add_parser(name, help=help_text, add_help=False)
+
     return parser
 
 
 def _forward(entry: Callable[[], None], prog: str, argv: Sequence[str]) -> int:
-    # The cluster CLIs parse sys.argv themselves; swapping it keeps them unchanged.
-    saved = sys.argv
+    # The cluster CLIs read sys.argv themselves.
+    saved_argv = sys.argv
     sys.argv = [prog, *argv]
     try:
         entry()
     finally:
-        sys.argv = saved
+        sys.argv = saved_argv
     return 0
 
 
@@ -104,6 +103,7 @@ def _new(args: _Args) -> int:
     written = scaffold(directory, name=args.name, luna_path=Path(args.luna_path) if args.luna_path else None)
     for path in written:
         _out(f"created {path}")
+
     _out()
     _out("next:")
     _out(f"  cd {directory}")
@@ -123,25 +123,27 @@ async def _doctor(args: _Args) -> int:
         checks += await online_checks(token, requested=requested, base_url=args.base_url)
     else:
         checks.append(Check("skip", "online", "pass --online to check the token and application"))
+
     for line in render(checks):
         _out(line)
-    return 1 if any(c.status == "fail" for c in checks) else 0
+    return 1 if any(check.status == "fail" for check in checks) else 0
 
 
 async def _commands(args: _Args) -> int:
     bot = await load_bot(args.bot or DEFAULT_SPEC)
     try:
-        # prepare() is what a real start runs before syncing: it learns the application id and
-        # runs setup_hook, where cogs add their commands. It does not open the gateway.
+        # Learns the application id and runs setup_hook, where cogs add their commands. No gateway.
         await bot.prepare()
         diffs = await plan(bot, args.guild)
         for line in format_diff(diffs):
             _out(line)
-        if args.action == "sync":
-            synced = await apply(bot, diffs, guild_id=args.guild)
-            _out(f"synced {', '.join(d.label for d in synced)}" if synced else "nothing to sync")
-            return 0
-        return 1 if args.check and any(not d.in_sync for d in diffs) else 0
+
+        if args.action != "sync":
+            return 1 if args.check and any(not diff.in_sync for diff in diffs) else 0
+
+        synced = await apply(bot, diffs, guild_id=args.guild)
+        _out(f"synced {', '.join(diff.label for diff in synced)}" if synced else "nothing to sync")
+        return 0
     finally:
         await bot.close(keep_sessions=False)
 
@@ -156,6 +158,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(args_list, namespace=_Args())
     if args.env_file is not None:
         _ = load_env_file(Path(args.env_file))
+
     handlers: dict[str, Callable[[], int]] = {
         "new": lambda: _new(args),
         "doctor": lambda: asyncio.run(_doctor(args)),
@@ -165,15 +168,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     if handler is None:
         parser.print_help()
         return 2
+
     try:
         return handler()
-    except (BotLoadError, ScaffoldError, TokenMissingError, OSError) as e:
-        _err(str(e))
-    except (LunaError, LunaNativeError) as e:
-        _err(f"{type(e).__name__}: {e}")
+    except (BotLoadError, ScaffoldError, TokenMissingError, OSError) as error:
+        _err(str(error))
+    except (LunaError, LunaNativeError) as error:
+        _err(f"{type(error).__name__}: {error}")
     return 1
 
 
 def run() -> None:
-    """Console script entry point."""
+
     raise SystemExit(main())

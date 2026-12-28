@@ -1,7 +1,4 @@
-"""The ``luna`` command line: ``new``, ``doctor``, ``commands`` and the cluster ``supervisor``/``node``.
-
-Stdlib only (argparse), so it adds nothing to a bot's dependencies.
-"""
+"""The ``luna`` command line. Stdlib only, so it adds nothing to a bot's dependencies."""
 
 from __future__ import annotations
 

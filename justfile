@@ -55,16 +55,20 @@ fmt:
 fmt-check:
     uv run ruff format --check {{ py }}
 
-# Format Rust in place. Not yet in `check`: the crates have not had a repo-wide cargo fmt.
+# Format Rust in place.
 fmt-rust:
     cargo fmt --all
+
+# Fail if any Rust file is not formatted.
+fmt-check-rust:
+    cargo fmt --all --check
 
 # Type-check python/, tests/ and examples/ with basedpyright.
 types:
     uv run basedpyright
 
 # Everything CI runs, cheapest first so a lint error fails fast.
-check: lint fmt-check types test clippy test-rust
+check: lint fmt-check types test fmt-check-rust clippy test-rust
 
 # Write the gateway frames the benchmarks replay into bench/out/frames (once per scenario).
 bench-gen *scenarios:

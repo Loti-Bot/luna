@@ -76,17 +76,17 @@ class ExpressionEndpoints(Transport):
         return _emoji_items.decode(await self.raw(route)).items
 
     async def get_application_emoji(self, application_id: int, emoji_id: int) -> Emoji:
-        return _emoji.decode(await self.raw(_app_emoji_route("GET", application_id, emoji_id)))
+        return _emoji.decode(await self.raw(_application_emoji_route("GET", application_id, emoji_id)))
 
     async def create_application_emoji(self, application_id: int, payload: EmojiCreatePayload) -> Emoji:
         route = Route.of("POST", "/applications/{application_id}/emojis", application_id=application_id)
         return _emoji.decode(await self.raw(route, json=payload))
 
     async def edit_application_emoji(self, application_id: int, emoji_id: int, payload: EmojiEditPayload) -> Emoji:
-        return _emoji.decode(await self.raw(_app_emoji_route("PATCH", application_id, emoji_id), json=payload))
+        return _emoji.decode(await self.raw(_application_emoji_route("PATCH", application_id, emoji_id), json=payload))
 
     async def delete_application_emoji(self, application_id: int, emoji_id: int) -> None:
-        _ = await self.raw(_app_emoji_route("DELETE", application_id, emoji_id))
+        _ = await self.raw(_application_emoji_route("DELETE", application_id, emoji_id))
 
     async def get_sticker(self, sticker_id: int) -> Sticker:
         return _sticker.decode(await self.raw(Route.of("GET", "/stickers/{sticker_id}", sticker_id=sticker_id)))
@@ -162,7 +162,7 @@ def _guild_emoji_route(method: str, guild_id: int, emoji_id: int) -> Route:
     return Route.of(method, "/guilds/{guild_id}/emojis/{emoji_id}", guild_id=guild_id, emoji_id=emoji_id)
 
 
-def _app_emoji_route(method: str, application_id: int, emoji_id: int) -> Route:
+def _application_emoji_route(method: str, application_id: int, emoji_id: int) -> Route:
     return Route.of(
         method,
         "/applications/{application_id}/emojis/{emoji_id}",

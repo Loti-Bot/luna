@@ -79,7 +79,11 @@ def test_every_documented_endpoint_has_a_typed_wrapper() -> None:
     endpoints, _ = read_endpoints(Path("docs/_discord-api-docs/developers"))
     implementations = read_implementations(Path("python/luna"))
 
-    missing = [f"{e.method} {e.path}" for e in endpoints if (e.method, e.path) not in implementations]
+    missing = [
+        f"{endpoint.method} {endpoint.path}"
+        for endpoint in endpoints
+        if (endpoint.method, endpoint.path) not in implementations
+    ]
 
     assert endpoints
     assert missing == []

@@ -114,8 +114,8 @@ def test_prometheus_label_order_shares_a_series_and_nan_skips_buckets() -> None:
 
 def test_prometheus_series_cap() -> None:
     sink = PrometheusSink(max_series=2)
-    for i in range(10):
-        sink.increment("x", labels={"i": str(i)})
+    for index in range(10):
+        sink.increment("x", labels={"i": str(index)})
     assert sink.render().count("x{") == 2
 
 
@@ -340,9 +340,13 @@ def test_gateway_event_counts_are_reported_as_deltas() -> None:
     shards = attach(bot)
 
     def events() -> list[tuple[str, float]]:
-        out = [(m.name, m.value) for m in seen if m.name.startswith("luna_gateway_events")]
+        counts = [
+            (measurement.name, measurement.value)
+            for measurement in seen
+            if measurement.name.startswith("luna_gateway_events")
+        ]
         seen.clear()
-        return out
+        return counts
 
     shards.counts = [("MESSAGE_CREATE", 10, 2)]
     bot.collect_stats()

@@ -15,15 +15,15 @@ from common import Run, args, latency_summary, rest_test, watchdog  # noqa: E402
 
 run = Run(T0, args(), "luna")
 run.imported()
-a = run.a
+options = run.options
 
 # Bot.connect always dials wss://gateway.discord.gg; point it at the fake gateway instead.
 _Manager = luna_bot.ShardManager
 
 
-def _manager(*p, **kw):  # noqa: ANN002, ANN003, ANN202
-    kw["gateway_url"] = f"ws://127.0.0.1:{a.port}"
-    return _Manager(*p, **kw)
+def _manager(*positional, **kwargs):  # noqa: ANN002, ANN003, ANN202
+    kwargs["gateway_url"] = f"ws://127.0.0.1:{options.port}"
+    return _Manager(*positional, **kwargs)
 
 
 luna_bot.ShardManager = _manager  # pyright: ignore[reportAttributeAccessIssue]
@@ -35,26 +35,25 @@ bot = Bot(
     prefix="!",
     # Every library caches every member here; Luna's default caps members and users at 100k.
     cache=CachePolicy(users=Limit.unbounded(), members=Limit.unbounded()),
-    shards=ShardConfig(count=a.shards),
-    rest=RestConfig(base_url=f"http://127.0.0.1:{a.port}/api/v10"),
+    shards=ShardConfig(count=options.shards),
+    rest=RestConfig(base_url=f"http://127.0.0.1:{options.port}/api/v10"),
     sync_commands=False,
 )
 
 
 dispatch_ns: list[int] = []
-if a.latency:
-    # Time from a decoded gateway frame reaching Python until its listeners and commands are
-    # scheduled: the per-event cost Luna adds before user code runs. Only the stream after !mark
-    # counts, so startup GUILD_CREATEs do not mix into the distribution.
+if options.latency:
+    # Times each decoded frame until its handlers are scheduled, before user code runs.
+    # Counting starts after !mark, so startup GUILD_CREATEs do not mix into the distribution.
     _on_dispatch = bot._on_dispatch  # noqa: SLF001
     _ns = time.perf_counter_ns
 
-    async def _timed(ev):  # noqa: ANN001, ANN202
-        if run.out.get("mark_s") is None:
-            return await _on_dispatch(ev)
-        t = _ns()
-        await _on_dispatch(ev)
-        dispatch_ns.append(_ns() - t)
+    async def _timed(event):  # noqa: ANN001, ANN202
+        if run.report.get("mark_s") is None:
+            return await _on_dispatch(event)
+        started_ns = _ns()
+        await _on_dispatch(event)
+        dispatch_ns.append(_ns() - started_ns)
         return None
 
     bot._on_dispatch = _timed  # noqa: SLF001  # pyright: ignore[reportAttributeAccessIssue]
@@ -65,7 +64,7 @@ async def on_ready(_: Ready) -> None:
     run.ready()
 
 
-if a.listen:
+if options.listen:
 
     @bot.listen(MessageCreate)
     async def on_message(_: MessageCreate) -> None:
@@ -81,9 +80,9 @@ async def ping(ctx: Context[Bot]) -> None:
 async def mark(ctx: Context[Bot]) -> None:
     if not run.mark():
         return
-    if a.rest:
-        await rest_test(run, lambda: bot.rest.get_message(a.channel, 800000000000000001))
-    if not a.stream:
+    if options.rest:
+        await rest_test(run, lambda: bot.rest.get_message(options.channel, 800000000000000001))
+    if not options.stream:
         run.finish()
 
 
@@ -93,13 +92,13 @@ async def done(ctx: Context[Bot]) -> None:
 
 
 def counts() -> dict[str, int]:
-    c = bot.cache
-    ids = c.guild_ids()
+    cache = bot.cache
+    guild_ids = cache.guild_ids()
     return {
-        "guilds": len(ids),
-        "members": sum(len(c.guild_members(g)) for g in ids),
-        "channels": sum(len(c.guild_channels(g)) for g in ids),
-        "roles": sum(len(c.guild_roles(g)) for g in ids),
+        "guilds": len(guild_ids),
+        "members": sum(len(cache.guild_members(guild_id)) for guild_id in guild_ids),
+        "channels": sum(len(cache.guild_channels(guild_id)) for guild_id in guild_ids),
+        "roles": sum(len(cache.guild_roles(guild_id)) for guild_id in guild_ids),
     }
 
 
@@ -110,7 +109,7 @@ async def main() -> None:
     await bot.connect()
     _ = await run.done.wait()
     if dispatch_ns:
-        run.out["dispatch"] = latency_summary(dispatch_ns)
+        run.report["dispatch"] = latency_summary(dispatch_ns)
     _ = watch.cancel()
     run.emit(counts())
 

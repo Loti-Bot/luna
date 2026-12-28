@@ -17,7 +17,9 @@ def guild(guild_id: int, *, member_ids: tuple[int, ...] = (2,)) -> str:
             "channels": [{"id": str(guild_id * 10), "type": 0, "name": "general"}],
             "roles": [{"id": str(guild_id), "name": "@everyone", "permissions": "3072"}],
             "emojis": [{"id": str(guild_id * 100), "name": "wave"}],
-            "members": [{"user": {"id": str(m), "username": f"u{m}"}, "roles": []} for m in member_ids],
+            "members": [
+                {"user": {"id": str(member_id), "username": f"u{member_id}"}, "roles": []} for member_id in member_ids
+            ],
         }
     )
 
@@ -48,9 +50,9 @@ def test_default_policy_caches_everything_from_a_guild() -> None:
     cache = Cache(CachePolicy().to_native())
     cache.apply("GUILD_CREATE", guild(100))
     assert cache.guild_ids() == [100]
-    assert [c.id for c in cache.guild_channels(100)] == [1000]
-    assert [r.id for r in cache.guild_roles(100)] == [100]
-    assert [e.id for e in cache.guild_emojis(100)] == [10000]
+    assert [channel.id for channel in cache.guild_channels(100)] == [1000]
+    assert [role.id for role in cache.guild_roles(100)] == [100]
+    assert [emoji.id for emoji in cache.guild_emojis(100)] == [10000]
     member = cache.member(100, 2)
     assert member is not None
     assert member.user_id == 2
@@ -79,7 +81,7 @@ def test_disabled_policy_caches_nothing() -> None:
     assert cache.guild(100) is None
     assert cache.channel(1000) is None
     assert cache.message(1) is None
-    assert all(s.len == 0 for s in cache.stats().values())
+    assert all(entry_stats.len == 0 for entry_stats in cache.stats().values())
 
 
 def test_only_members_of_restricts_member_caching_to_those_guilds() -> None:
@@ -103,21 +105,20 @@ def test_message_content_can_be_left_out_of_the_cache() -> None:
 
 def test_messages_per_channel_keeps_the_newest() -> None:
     cache = Cache(CachePolicy(messages_per_channel=2).to_native())
-    for i in range(1, 5):
-        cache.apply("MESSAGE_CREATE", message(i))
+    for message_id in range(1, 5):
+        cache.apply("MESSAGE_CREATE", message(message_id))
     cache.apply("MESSAGE_CREATE", message(10, channel_id=8))
-    assert [cache.message(i) is not None for i in range(1, 5)] == [False, False, True, True]
+    assert [cache.message(message_id) is not None for message_id in range(1, 5)] == [False, False, True, True]
     assert cache.message(10) is not None, "the cap applies per channel"
 
 
 def test_max_entries_bounds_a_resource() -> None:
     cache = Cache(CachePolicy(users=Limit.at_most(3)).to_native())
-    for i in range(1, 11):
-        cache.apply("MESSAGE_CREATE", message(i, author_id=i))
+    for user_id in range(1, 11):
+        cache.apply("MESSAGE_CREATE", message(user_id, author_id=user_id))
     users = cache.stats()["users"]
     assert users.len <= 3
-    # Which entries go is not asserted: recency has one-second resolution, so entries
-    # written in the same second tie and the evictor picks among them arbitrarily.
+    # Recency has one-second resolution, so which of these tied entries go is arbitrary.
     assert users.evictions >= 7
 
 
@@ -131,7 +132,7 @@ def test_clearing_by_resource_and_entirely() -> None:
     with pytest.raises(ValueError, match="unknown cache resource"):
         cache.clear("guild")
     cache.clear_all()
-    assert all(s.len == 0 for s in cache.stats().values())
+    assert all(entry_stats.len == 0 for entry_stats in cache.stats().values())
 
 
 def test_swapping_in_a_stricter_policy_evicts_what_it_no_longer_allows() -> None:

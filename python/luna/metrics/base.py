@@ -13,9 +13,8 @@ type Properties = Mapping[str, str | int | float | bool | None]
 class MetricsSink(Protocol):
     """Receives measurements. Methods are called on the event loop and must not block.
 
-    ``increment``/``gauge``/``observe`` are numeric time series (Prometheus, StatsD,
-    OpenTelemetry). ``event`` is a discrete occurrence with properties (PostHog, Segment).
-    A sink may ignore whichever half it does not support.
+    ``increment``/``gauge``/``observe`` are numeric time series; ``event`` is a discrete
+    occurrence with properties. A sink may ignore whichever half it does not support.
     """
 
     def increment(self, name: str, value: float = 1.0, labels: Labels | None = None) -> None: ...
@@ -62,28 +61,28 @@ class MultiSink:
         self.sinks = tuple(sinks)
 
     def increment(self, name: str, value: float = 1.0, labels: Labels | None = None) -> None:
-        for s in self.sinks:
-            s.increment(name, value, labels)
+        for sink in self.sinks:
+            sink.increment(name, value, labels)
 
     def gauge(self, name: str, value: float, labels: Labels | None = None) -> None:
-        for s in self.sinks:
-            s.gauge(name, value, labels)
+        for sink in self.sinks:
+            sink.gauge(name, value, labels)
 
     def observe(self, name: str, value: float, labels: Labels | None = None) -> None:
-        for s in self.sinks:
-            s.observe(name, value, labels)
+        for sink in self.sinks:
+            sink.observe(name, value, labels)
 
     def event(self, name: str, properties: Properties, distinct_id: str | None = None) -> None:
-        for s in self.sinks:
-            s.event(name, properties, distinct_id)
+        for sink in self.sinks:
+            sink.event(name, properties, distinct_id)
 
     async def start(self) -> None:
-        for s in self.sinks:
-            await s.start()
+        for sink in self.sinks:
+            await sink.start()
 
     async def close(self) -> None:
-        for s in self.sinks:
-            await s.close()
+        for sink in self.sinks:
+            await sink.close()
 
 
 @dataclass(frozen=True, slots=True)

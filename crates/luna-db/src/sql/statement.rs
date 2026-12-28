@@ -1,12 +1,10 @@
-//! The statement builder: SQL text and its parameters, in either dialect.
-
 use std::fmt::Write as _;
 
 use crate::casefold;
 use crate::query::{Arith, Change, CmpOp, Direction, Filter, Find, TextOp};
 use crate::schema::{Kind, Model};
 use crate::store::Output;
-use crate::value::{Row, Value};
+use crate::value::{Row, Value, format_timestamp};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dialect {
@@ -38,8 +36,8 @@ impl<'m> Builder<'m> {
         Self { dialect, model, stmt: Stmt::default() }
     }
 
-    fn push(&mut self, s: &str) {
-        self.stmt.sql.push_str(s);
+    fn push(&mut self, sql: &str) {
+        self.stmt.sql.push_str(sql);
     }
 
     fn param(&mut self, value: Value, kind: Kind) {
@@ -53,39 +51,35 @@ impl<'m> Builder<'m> {
     }
 
     fn column(&mut self, field: usize) {
-        let col = quote(&self.model.fields[field].column);
-        self.push(&col);
+        self.push(&quote(&self.model.fields[field].column));
     }
 
-    fn columns(&self, fields: impl IntoIterator<Item = usize>) -> String {
-        fields.into_iter().map(|f| quote(&self.model.fields[f].column)).collect::<Vec<_>>().join(", ")
+    fn columns(&self, fields: &[usize]) -> String {
+        fields.iter().map(|&field| quote(&self.model.fields[field].column)).collect::<Vec<_>>().join(", ")
     }
 
     fn all_columns(&self) -> String {
-        self.columns(0..self.model.fields.len())
+        self.model.fields.iter().map(|field| quote(&field.column)).collect::<Vec<_>>().join(", ")
     }
 
     fn table(&self) -> String {
         quote(&self.model.table)
     }
 
+    fn where_clause(&mut self, filter: &Filter) {
+        if *filter != Filter::All {
+            self.push(" WHERE ");
+            self.filter(filter);
+        }
+    }
+
     fn filter(&mut self, filter: &Filter) {
         match filter {
             Filter::All => self.push("1 = 1"),
-            Filter::And(parts) | Filter::Or(parts) if parts.is_empty() => {
-                self.push(if matches!(filter, Filter::And(_)) { "1 = 1" } else { "1 = 0" });
-            }
-            Filter::And(parts) | Filter::Or(parts) => {
-                let sep = if matches!(filter, Filter::And(_)) { " AND " } else { " OR " };
-                self.push("(");
-                for (i, p) in parts.iter().enumerate() {
-                    if i > 0 {
-                        self.push(sep);
-                    }
-                    self.filter(p);
-                }
-                self.push(")");
-            }
+            Filter::And(parts) if parts.is_empty() => self.push("1 = 1"),
+            Filter::Or(parts) if parts.is_empty() => self.push("1 = 0"),
+            Filter::And(parts) => self.group(parts, " AND "),
+            Filter::Or(parts) => self.group(parts, " OR "),
             Filter::Not(inner) => {
                 self.push("NOT (");
                 self.filter(inner);
@@ -110,30 +104,44 @@ impl<'m> Builder<'m> {
                 });
                 self.param(value.clone(), self.model.fields[*field].kind);
             }
-            Filter::In { field, values, negated } => {
-                if values.is_empty() {
-                    // Keeps the null semantics of the non-empty case: a null column never matches.
-                    if *negated {
-                        self.column(*field);
-                        self.push(" IS NOT NULL");
-                    } else {
-                        self.push("1 = 0");
-                    }
-                    return;
-                }
-                self.column(*field);
-                self.push(if *negated { " NOT IN (" } else { " IN (" });
-                let kind = self.model.fields[*field].kind;
-                for (i, v) in values.iter().enumerate() {
-                    if i > 0 {
-                        self.push(", ");
-                    }
-                    self.param(v.clone(), kind);
-                }
-                self.push(")");
-            }
+            Filter::In { field, values, negated } => self.membership(*field, values, *negated),
             Filter::Text { field, op, value, insensitive } => self.text(*field, *op, value, *insensitive),
         }
+    }
+
+    fn group(&mut self, parts: &[Filter], separator: &str) {
+        self.push("(");
+        for (index, part) in parts.iter().enumerate() {
+            if index > 0 {
+                self.push(separator);
+            }
+            self.filter(part);
+        }
+        self.push(")");
+    }
+
+    fn membership(&mut self, field: usize, values: &[Value], negated: bool) {
+        if values.is_empty() && !negated {
+            self.push("1 = 0");
+            return;
+        }
+
+        self.column(field);
+        if values.is_empty() {
+            // As with a non-empty list, a null column never matches.
+            self.push(" IS NOT NULL");
+            return;
+        }
+
+        self.push(if negated { " NOT IN (" } else { " IN (" });
+        let kind = self.model.fields[field].kind;
+        for (index, value) in values.iter().enumerate() {
+            if index > 0 {
+                self.push(", ");
+            }
+            self.param(value.clone(), kind);
+        }
+        self.push(")");
     }
 
     /// Case-sensitive matching is LIKE on Postgres and GLOB on SQLite, whose LIKE ignores ASCII
@@ -141,28 +149,36 @@ impl<'m> Builder<'m> {
     /// locale: every character of the pattern becomes a class of its case variants (see
     /// `casefold`), as a regular expression on Postgres and a GLOB on SQLite.
     fn text(&mut self, field: usize, op: TextOp, value: &str, insensitive: bool) {
-        let (start, end) = match op {
+        let (open_start, open_end) = match op {
             TextOp::Equals => (false, false),
             TextOp::Contains => (true, true),
             TextOp::StartsWith => (false, true),
             TextOp::EndsWith => (true, false),
         };
+
         self.column(field);
         let pattern = match (self.dialect, insensitive) {
             (Dialect::Postgres, true) => {
                 self.push(" ~ ");
-                format!("{}{}{}", if start { "" } else { "^" }, regex_classes(value), if end { "" } else { "$" })
+                let start = if open_start { "" } else { "^" };
+                let end = if open_end { "" } else { "$" };
+                format!("{start}{}{end}", regex_classes(value))
             }
             (Dialect::Postgres, false) => {
                 self.push(" LIKE ");
-                format!("{}{}{}", if start { "%" } else { "" }, escape_like(value), if end { "%" } else { "" })
+                let start = if open_start { "%" } else { "" };
+                let end = if open_end { "%" } else { "" };
+                format!("{start}{}{end}", escape_like(value))
             }
             (Dialect::Sqlite, _) => {
                 self.push(" GLOB ");
+                let start = if open_start { "*" } else { "" };
+                let end = if open_end { "*" } else { "" };
                 let body = if insensitive { glob_classes(value) } else { escape_glob(value) };
-                format!("{}{body}{}", if start { "*" } else { "" }, if end { "*" } else { "" })
+                format!("{start}{body}{end}")
             }
         };
+
         self.param(Value::Text(pattern), Kind::Text);
         if self.dialect == Dialect::Postgres && !insensitive {
             self.push(" ESCAPE '\\'");
@@ -179,66 +195,72 @@ impl<'m> Builder<'m> {
 
     fn order(&mut self, order: &[(usize, Direction)]) {
         self.push(" ORDER BY ");
-        for (i, &(field, dir)) in order.iter().enumerate() {
-            if i > 0 {
+        for (index, &(field, direction)) in order.iter().enumerate() {
+            if index > 0 {
                 self.push(", ");
             }
             self.column(field);
             self.collate(field);
             // Nulls sort as the largest value everywhere, which is Postgres's default.
-            self.push(if dir == Direction::Asc { " ASC NULLS LAST" } else { " DESC NULLS FIRST" });
+            self.push(if direction == Direction::Asc { " ASC NULLS LAST" } else { " DESC NULLS FIRST" });
         }
     }
 
     fn assignments(&mut self, changes: &[Change], qualify: bool) {
-        for (i, change) in changes.iter().enumerate() {
-            if i > 0 {
+        for (index, change) in changes.iter().enumerate() {
+            if index > 0 {
                 self.push(", ");
             }
+
             let field = change.field();
             self.column(field);
             self.push(" = ");
-            let kind = self.model.fields[field].kind;
             match change {
-                Change::Set(_, v) => self.param(v.clone(), kind),
-                Change::Arith(_, op, v) if self.dialect == Dialect::Sqlite => {
-                    // SQLite turns an integer overflow into a float and lets a float reach
-                    // infinity; Postgres and the other backends fail instead. abs() of the
-                    // smallest integer is SQLite's only way to raise an error from an
-                    // expression. It reads the column so it is not evaluated up front.
-                    let col = self.column_ref(field, qualify);
-                    self.push("CASE WHEN ");
-                    if kind == Kind::Int {
-                        self.push("typeof(");
-                        self.arith(field, *op, v, qualify);
-                        self.push(") IN ('integer', 'null')");
-                    } else {
-                        self.push(&format!("{col} IS NULL OR abs("));
-                        self.arith(field, *op, v, qualify);
-                        self.push(") <= 1.7976931348623157e308");
-                    }
-                    self.push(" THEN ");
-                    self.arith(field, *op, v, qualify);
-                    self.push(&format!(" ELSE abs(({col} IS NOT NULL) - 9223372036854775807 - 2) END"));
+                Change::Set(_, value) => self.param(value.clone(), self.model.fields[field].kind),
+                Change::Arith(_, op, operand) if self.dialect == Dialect::Sqlite => {
+                    self.checked_arith(field, *op, operand, qualify);
                 }
-                Change::Arith(_, op, v) => self.arith(field, *op, v, qualify),
+                Change::Arith(_, op, operand) => self.arith(field, *op, operand, qualify),
             }
         }
     }
 
+    /// SQLite turns an integer overflow into a float and lets a float reach infinity; Postgres and
+    /// the other backends fail instead. `abs()` of the smallest integer is SQLite's only way to raise
+    /// an error from an expression. It reads the column so it is not evaluated up front.
+    fn checked_arith(&mut self, field: usize, op: Arith, operand: &Value, qualify: bool) {
+        let column = self.column_ref(field, qualify);
+
+        self.push("CASE WHEN ");
+        if self.model.fields[field].kind == Kind::Int {
+            self.push("typeof(");
+            self.arith(field, op, operand, qualify);
+            self.push(") IN ('integer', 'null')");
+        } else {
+            self.push(&format!("{column} IS NULL OR abs("));
+            self.arith(field, op, operand, qualify);
+            self.push(") <= 1.7976931348623157e308");
+        }
+
+        self.push(" THEN ");
+        self.arith(field, op, operand, qualify);
+        self.push(&format!(" ELSE abs(({column} IS NOT NULL) - 9223372036854775807 - 2) END"));
+    }
+
     /// The column, prefixed with the table where an upsert's `excluded` row is also in scope.
     fn column_ref(&self, field: usize, qualify: bool) -> String {
-        let col = quote(&self.model.fields[field].column);
-        if qualify { format!("{}.{col}", self.table()) } else { col }
+        let column = quote(&self.model.fields[field].column);
+        if qualify { format!("{}.{column}", self.table()) } else { column }
     }
 
     fn arith(&mut self, field: usize, op: Arith, operand: &Value, qualify: bool) {
         let kind = self.model.fields[field].kind;
-        let col = self.column_ref(field, qualify);
-        // `+ 0` turns a negative zero into zero: SQLite cannot store one, so none is stored.
-        let float = kind == Kind::Float;
-        self.push(if float { "(" } else { "" });
-        self.push(&col);
+        let is_float = kind == Kind::Float;
+
+        if is_float {
+            self.push("(");
+        }
+        self.push(&self.column_ref(field, qualify));
         self.push(match op {
             Arith::Increment => " + ",
             Arith::Decrement => " - ",
@@ -246,213 +268,204 @@ impl<'m> Builder<'m> {
             Arith::Divide => " / ",
         });
         self.param(operand.clone(), kind);
-        self.push(if float { ") + 0" } else { "" });
+        if is_float {
+            // Turns a negative zero into zero: SQLite cannot store one, so none is stored.
+            self.push(") + 0");
+        }
     }
 
     fn returning(&mut self) {
-        let cols = self.all_columns();
         self.push(" RETURNING ");
-        self.push(&cols);
+        self.push(&self.all_columns());
     }
 
-    fn values(&mut self, fields: &[usize], rows: &[Row]) {
-        for (r, row) in rows.iter().enumerate() {
-            self.push(if r == 0 { "(" } else { ", (" });
-            for (i, &f) in fields.iter().enumerate() {
-                if i > 0 {
+    fn values(&mut self, fields: &[usize], rows: &[&Row]) {
+        for (row_index, row) in rows.iter().enumerate() {
+            self.push(if row_index == 0 { "(" } else { ", (" });
+            for (index, &field) in fields.iter().enumerate() {
+                if index > 0 {
                     self.push(", ");
                 }
-                self.param(row[f].clone(), self.model.fields[f].kind);
+                self.param(row[field].clone(), self.model.fields[field].kind);
             }
             self.push(")");
         }
     }
-
-    fn finish(self) -> Stmt {
-        self.stmt
-    }
 }
 
-fn escape_like(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        if matches!(c, '%' | '_' | '\\') {
-            out.push('\\');
+fn escape_like(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for character in text.chars() {
+        if matches!(character, '%' | '_' | '\\') {
+            escaped.push('\\');
         }
-        out.push(c);
+        escaped.push(character);
     }
-    out
+
+    escaped
 }
 
-fn escape_glob(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        if matches!(c, '*' | '?' | '[') {
-            out.push('[');
-            out.push(c);
-            out.push(']');
+fn escape_glob(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for character in text.chars() {
+        if matches!(character, '*' | '?' | '[') {
+            escaped.extend(['[', character, ']']);
         } else {
-            out.push(c);
+            escaped.push(character);
         }
     }
-    out
+
+    escaped
 }
 
-/// `s` as a GLOB in which each character also matches its other cases.
-fn glob_classes(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() * 4);
-    for c in s.chars() {
-        match casefold::variants(c).as_slice() {
-            [single] => out.push_str(&escape_glob(&single.to_string())),
+/// `text` as a GLOB in which each character also matches its other cases.
+fn glob_classes(text: &str) -> String {
+    let mut pattern = String::with_capacity(text.len() * 4);
+    for character in text.chars() {
+        match casefold::variants(character).as_slice() {
+            [single] => pattern.push_str(&escape_glob(&single.to_string())),
             // Case variants are letters and signs, never `]`, `^` or `-`, so no escaping inside.
-            many => {
-                out.push('[');
-                out.extend(many);
-                out.push(']');
+            variants => {
+                pattern.push('[');
+                pattern.extend(variants);
+                pattern.push(']');
             }
         }
     }
-    out
+
+    pattern
 }
 
-/// `s` as a Postgres regular expression in which each character also matches its other cases.
-fn regex_classes(s: &str) -> String {
-    // A backslash before ASCII punctuation is that character; letters, digits and anything
-    // outside ASCII are never special and are left alone, since `\` before some of them is an
-    // escape such as `\d`.
-    let literal = |out: &mut String, c: char| {
-        if c.is_ascii() && !c.is_ascii_alphanumeric() {
-            out.push('\\');
-        }
-        out.push(c);
-    };
-    let mut out = String::with_capacity(s.len() * 4);
-    for c in s.chars() {
-        match casefold::variants(c).as_slice() {
-            [single] => literal(&mut out, *single),
-            many => {
-                out.push('[');
-                for &v in many {
-                    literal(&mut out, v);
+/// `text` as a Postgres regular expression in which each character also matches its other cases.
+fn regex_classes(text: &str) -> String {
+    let mut pattern = String::with_capacity(text.len() * 4);
+    for character in text.chars() {
+        match casefold::variants(character).as_slice() {
+            [single] => push_regex_literal(&mut pattern, *single),
+            variants => {
+                pattern.push('[');
+                for &variant in variants {
+                    push_regex_literal(&mut pattern, variant);
                 }
-                out.push(']');
+                pattern.push(']');
             }
         }
     }
-    out
+
+    pattern
 }
 
-pub fn select(d: Dialect, model: &Model, find: &Find) -> Stmt {
-    let mut b = Builder::new(d, model);
-    let (cols, table) = (b.all_columns(), b.table());
-    b.push(&format!("SELECT {cols} FROM {table}"));
-    if find.filter != Filter::All {
-        b.push(" WHERE ");
-        b.filter(&find.filter);
+/// Only ASCII punctuation gets a backslash. Letters, digits and anything outside ASCII are never
+/// special, and `\` before some of them is an escape such as `\d`.
+fn push_regex_literal(pattern: &mut String, character: char) {
+    if character.is_ascii() && !character.is_ascii_alphanumeric() {
+        pattern.push('\\');
     }
-    b.order(&find.full_order(model));
-    let clamp = |n: u64| n.min(i64::MAX as u64);
-    match (find.take, d) {
-        (Some(take), _) => b.push(&format!(" LIMIT {}", clamp(take))),
-        (None, Dialect::Sqlite) if find.skip > 0 => b.push(" LIMIT -1"),
-        (None, _) => {}
+    pattern.push(character);
+}
+
+pub fn select(dialect: Dialect, model: &Model, find: &Find) -> Stmt {
+    let mut builder = Builder::new(dialect, model);
+    builder.push(&format!("SELECT {} FROM {}", builder.all_columns(), builder.table()));
+    builder.where_clause(&find.filter);
+    builder.order(&find.full_order(model));
+
+    let clamp = |count: u64| count.min(i64::MAX as u64);
+    match find.take {
+        Some(take) => builder.push(&format!(" LIMIT {}", clamp(take))),
+        // SQLite has no OFFSET without a LIMIT.
+        None if dialect == Dialect::Sqlite && find.skip > 0 => builder.push(" LIMIT -1"),
+        None => {}
     }
     if find.skip > 0 {
-        b.push(&format!(" OFFSET {}", clamp(find.skip)));
+        builder.push(&format!(" OFFSET {}", clamp(find.skip)));
     }
-    b.finish()
+
+    builder.stmt
 }
 
-pub fn count(d: Dialect, model: &Model, filter: &Filter) -> Stmt {
-    let mut b = Builder::new(d, model);
-    let table = b.table();
-    b.push(&format!("SELECT COUNT(*) FROM {table}"));
-    if *filter != Filter::All {
-        b.push(" WHERE ");
-        b.filter(filter);
-    }
-    b.finish()
+pub fn count(dialect: Dialect, model: &Model, filter: &Filter) -> Stmt {
+    let mut builder = Builder::new(dialect, model);
+    builder.push(&format!("SELECT COUNT(*) FROM {}", builder.table()));
+    builder.where_clause(filter);
+
+    builder.stmt
 }
 
 /// One statement per chunk of rows. Rows that leave the auto field to the database are kept
 /// apart from rows that set it, since the two have different column lists.
-pub fn insert(d: Dialect, model: &Model, rows: &[Row], skip_duplicates: bool) -> Vec<Stmt> {
+pub fn insert(dialect: Dialect, model: &Model, rows: &[Row], skip_duplicates: bool) -> Vec<Stmt> {
     let auto = model.auto_field();
-    let (generated, given): (Vec<&Row>, Vec<&Row>) = rows.iter().partition(|r| auto.is_some_and(|a| r[a].is_null()));
-    let mut out = Vec::new();
-    for (group, skip_auto) in [(given, false), (generated, true)] {
-        if group.is_empty() {
-            continue;
-        }
-        let fields: Vec<usize> = (0..model.fields.len()).filter(|&f| !(skip_auto && Some(f) == auto)).collect();
-        let per_stmt = (MAX_PARAMS / fields.len().max(1)).clamp(1, 1000);
-        for chunk in group.chunks(per_stmt) {
-            let chunk: Vec<Row> = chunk.iter().map(|r| (*r).clone()).collect();
-            let mut b = Builder::new(d, model);
-            let (table, cols) = (b.table(), b.columns(fields.iter().copied()));
-            b.push(&format!("INSERT INTO {table} ({cols}) VALUES "));
-            b.values(&fields, &chunk);
+    let (generated, given): (Vec<&Row>, Vec<&Row>) =
+        rows.iter().partition(|row| auto.is_some_and(|auto| row[auto].is_null()));
+
+    let mut statements = Vec::new();
+    for (group, omitted_field) in [(given, None), (generated, auto)] {
+        let fields: Vec<usize> = (0..model.fields.len()).filter(|&field| Some(field) != omitted_field).collect();
+        let rows_per_statement = (MAX_PARAMS / fields.len().max(1)).clamp(1, 1000);
+
+        for chunk in group.chunks(rows_per_statement) {
+            let mut builder = Builder::new(dialect, model);
+            builder.push(&format!("INSERT INTO {} ({}) VALUES ", builder.table(), builder.columns(&fields)));
+            builder.values(&fields, chunk);
             if skip_duplicates {
-                b.push(" ON CONFLICT DO NOTHING");
+                builder.push(" ON CONFLICT DO NOTHING");
             }
-            b.returning();
-            out.push(b.finish());
+            builder.returning();
+            statements.push(builder.stmt);
         }
     }
-    out
+
+    statements
 }
 
-pub fn update(d: Dialect, model: &Model, filter: &Filter, changes: &[Change], output: Output) -> Stmt {
-    let mut b = Builder::new(d, model);
-    let table = b.table();
-    b.push(&format!("UPDATE {table} SET "));
-    b.assignments(changes, false);
-    if *filter != Filter::All {
-        b.push(" WHERE ");
-        b.filter(filter);
-    }
+pub fn update(dialect: Dialect, model: &Model, filter: &Filter, changes: &[Change], output: Output) -> Stmt {
+    let mut builder = Builder::new(dialect, model);
+    builder.push(&format!("UPDATE {} SET ", builder.table()));
+    builder.assignments(changes, false);
+    builder.where_clause(filter);
     if output == Output::Rows {
-        b.returning();
+        builder.returning();
     }
-    b.finish()
+
+    builder.stmt
 }
 
-pub fn delete(d: Dialect, model: &Model, filter: &Filter, output: Output) -> Stmt {
-    let mut b = Builder::new(d, model);
-    let table = b.table();
-    b.push(&format!("DELETE FROM {table}"));
-    if *filter != Filter::All {
-        b.push(" WHERE ");
-        b.filter(filter);
-    }
+pub fn delete(dialect: Dialect, model: &Model, filter: &Filter, output: Output) -> Stmt {
+    let mut builder = Builder::new(dialect, model);
+    builder.push(&format!("DELETE FROM {}", builder.table()));
+    builder.where_clause(filter);
     if output == Output::Rows {
-        b.returning();
+        builder.returning();
     }
-    b.finish()
+
+    builder.stmt
 }
 
-pub fn upsert(d: Dialect, model: &Model, key: usize, create: &Row, changes: &[Change]) -> Stmt {
-    let auto = model.auto_field().filter(|&a| create[a].is_null());
-    let fields: Vec<usize> = (0..model.fields.len()).filter(|&f| Some(f) != auto).collect();
-    let mut b = Builder::new(d, model);
-    let (table, cols, target) =
-        (b.table(), b.columns(fields.iter().copied()), b.columns(model.keys[key].iter().copied()));
-    b.push(&format!("INSERT INTO {table} ({cols}) VALUES "));
-    b.values(&fields, std::slice::from_ref(create));
-    b.push(&format!(" ON CONFLICT ({target}) DO UPDATE SET "));
+pub fn upsert(dialect: Dialect, model: &Model, key: usize, create: &Row, changes: &[Change]) -> Stmt {
+    let omitted_field = model.auto_field().filter(|&auto| create[auto].is_null());
+    let fields: Vec<usize> = (0..model.fields.len()).filter(|&field| Some(field) != omitted_field).collect();
+    let conflict_fields = &model.keys[key];
+
+    let mut builder = Builder::new(dialect, model);
+    builder.push(&format!("INSERT INTO {} ({}) VALUES ", builder.table(), builder.columns(&fields)));
+    builder.values(&fields, &[create]);
+    builder.push(&format!(" ON CONFLICT ({}) DO UPDATE SET ", builder.columns(conflict_fields)));
+
     if changes.is_empty() {
         // A no-op assignment, so RETURNING still yields the existing row.
-        let first = quote(&model.fields[model.keys[key][0]].column);
-        b.push(&format!("{first} = excluded.{first}"));
+        let column = quote(&model.fields[conflict_fields[0]].column);
+        builder.push(&format!("{column} = excluded.{column}"));
     } else {
-        b.assignments(changes, true);
+        builder.assignments(changes, true);
     }
-    b.returning();
-    b.finish()
+    builder.returning();
+
+    builder.stmt
 }
 
-fn type_name(d: Dialect, kind: Kind) -> &'static str {
-    match (d, kind) {
+fn type_name(dialect: Dialect, kind: Kind) -> &'static str {
+    match (dialect, kind) {
         (Dialect::Postgres, Kind::Int) => "BIGINT",
         (Dialect::Postgres, Kind::Float) => "DOUBLE PRECISION",
         (Dialect::Postgres, Kind::Bool) => "BOOLEAN",
@@ -470,78 +483,83 @@ fn type_name(d: Dialect, kind: Kind) -> &'static str {
 }
 
 /// A default inlined into DDL, where parameters are not allowed.
-fn literal(d: Dialect, value: &Value) -> Option<String> {
-    let text = |s: &str| format!("'{}'", s.replace('\'', "''"));
-    Some(match value {
-        Value::Null => "NULL".into(),
-        Value::Int(i) => i.to_string(),
-        Value::Float(f) if f.is_finite() => format!("{f:?}"),
-        Value::Float(_) => return None,
-        Value::Bool(b) => match d {
-            Dialect::Postgres => if *b { "TRUE" } else { "FALSE" }.into(),
-            Dialect::Sqlite => if *b { "1" } else { "0" }.into(),
-        },
-        Value::Text(s) => text(s),
-        Value::Bytes(b) => {
-            let hex = b.iter().fold(String::with_capacity(b.len() * 2), |mut s, x| {
-                let _ = write!(s, "{x:02x}");
-                s
-            });
-            match d {
-                Dialect::Postgres => format!("'\\x{hex}'::bytea"),
-                Dialect::Sqlite => format!("X'{hex}'"),
-            }
-        }
-        Value::Json(j) => match d {
-            Dialect::Postgres => format!("{}::jsonb", text(&j.to_string())),
-            Dialect::Sqlite => text(&j.to_string()),
-        },
-        Value::Timestamp(t) => text(&crate::value::format_timestamp(t)),
-        Value::Uuid(u) => text(&u.to_string()),
+fn literal(dialect: Dialect, value: &Value) -> Option<String> {
+    let quoted = |text: &str| format!("'{}'", text.replace('\'', "''"));
+
+    Some(match (value, dialect) {
+        (Value::Null, _) => "NULL".into(),
+        (Value::Int(number), _) => number.to_string(),
+        (Value::Float(number), _) if number.is_finite() => format!("{number:?}"),
+        (Value::Float(_), _) => return None,
+        (Value::Bool(true), Dialect::Postgres) => "TRUE".into(),
+        (Value::Bool(false), Dialect::Postgres) => "FALSE".into(),
+        (Value::Bool(flag), Dialect::Sqlite) => u8::from(*flag).to_string(),
+        (Value::Text(text), _) => quoted(text),
+        (Value::Bytes(bytes), Dialect::Postgres) => format!("'\\x{}'::bytea", hex(bytes)),
+        (Value::Bytes(bytes), Dialect::Sqlite) => format!("X'{}'", hex(bytes)),
+        (Value::Json(document), Dialect::Postgres) => format!("{}::jsonb", quoted(&document.to_string())),
+        (Value::Json(document), Dialect::Sqlite) => quoted(&document.to_string()),
+        (Value::Timestamp(timestamp), _) => quoted(&format_timestamp(timestamp)),
+        (Value::Uuid(uuid), _) => quoted(&uuid.to_string()),
     })
 }
 
-pub(super) fn column_def(d: Dialect, model: &Model, field: usize, inline_pk: bool) -> String {
-    let f = &model.fields[field];
-    let mut def = format!("{} {}", quote(&f.column), type_name(d, f.kind));
-    if d == Dialect::Postgres && f.kind == Kind::Text {
-        // Queries already ask for this collation; declaring it lets an index serve them.
-        def.push_str(" COLLATE \"C\"");
+fn hex(bytes: &[u8]) -> String {
+    let mut digits = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(digits, "{byte:02x}");
     }
-    if f.auto {
-        match d {
-            Dialect::Postgres => def.push_str(" GENERATED BY DEFAULT AS IDENTITY"),
-            // AUTOINCREMENT stops SQLite from reusing the ids of deleted rows.
-            Dialect::Sqlite => def.push_str(" PRIMARY KEY AUTOINCREMENT"),
-        }
-    } else if inline_pk {
-        def.push_str(" PRIMARY KEY");
-    }
-    if !f.nullable {
-        def.push_str(" NOT NULL");
-    }
-    // An identity column takes its value from the database; Postgres rejects a DEFAULT beside it,
-    // and the model's `0` only means "assign one".
-    if let Some(lit) = model.defaults[field].as_ref().filter(|_| !f.auto).and_then(|v| literal(d, v)) {
-        let _ = write!(def, " DEFAULT {lit}");
-    }
-    def
+
+    digits
 }
 
-pub fn create_table(d: Dialect, model: &Model) -> String {
-    let sqlite_auto = d == Dialect::Sqlite && model.auto_field().is_some();
-    let mut defs: Vec<String> = (0..model.fields.len()).map(|f| column_def(d, model, f, false)).collect();
-    if !sqlite_auto {
-        let cols: Vec<String> = model.primary_key().iter().map(|&f| quote(&model.fields[f].column)).collect();
-        defs.push(format!("PRIMARY KEY ({})", cols.join(", ")));
+pub(super) fn column_definition(dialect: Dialect, model: &Model, field_index: usize) -> String {
+    let field = &model.fields[field_index];
+    let mut definition = format!("{} {}", quote(&field.column), type_name(dialect, field.kind));
+
+    if dialect == Dialect::Postgres && field.kind == Kind::Text {
+        // Queries already ask for this collation; declaring it lets an index serve them.
+        definition.push_str(" COLLATE \"C\"");
     }
-    format!("CREATE TABLE {} ({})", quote(&model.table), defs.join(", "))
+    if field.auto {
+        definition.push_str(match dialect {
+            Dialect::Postgres => " GENERATED BY DEFAULT AS IDENTITY",
+            // AUTOINCREMENT stops SQLite from reusing the ids of deleted rows.
+            Dialect::Sqlite => " PRIMARY KEY AUTOINCREMENT",
+        });
+    }
+    if !field.nullable {
+        definition.push_str(" NOT NULL");
+    }
+
+    // An identity column takes its value from the database; Postgres rejects a DEFAULT beside it,
+    // and the model's `0` only means "assign one".
+    let default = model.defaults[field_index].as_ref().filter(|_| !field.auto);
+    if let Some(default) = default.and_then(|value| literal(dialect, value)) {
+        let _ = write!(definition, " DEFAULT {default}");
+    }
+
+    definition
+}
+
+pub fn create_table(dialect: Dialect, model: &Model) -> String {
+    let mut definitions: Vec<String> =
+        (0..model.fields.len()).map(|field| column_definition(dialect, model, field)).collect();
+
+    // SQLite only accepts AUTOINCREMENT on a column that declares the primary key itself.
+    let is_key_inline = dialect == Dialect::Sqlite && model.auto_field().is_some();
+    if !is_key_inline {
+        let columns: Vec<String> =
+            model.primary_key().iter().map(|&field| quote(&model.fields[field].column)).collect();
+        definitions.push(format!("PRIMARY KEY ({})", columns.join(", ")));
+    }
+
+    format!("CREATE TABLE {} ({})", quote(&model.table), definitions.join(", "))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::query::Change;
     use crate::schema::Schema;
     use serde_json::json;
 
@@ -559,19 +577,19 @@ mod tests {
 
     #[test]
     fn builds_postgres_select() {
-        let s = schema();
-        let m = s.model("Warn").unwrap();
+        let schema = schema();
+        let model = schema.model("Warn").unwrap();
         let find = Find {
             filter: Filter::parse(
-                m,
+                model,
                 Some(&json!({"guild_id": 1, "reason": {"contains": "Ab 5%", "mode": "insensitive"}})),
             )
             .unwrap(),
-            order: Find::parse_order(m, Some(&json!({"case": "desc", "reason": "asc"}))).unwrap(),
+            order: Find::parse_order(model, Some(&json!({"case": "desc", "reason": "asc"}))).unwrap(),
             skip: 5,
             take: Some(10),
         };
-        let stmt = select(Dialect::Postgres, m, &find);
+        let stmt = select(Dialect::Postgres, model, &find);
         assert_eq!(
             stmt.sql,
             r#"SELECT "id", "guild_id", "case", "user_id", "reason" FROM "warns" WHERE ("guild_id" = $1 AND "reason" ~ $2) ORDER BY "case" DESC NULLS FIRST, "reason" COLLATE "C" ASC NULLS LAST, "id" ASC NULLS LAST LIMIT 10 OFFSET 5"#
@@ -581,33 +599,34 @@ mod tests {
 
     #[test]
     fn postgres_like_escapes_wildcards() {
-        let s = schema();
-        let m = s.model("Warn").unwrap();
-        let f = Filter::parse(m, Some(&json!({"reason": {"starts_with": r"50%_\"}, "case": {"gt": 1}}))).unwrap();
-        let stmt = count(Dialect::Postgres, m, &f);
+        let schema = schema();
+        let model = schema.model("Warn").unwrap();
+        let filter =
+            Filter::parse(model, Some(&json!({"reason": {"starts_with": r"50%_\"}, "case": {"gt": 1}}))).unwrap();
+        let stmt = count(Dialect::Postgres, model, &filter);
         assert_eq!(stmt.sql, r#"SELECT COUNT(*) FROM "warns" WHERE ("case" > $1 AND "reason" LIKE $2 ESCAPE '\')"#);
         assert_eq!(stmt.params[1].0, Value::Text(r"50\%\_\\%".into()));
-        let f = Filter::parse(m, Some(&json!({"reason": {"lt": "b"}}))).unwrap();
+        let filter = Filter::parse(model, Some(&json!({"reason": {"lt": "b"}}))).unwrap();
         assert_eq!(
-            count(Dialect::Postgres, m, &f).sql,
+            count(Dialect::Postgres, model, &filter).sql,
             r#"SELECT COUNT(*) FROM "warns" WHERE "reason" COLLATE "C" < $1"#
         );
     }
 
     #[test]
     fn identity_columns_get_no_default() {
-        let s = Schema::from_json(
+        let schema = Schema::from_json(
             br#"{"models":[{"name":"Note","table":"notes","primary_key":["id"],"fields":[
                 {"name":"id","column":"id","kind":"int","auto":true,"default":0},
                 {"name":"body","column":"body","kind":"text","default":""}]}]}"#,
         )
         .unwrap();
-        let m = s.model("Note").unwrap();
-        for (d, body) in [
+        let model = schema.model("Note").unwrap();
+        for (dialect, body) in [
             (Dialect::Postgres, r#""body" TEXT COLLATE "C" NOT NULL DEFAULT ''"#),
             (Dialect::Sqlite, r#""body" TEXT NOT NULL DEFAULT ''"#),
         ] {
-            let sql = create_table(d, m);
+            let sql = create_table(dialect, model);
             assert!(!sql.contains("DEFAULT 0"), "{sql}");
             assert!(sql.contains(body), "{sql}");
         }
@@ -615,14 +634,14 @@ mod tests {
 
     #[test]
     fn sqlite_uses_glob_for_case_sensitive_matching() {
-        let s = schema();
-        let m = s.model("Warn").unwrap();
+        let schema = schema();
+        let model = schema.model("Warn").unwrap();
         let find = Find {
-            filter: Filter::parse(m, Some(&json!({"reason": {"starts_with": "a*"}}))).unwrap(),
+            filter: Filter::parse(model, Some(&json!({"reason": {"starts_with": "a*"}}))).unwrap(),
             skip: 2,
             ..Find::default()
         };
-        let stmt = select(Dialect::Sqlite, m, &find);
+        let stmt = select(Dialect::Sqlite, model, &find);
         assert!(stmt.sql.contains(r#""reason" GLOB ?"#), "{}", stmt.sql);
         assert!(stmt.sql.ends_with("LIMIT -1 OFFSET 2"));
         assert_eq!(stmt.params[0].0, Value::Text("a[*]*".into()));
@@ -630,40 +649,40 @@ mod tests {
 
     #[test]
     fn insensitive_matching_spells_out_case_variants() {
-        let s = schema();
-        let m = s.model("Warn").unwrap();
-        let f = Filter::parse(m, Some(&json!({"reason": {"equals": "Spé*", "mode": "insensitive"}}))).unwrap();
-        let pg = count(Dialect::Postgres, m, &f);
-        assert_eq!(pg.sql, r#"SELECT COUNT(*) FROM "warns" WHERE "reason" ~ $1"#);
+        let schema = schema();
+        let model = schema.model("Warn").unwrap();
+        let filter = Filter::parse(model, Some(&json!({"reason": {"equals": "Spé*", "mode": "insensitive"}}))).unwrap();
+        let postgres = count(Dialect::Postgres, model, &filter);
+        assert_eq!(postgres.sql, r#"SELECT COUNT(*) FROM "warns" WHERE "reason" ~ $1"#);
         // The long s folds to s, as in Unicode case folding.
-        assert_eq!(pg.params[0].0, Value::Text(r"^[Ssſ][Pp][Éé]\*$".into()));
-        let lite = count(Dialect::Sqlite, m, &f);
-        assert_eq!(lite.sql, r#"SELECT COUNT(*) FROM "warns" WHERE "reason" GLOB ?"#);
-        assert_eq!(lite.params[0].0, Value::Text("[Ssſ][Pp][Éé][*]".into()));
+        assert_eq!(postgres.params[0].0, Value::Text(r"^[Ssſ][Pp][Éé]\*$".into()));
+        let sqlite = count(Dialect::Sqlite, model, &filter);
+        assert_eq!(sqlite.sql, r#"SELECT COUNT(*) FROM "warns" WHERE "reason" GLOB ?"#);
+        assert_eq!(sqlite.params[0].0, Value::Text("[Ssſ][Pp][Éé][*]".into()));
     }
 
     #[test]
     fn sqlite_arithmetic_fails_instead_of_overflowing_into_a_float() {
-        let s = schema();
-        let m = s.model("Warn").unwrap();
-        let changes = Change::parse(m, &json!({"user_id": {"increment": 1}})).unwrap();
-        let stmt = update(Dialect::Sqlite, m, &Filter::All, &changes, Output::Count);
+        let schema = schema();
+        let model = schema.model("Warn").unwrap();
+        let changes = Change::parse(model, &json!({"user_id": {"increment": 1}})).unwrap();
+        let stmt = update(Dialect::Sqlite, model, &Filter::All, &changes, Output::Count);
         assert_eq!(
             stmt.sql,
             r#"UPDATE "warns" SET "user_id" = CASE WHEN typeof("user_id" + ?) IN ('integer', 'null') THEN "user_id" + ? ELSE abs(("user_id" IS NOT NULL) - 9223372036854775807 - 2) END"#
         );
         assert_eq!(stmt.params.len(), 2);
-        let pg = update(Dialect::Postgres, m, &Filter::All, &changes, Output::Count);
-        assert_eq!(pg.sql, r#"UPDATE "warns" SET "user_id" = "user_id" + $1"#);
+        let postgres = update(Dialect::Postgres, model, &Filter::All, &changes, Output::Count);
+        assert_eq!(postgres.sql, r#"UPDATE "warns" SET "user_id" = "user_id" + $1"#);
     }
 
     #[test]
     fn builds_upsert_with_arithmetic() {
-        let s = schema();
-        let m = s.model("Warn").unwrap();
+        let schema = schema();
+        let model = schema.model("Warn").unwrap();
         let row = vec![Value::Null, Value::Int(1), Value::Int(7), Value::Int(9), Value::Null];
-        let changes = Change::parse(m, &json!({"user_id": {"increment": 1}})).unwrap();
-        let stmt = upsert(Dialect::Postgres, m, 1, &row, &changes);
+        let changes = Change::parse(model, &json!({"user_id": {"increment": 1}})).unwrap();
+        let stmt = upsert(Dialect::Postgres, model, 1, &row, &changes);
         assert_eq!(
             stmt.sql,
             r#"INSERT INTO "warns" ("guild_id", "case", "user_id", "reason") VALUES ($1, $2, $3, $4) ON CONFLICT ("guild_id", "case") DO UPDATE SET "user_id" = "warns"."user_id" + $5 RETURNING "id", "guild_id", "case", "user_id", "reason""#
@@ -672,15 +691,15 @@ mod tests {
 
     #[test]
     fn creates_tables_per_dialect() {
-        let s = schema();
-        let m = s.model("Warn").unwrap();
+        let schema = schema();
+        let model = schema.model("Warn").unwrap();
         assert_eq!(
-            create_table(Dialect::Sqlite, m),
+            create_table(Dialect::Sqlite, model),
             r#"CREATE TABLE "warns" ("id" INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, "guild_id" INTEGER NOT NULL, "case" INTEGER NOT NULL, "user_id" INTEGER NOT NULL, "reason" TEXT DEFAULT 'none given')"#
         );
         assert!(
-            create_table(Dialect::Postgres, m).contains(r#""id" BIGINT GENERATED BY DEFAULT AS IDENTITY NOT NULL"#)
+            create_table(Dialect::Postgres, model).contains(r#""id" BIGINT GENERATED BY DEFAULT AS IDENTITY NOT NULL"#)
         );
-        assert!(create_table(Dialect::Postgres, m).ends_with(r#"PRIMARY KEY ("id"))"#));
+        assert!(create_table(Dialect::Postgres, model).ends_with(r#"PRIMARY KEY ("id"))"#));
     }
 }

@@ -64,7 +64,9 @@ def test_errors_built_without_a_response_have_empty_context() -> None:
 
 def test_native_rest_errors_carry_the_route() -> None:
     async def main() -> None:
-        async with FakeDiscord(lambda _m, _p: (404, {}, b'{"code": 10015, "message": "Unknown Webhook"}')) as fake:
+        async with FakeDiscord(
+            lambda _method, _path: (404, {}, b'{"code": 10015, "message": "Unknown Webhook"}')
+        ) as fake:
             http = HTTPClient(
                 RestClient("t", base_url=fake.base_url, max_retries=0, invalid_limit=10, invalid_halt_ratio=0.1)
             )
@@ -79,7 +81,7 @@ def test_native_rest_errors_carry_the_route() -> None:
     asyncio.run(main())
 
     async def halted() -> None:
-        async with FakeDiscord(lambda _m, _p: (403, {}, b"{}")) as fake:
+        async with FakeDiscord(lambda _method, _path: (403, {}, b"{}")) as fake:
             http = HTTPClient(
                 RestClient("t", base_url=fake.base_url, max_retries=0, invalid_limit=2, invalid_halt_ratio=0.5)
             )

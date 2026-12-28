@@ -1,5 +1,7 @@
-# Auto detect text files and perform LF normalization
 * text=auto
 
-# Vendored upstream mirror of the Discord API docs, synced nightly by docs.yml.
+# Copies of other projects, kept out of diffs and language statistics.
 docs/_discord-api-docs/** linguist-vendored
+vendor/** linguist-vendored
+
+docs/coverage.md linguist-generated

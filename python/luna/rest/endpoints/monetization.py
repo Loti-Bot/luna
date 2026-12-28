@@ -41,7 +41,7 @@ class MonetizationEndpoints(Transport):
         params = query(
             user_id=user_id,
             guild_id=guild_id,
-            sku_ids=",".join(str(sku) for sku in sku_ids) or None,
+            sku_ids=",".join(str(sku_id) for sku_id in sku_ids) or None,
             before=before,
             after=after,
             limit=limit,

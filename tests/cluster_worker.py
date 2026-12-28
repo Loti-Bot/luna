@@ -1,18 +1,12 @@
 """A worker for the multi-host tests: speaks the real supervisor protocol and mesh, never Discord.
 
-Operator commands: ``whoami`` answers this cluster's id and generation; ``ask N`` asks cluster N
-over the mesh; ``census`` broadcasts to every cluster; ``crash`` exits at once.
+An empty file in the ``LUNA_TEST_FAULTS`` directory named ``<stage>-<cluster>`` or
+``<stage>-<cluster>-<generation>`` makes the next worker reaching that stage fail once and consumes
+the file. ``boot``, ``identify`` and ``freeze`` crash; ``hang-identify`` never reports its shards
+ready; ``hang-freeze`` hangs when asked to hand over.
 
-Failure injection, for the resilience tests: with ``LUNA_TEST_FAULTS`` set to a directory, an
-empty file there named ``<stage>-<cluster>`` or ``<stage>-<cluster>-<generation>`` makes the
-next worker that reaches that stage fail once (the file is consumed). Stages: ``boot`` and
-``identify`` crash in ``prepare`` and ``connect``, ``hang-identify`` never reports its shards
-ready, ``freeze`` crashes and ``hang-freeze`` hangs when asked to hand over.
-
-With ``LUNA_TEST_EVENTS`` set to a file, the worker appends a line whenever it starts or stops
-dispatching, closes or exits. Before it starts dispatching it checks that no other live worker
-is dispatching the same shards (or any shards of another shard count) and logs ``overlap``
-lines if one is.
+``LUNA_TEST_EVENTS`` names the event log, where an ``overlap`` line means another live worker was
+already dispatching the same shards, or any shards of another shard count.
 """
 
 from __future__ import annotations
@@ -44,7 +38,7 @@ class _Shards:
         self.status: str = status
 
     def shards(self) -> list[_Shard]:
-        return [_Shard(i, self.status) for i in self._ids]
+        return [_Shard(shard_id, self.status) for shard_id in self._ids]
 
 
 def alive(pid: int) -> bool:
@@ -75,12 +69,11 @@ class EventLog:
         self.head: str = f"{cluster} {generation} {os.getpid()} {count} {','.join(map(str, ids))}"
         self.count: int = count
         self.ids: list[int] = ids
-        self.on: bool = False
+        self.is_dispatching: bool = False
 
     @contextlib.contextmanager
     def _locked(self) -> Generator[Path]:
-        """Serialises workers: appends from several processes clobber each other on Windows,
-        and the overlap check must see the log as it is when this worker starts dispatching."""
+        """Appends from several processes clobber each other on Windows, and the overlap check needs a settled log."""
         assert self.path is not None
         lock = self.path.with_suffix(".lock")
         while True:
@@ -95,8 +88,8 @@ class EventLog:
             lock.rmdir()
 
     def _append(self, path: Path, event: str, extra: str = "") -> None:
-        with path.open("a", encoding="utf-8") as f:
-            _ = f.write(f"{event} {self.head}{' ' + extra if extra else ''}\n")
+        with path.open("a", encoding="utf-8") as log_file:
+            _ = log_file.write(f"{event} {self.head}{' ' + extra if extra else ''}\n")
 
     def write(self, event: str, extra: str = "") -> None:
         if self.path is None:
@@ -105,27 +98,29 @@ class EventLog:
             self._append(path, event, extra)
 
     def dispatching(self, *, enabled: bool) -> None:
-        if enabled == self.on or self.path is None:
-            self.on = enabled
+        if enabled == self.is_dispatching or self.path is None:
+            self.is_dispatching = enabled
             return
         with self._locked() as path:
             if enabled:
                 for pid in self._conflicts(path):
                     self._append(path, "overlap", str(pid))
-            self.on = enabled
+            self.is_dispatching = enabled
             self._append(path, "on" if enabled else "off")
 
     def _conflicts(self, path: Path) -> set[int]:
         """Live workers that the log says are dispatching shards this one is about to run."""
         if not path.exists():
             return set()
+
         owners: dict[int, tuple[int, set[int]]] = {}
         for line in path.read_text(encoding="utf-8").splitlines():
             event, _cluster, _generation, pid, count, ids, *_ = line.split()
             if event == "on":
-                owners[int(pid)] = (int(count), {int(i) for i in ids.split(",")})
+                owners[int(pid)] = (int(count), {int(shard_id) for shard_id in ids.split(",")})
             elif event in {"off", "exit"}:
                 _ = owners.pop(int(pid), None)
+
         mine = set(self.ids)
         return {
             pid
@@ -136,7 +131,7 @@ class EventLog:
 
 class FakeBot:
     def __init__(self) -> None:
-        self._ids: list[int] = [int(i) for i in os.environ["LUNA_SHARD_IDS"].split(",")]
+        self._ids: list[int] = [int(shard_id) for shard_id in os.environ["LUNA_SHARD_IDS"].split(",")]
         self._count: int = int(os.environ["LUNA_SHARD_COUNT"])
         self.generation: str = os.environ["LUNA_GENERATION"]
         self._cache: Cache = Cache(CachePolicy().to_native())
@@ -155,8 +150,9 @@ class FakeBot:
         faults = os.environ.get("LUNA_TEST_FAULTS")
         if not faults:
             return False
-        cid = self._cluster.id
-        for name in (f"{stage}-{cid}-{self.generation}", f"{stage}-{cid}"):
+
+        cluster_id = self._cluster.id
+        for name in (f"{stage}-{cluster_id}-{self.generation}", f"{stage}-{cluster_id}"):
             try:
                 (Path(faults) / name).unlink()
             except FileNotFoundError:
@@ -225,7 +221,7 @@ class FakeBot:
                 return repr(await self._cluster.request(int(target), "whoami", within=5))
             case "census", []:
                 replies = await self._cluster.broadcast("whoami", within=5)
-                return repr(sorted(k for k, v in replies.items() if isinstance(v, list)))
+                return repr(sorted(cluster for cluster, reply in replies.items() if isinstance(reply, list)))
             case _:
                 msg = f"unknown command {name!r}"
                 raise ValueError(msg)

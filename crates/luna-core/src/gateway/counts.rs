@@ -20,8 +20,8 @@ pub struct EventCount {
     pub forwarded: u64,
 }
 
-/// Totals since the manager was created. Event names come from Discord's fixed set, so the
-/// map stays small; lookups take a shared lock and an atomic increment.
+/// Totals since the manager was created. Event names come from Discord's fixed set, so the map
+/// stays small.
 #[derive(Debug, Default)]
 pub struct EventCounts {
     by_name: RwLock<HashMap<Box<str>, Counter>>,
@@ -29,33 +29,36 @@ pub struct EventCounts {
 
 impl EventCounts {
     pub fn record(&self, name: &str, forwarded: bool) {
-        let bump = |c: &Counter| {
-            c.received.fetch_add(1, Ordering::Relaxed);
+        let bump = |counter: &Counter| {
+            counter.received.fetch_add(1, Ordering::Relaxed);
             if forwarded {
-                c.forwarded.fetch_add(1, Ordering::Relaxed);
+                counter.forwarded.fetch_add(1, Ordering::Relaxed);
             }
         };
-        if let Some(c) = self.by_name.read().get(name) {
-            bump(c);
+
+        if let Some(counter) = self.by_name.read().get(name) {
+            bump(counter);
             return;
         }
+
         bump(self.by_name.write().entry(name.into()).or_default());
     }
 
     #[must_use]
     pub fn snapshot(&self) -> Vec<EventCount> {
-        let mut out: Vec<EventCount> = self
+        let mut counts: Vec<EventCount> = self
             .by_name
             .read()
             .iter()
-            .map(|(name, c)| EventCount {
+            .map(|(name, counter)| EventCount {
                 name: name.to_string(),
-                received: c.received.load(Ordering::Relaxed),
-                forwarded: c.forwarded.load(Ordering::Relaxed),
+                received: counter.received.load(Ordering::Relaxed),
+                forwarded: counter.forwarded.load(Ordering::Relaxed),
             })
             .collect();
-        out.sort_unstable_by(|a, b| a.name.cmp(&b.name));
-        out
+        counts.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+
+        counts
     }
 }
 
@@ -65,12 +68,12 @@ mod tests {
 
     #[test]
     fn counts_received_and_forwarded() {
-        let c = EventCounts::default();
-        c.record("MESSAGE_CREATE", true);
-        c.record("MESSAGE_CREATE", false);
-        c.record("GUILD_CREATE", false);
+        let counts = EventCounts::default();
+        counts.record("MESSAGE_CREATE", true);
+        counts.record("MESSAGE_CREATE", false);
+        counts.record("GUILD_CREATE", false);
         assert_eq!(
-            c.snapshot(),
+            counts.snapshot(),
             vec![
                 EventCount { name: "GUILD_CREATE".into(), received: 1, forwarded: 0 },
                 EventCount { name: "MESSAGE_CREATE".into(), received: 2, forwarded: 1 },

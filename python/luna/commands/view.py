@@ -8,7 +8,7 @@ __all__ = ("StringView",)
 
 _QUOTES: dict[str, str] = {'"': '"', "“": "”", "„": "”", "«": "»"}
 # ``\s`` matches exactly what ``str.isspace`` accepts, so these agree with the slow path below.
-_WS = re.compile(r"\s*")
+_WHITESPACE = re.compile(r"\s*")
 _PLAIN = re.compile(r"[^\s\\]*")
 
 
@@ -28,15 +28,15 @@ class StringView:
         return self.index >= len(self.text)
 
     def skip_ws(self) -> None:
-        m = _WS.match(self.text, self.index)
-        if m is not None:
-            self.index = m.end()
+        whitespace = _WHITESPACE.match(self.text, self.index)
+        if whitespace is not None:
+            self.index = whitespace.end()
 
     def rest(self) -> str:
         self.skip_ws()
-        out = self.text[self.index :].strip()
+        remainder = self.text[self.index :].strip()
         self.index = len(self.text)
-        return out
+        return remainder
 
     def peek_word(self) -> str | None:
         start = self.index
@@ -49,30 +49,33 @@ class StringView:
         self.skip_ws()
         if self.index >= len(self.text):
             return None
+
         text = self.text
         close = _QUOTES.get(text[self.index])
         if close is None:
             # Most words have no quotes or escapes: slice them out instead of copying characters.
-            m = _PLAIN.match(text, self.index)
-            end = m.end() if m is not None else self.index
+            plain = _PLAIN.match(text, self.index)
+            end = plain.end() if plain is not None else self.index
             if end >= len(text) or text[end] != "\\":
                 word = text[self.index : end]
                 self.index = end
                 return word
         else:
             self.index += 1
-        out: list[str] = []
+
+        characters: list[str] = []
         while self.index < len(text):
-            ch = text[self.index]
-            if ch == "\\" and self.index + 1 < len(text):
-                out.append(text[self.index + 1])
+            character = text[self.index]
+            if character == "\\" and self.index + 1 < len(text):
+                characters.append(text[self.index + 1])
                 self.index += 2
                 continue
-            if close is not None and ch == close:
+            if close is not None and character == close:
                 self.index += 1
-                return "".join(out)
-            if close is None and ch.isspace():
+                return "".join(characters)
+            if close is None and character.isspace():
                 break
-            out.append(ch)
+            characters.append(character)
             self.index += 1
-        return "".join(out)
+
+        return "".join(characters)

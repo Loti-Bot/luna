@@ -1,9 +1,4 @@
-"""pytest fixtures for :mod:`luna.testing`, registered through the ``pytest11`` entry point.
-
-Override ``luna_make_bot`` in your ``conftest.py`` to return your own bot class; ``luna_harness``
-then runs it. The harness is returned unstarted because fixtures here are synchronous (no async
-plugin is assumed): enter it with ``async with luna_harness as h:`` inside the test.
-"""
+"""pytest fixtures for :mod:`luna.testing`, registered through the ``pytest11`` entry point."""
 
 from __future__ import annotations
 
@@ -27,7 +22,7 @@ def luna_factory() -> Factory:
 
 @pytest.fixture
 def luna_make_bot() -> Callable[[RestConfig], Bot]:
-    """Builds the bot under test. The default is a plain ``Bot`` with the ``!`` prefix."""
+    """Builds the bot under test, by default a plain ``Bot`` with the ``!`` prefix. Override it in ``conftest.py``."""
 
     def make(rest: RestConfig) -> Bot:
         return Bot("token", prefix="!", rest=rest)
@@ -37,5 +32,6 @@ def luna_make_bot() -> Callable[[RestConfig], Bot]:
 
 @pytest.fixture
 def luna_harness(luna_make_bot: Callable[[RestConfig], Bot], luna_factory: Factory) -> BotHarness[Bot]:
-    """An unstarted :class:`~luna.testing.BotHarness` around ``luna_make_bot``."""
+    """A :class:`~luna.testing.BotHarness` around ``luna_make_bot``. No async plugin is assumed, so it is
+    returned unstarted: enter it with ``async with`` inside the test."""
     return BotHarness(luna_make_bot, factory=luna_factory)

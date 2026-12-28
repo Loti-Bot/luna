@@ -1,16 +1,8 @@
-"""Cogs group commands, listeners, recurring tasks and state.
-
-Commands and listeners are collected when the class is defined, not when it is
-instantiated, and each instance gets its own bound copies. Lifecycle hooks are async, so a
-cog can open connections in ``cog_load`` and close them in ``cog_unload``. Loops declared
-with :func:`luna.tasks.loop` run while the cog is loaded and the bot is live, and so do the
-scheduled jobs of job types declared with :func:`luna.tasks.job`. Jobs that come due while
-the cog is unloaded, as during an extension reload, wait in the store until it is back.
-"""
+"""Classes that group commands, listeners, recurring tasks and state."""
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from typing import TYPE_CHECKING, ClassVar, cast
 
 from luna.commands.context import BotLike
@@ -48,8 +40,8 @@ class CogListener[S, E: Event]:
 def listen[S, E: Event](event_type: type[E]) -> Callable[[Callable[[S, E], Awaitable[None]]], CogListener[S, E]]:
     """Marks a cog method as a listener: ``@listen(MessageCreate)``."""
 
-    def decorator(fn: Callable[[S, E], Awaitable[None]]) -> CogListener[S, E]:
-        return CogListener(event_type, fn)
+    def decorator(callback: Callable[[S, E], Awaitable[None]]) -> CogListener[S, E]:
+        return CogListener(event_type, callback)
 
     return decorator
 
@@ -66,22 +58,23 @@ class Cog[BotT: BotLike = BotLike]:
     def __init_subclass__(cls, *, name: str | None = None) -> None:
         super().__init_subclass__()
         cls.__cog_name__ = name or cls.__name__
+
         commands: dict[str, Command] = {}
         listeners: list[CogListener[object, Event]] = []
         loops: dict[str, CogLoop[object]] = {}
         jobs: dict[str, CogJob[object, object]] = {}
-        for klass in reversed(cls.__mro__):
-            members: dict[str, object] = dict(vars(klass))
-            for attr, value in members.items():
-                if isinstance(value, Command) and value.parent is None:
-                    _mark_in_cog(value)
-                    commands[attr] = value
-                elif isinstance(value, CogListener):
-                    listeners.append(cast("CogListener[object, Event]", value))
-                elif isinstance(value, CogLoop):
-                    loops[attr] = cast("CogLoop[object]", value)
-                elif isinstance(value, CogJob):
-                    jobs[attr] = cast("CogJob[object, object]", value)
+
+        for attribute, member in _members(cls):
+            if isinstance(member, Command) and member.parent is None:
+                _mark_in_cog(member)
+                commands[attribute] = member
+            elif isinstance(member, CogListener):
+                listeners.append(cast("CogListener[object, Event]", member))
+            elif isinstance(member, CogLoop):
+                loops[attribute] = cast("CogLoop[object]", member)
+            elif isinstance(member, CogJob):
+                jobs[attribute] = cast("CogJob[object, object]", member)
+
         cls.__cog_commands__ = tuple(commands.values())
         cls.__cog_listeners__ = tuple(listeners)
         cls.__cog_loops__ = tuple(loops.values())
@@ -92,7 +85,7 @@ class Cog[BotT: BotLike = BotLike]:
         return self.__cog_name__
 
     def bound_commands(self) -> list[Command]:
-        return [c.bind(self) for c in self.__cog_commands__]
+        return [cmd.bind(self) for cmd in self.__cog_commands__]
 
     def bound_listeners(self) -> list[Listener[Event]]:
         return [listener.bind(self) for listener in self.__cog_listeners__]
@@ -120,8 +113,17 @@ class Cog[BotT: BotLike = BotLike]:
         return False
 
 
+def _members(cls: type) -> Iterator[tuple[str, object]]:
+    """Base classes first, so a subclass attribute replaces the one it overrides."""
+    for base in reversed(cls.__mro__):
+        members: dict[str, object] = dict(vars(base))
+        yield from members.items()
+
+
 def _mark_in_cog(cmd: Command) -> None:
     cmd.in_cog = True
-    if isinstance(cmd, Group):
-        for child in cmd.unique_children():
-            _mark_in_cog(child)
+    if not isinstance(cmd, Group):
+        return
+
+    for child in cmd.unique_children():
+        _mark_in_cog(child)

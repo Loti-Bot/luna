@@ -1,10 +1,4 @@
-"""Background work: loops that repeat on a fixed schedule, and jobs scheduled at runtime.
-
-``@loop(minutes=5)`` runs code every five minutes for as long as the bot is live; see
-:mod:`luna.tasks.loop`. ``bot.scheduler`` stores jobs the bot schedules as it runs, such as
-reminders, temporary bans or giveaway endings, and runs each when it is due, across
-restarts; see :mod:`luna.tasks.scheduler`.
-"""
+"""Background work: loops on a fixed schedule, and stored jobs scheduled at runtime."""
 
 from __future__ import annotations
 

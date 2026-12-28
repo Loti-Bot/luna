@@ -1,22 +1,4 @@
-"""Requests and messages between clusters: ``bot.cluster``.
-
-Under a supervisor every worker runs a mesh node and the supervisor hands each one the
-address of every other cluster, wherever it runs. Workers then talk directly, one hop over
-one persistent link per peer, with requests pipelined and payloads encoded as MessagePack::
-
-    @bot.cluster.handler("guild_count")
-    async def guild_count(message: ClusterMessage) -> int:
-        return len(bot.cache.guild_ids())
-
-    counts = await bot.cluster.broadcast("guild_count", type=int)
-    total = sum(c for c in counts.values() if isinstance(c, int))
-
-    owner = bot.cluster.cluster_for_guild(guild_id)
-    member = await bot.cluster.request(owner, "member", [guild_id, user_id], type=MemberInfo)
-
-Without a supervisor the bot is a single cluster: requests to it are answered in-process, so
-the same code runs standalone.
-"""
+"""Requests and messages between clusters: ``bot.cluster``."""
 
 from __future__ import annotations
 
@@ -44,8 +26,6 @@ type ClusterHandler = Callable[[ClusterMessage], Awaitable[object]]
 
 
 class ClusterMessage:
-    """A request or message from a cluster. ``decode`` reads the payload as a given type."""
-
     __slots__: tuple[str, ...] = ("_raw", "source", "topic")
 
     source: int
@@ -76,8 +56,8 @@ def _ports(raw: str) -> tuple[int, int]:
 
 @dataclass(frozen=True, slots=True)
 class MeshSettings:
-    """Where a worker's mesh node listens. The supervisor (or ``luna-node``) sets these through
-    ``LUNA_MESH_*`` environment variables; the secret never appears on a command line."""
+    """Where a worker's mesh node listens, passed to it in ``LUNA_MESH_*`` environment variables
+    so the secret never appears on a command line."""
 
     secret: bytes
     host: str = "127.0.0.1"
@@ -110,21 +90,23 @@ class MeshSettings:
         )
 
     def env(self) -> dict[str, str]:
-        out = {
+        variables = {
             "LUNA_MESH_SECRET": self.secret.hex(),
             "LUNA_MESH_HOST": self.host,
             "LUNA_MESH_PORTS": f"{self.ports[0]}-{self.ports[1]}",
         }
         if self.advertise:
-            out["LUNA_MESH_ADVERTISE"] = self.advertise
-        for name, value in (
+            variables["LUNA_MESH_ADVERTISE"] = self.advertise
+
+        for name, path in (
             ("LUNA_MESH_TLS_CERT", self.tls_cert),
             ("LUNA_MESH_TLS_KEY", self.tls_key),
             ("LUNA_MESH_TLS_CA", self.tls_ca),
         ):
-            if value is not None:
-                out[name] = str(value)
-        return out
+            if path is not None:
+                variables[name] = str(path)
+
+        return variables
 
 
 def _format_host(host: str) -> str:
@@ -188,6 +170,7 @@ class ClusterClient:
         """``host:port`` other clusters dial, or ``None`` without a mesh node."""
         if self._node is None or self._settings is None:
             return None
+
         host, port = self._node.address
         return f"{_format_host(self._settings.advertise or host)}:{port}"
 
@@ -196,7 +179,7 @@ class ClusterClient:
         """Every cluster id currently reachable, this one included."""
         if self._peers is None:
             return [self._id]
-        return sorted({p.cluster_id for p in self._peers.peers} | {self._id})
+        return sorted({peer.cluster_id for peer in self._peers.peers} | {self._id})
 
     @property
     def shard_count(self) -> int:
@@ -208,25 +191,23 @@ class ClusterClient:
         try:
             return self._owners[shard_id]
         except KeyError:
-            msg = f"no cluster runs shard {shard_id}"
-            raise ClusterRequestError(-1, msg) from None
+            raise ClusterRequestError(-1, f"no cluster runs shard {shard_id}") from None
 
     def cluster_for_guild(self, guild_id: int) -> int:
         """The cluster whose shard receives this guild's events, and so holds it in cache."""
-        count = self.shard_count
-        return self.cluster_for_shard(shard_for_guild(guild_id, count)) if count else self._id
+        shard_count = self.shard_count
+        return self.cluster_for_shard(shard_for_guild(guild_id, shard_count)) if shard_count else self._id
 
     def handler(self, topic: str) -> Callable[[ClusterHandler], ClusterHandler]:
-        def decorator(fn: ClusterHandler) -> ClusterHandler:
-            self.add_handler(topic, fn)
-            return fn
+        def decorator(handler: ClusterHandler) -> ClusterHandler:
+            self.add_handler(topic, handler)
+            return handler
 
         return decorator
 
     def add_handler(self, topic: str, fn: ClusterHandler) -> None:
         if topic in self._handlers:
-            msg = f"a handler for {topic!r} is already registered"
-            raise ValueError(msg)
+            raise ValueError(f"a handler for {topic!r} is already registered")
         self._handlers[topic] = fn
 
     def remove_handler(self, topic: str) -> ClusterHandler | None:
@@ -264,8 +245,9 @@ class ClusterClient:
                 raw = await asyncio.wait_for(self._local(cluster, topic, body), within)
             else:
                 raw = await self._node.request(cluster, topic, body, within)
-        except (MeshError, TimeoutError, ClusterRequestError) as e:
-            raise _failure(cluster, e, within) from e
+        except (MeshError, TimeoutError, ClusterRequestError) as error:
+            raise _failure(cluster, error, within) from error
+
         return msgspec.msgpack.decode(raw, type=type)
 
     @overload
@@ -291,7 +273,6 @@ class ClusterClient:
         type: type[object] = object,  # noqa: A002
         within: float = 10.0,
     ) -> object:
-        """:meth:`request` to whichever cluster owns ``guild_id``."""
         return await self.request(self.cluster_for_guild(guild_id), topic, payload, type=type, within=within)
 
     @overload
@@ -317,28 +298,34 @@ class ClusterClient:
         within: float = 10.0,
         include_self: bool = True,
     ) -> Mapping[int, object | ClusterRequestError]:
-        """Runs ``topic``'s handler on every cluster at once. Each value is that cluster's
-        result, or the :class:`~luna.errors.ClusterRequestError` it failed with; this never raises."""
-        targets = [c for c in self.clusters if include_self or c != self._id]
+        """Runs ``topic``'s handler on every cluster at once. A cluster that fails has its
+        :class:`~luna.errors.ClusterRequestError` as its value; this never raises."""
+        targets = self._targets(include_self=include_self)
         body = _encoder.encode(payload)
         raw: Sequence[tuple[int, bytes | BaseException]]
         if self._node is None:
             outcomes = await asyncio.gather(
-                *(asyncio.wait_for(self._local(c, topic, body), within) for c in targets), return_exceptions=True
+                *(asyncio.wait_for(self._local(cluster, topic, body), within) for cluster in targets),
+                return_exceptions=True,
             )
             raw = list(zip(targets, outcomes, strict=True))
         else:
             raw = await self._node.request_many(targets, topic, body, within)
-        out: dict[int, object | ClusterRequestError] = {}
+
+        results: dict[int, object | ClusterRequestError] = {}
         for cluster, outcome in raw:
             if isinstance(outcome, BaseException):
-                out[cluster] = _failure(cluster, outcome, within)
+                results[cluster] = _failure(cluster, outcome, within)
                 continue
             try:
-                out[cluster] = msgspec.msgpack.decode(outcome, type=type)
-            except (msgspec.DecodeError, msgspec.ValidationError) as e:
-                out[cluster] = ClusterRequestError(cluster, f"reply did not decode: {e}")
-        return out
+                results[cluster] = msgspec.msgpack.decode(outcome, type=type)
+            except (msgspec.DecodeError, msgspec.ValidationError) as error:
+                results[cluster] = ClusterRequestError(cluster, f"reply did not decode: {error}")
+
+        return results
+
+    def _targets(self, *, include_self: bool) -> list[int]:
+        return [cluster for cluster in self.clusters if include_self or cluster != self._id]
 
     async def send(self, cluster: int, topic: str, payload: object = None) -> None:
         """Delivers a message to ``cluster``'s handler without waiting for it to run."""
@@ -350,45 +337,49 @@ class ClusterClient:
                 self._serve_local(topic, body)
             else:
                 await self._node.send(cluster, topic, body)
-        except (MeshError, ClusterRequestError) as e:
-            raise _failure(cluster, e, 0) from e
+        except (MeshError, ClusterRequestError) as error:
+            raise _failure(cluster, error, 0) from error
 
     async def publish(self, topic: str, payload: object = None, *, include_self: bool = True) -> list[int]:
         """:meth:`send` to every cluster. Returns the clusters that could not be reached."""
         body = _encoder.encode(payload)
-        targets = [c for c in self.clusters if include_self or c != self._id]
+        targets = self._targets(include_self=include_self)
         if self._node is None:
             if self._id in targets:
                 self._serve_local(topic, body)
-            return [c for c in targets if c != self._id]
+            return [cluster for cluster in targets if cluster != self._id]
+
         node = self._node
-        outcomes = await asyncio.gather(*(node.send(c, topic, body) for c in targets), return_exceptions=True)
-        return [c for c, r in zip(targets, outcomes, strict=True) if isinstance(r, BaseException)]
+        outcomes = await asyncio.gather(
+            *(node.send(cluster, topic, body) for cluster in targets), return_exceptions=True
+        )
+        return [
+            cluster for cluster, outcome in zip(targets, outcomes, strict=True) if isinstance(outcome, BaseException)
+        ]
 
     async def start(self) -> None:
-        """Binds the mesh node (when configured) and starts answering requests."""
         if self._node is not None or self._settings is None:
             return
-        s = self._settings
-        tls = (s.tls_cert, s.tls_key, s.tls_ca)
+
+        settings = self._settings
         self._node = await MeshNode.bind(
             self._id,
-            s.secret,
-            host=s.host,
-            ports=s.ports,
-            tls_cert=tls[0],
-            tls_key=tls[1],
-            tls_ca=tls[2],
-            max_frame=s.max_frame,
+            settings.secret,
+            host=settings.host,
+            ports=settings.ports,
+            tls_cert=settings.tls_cert,
+            tls_key=settings.tls_key,
+            tls_ca=settings.tls_ca,
+            max_frame=settings.max_frame,
         )
         self._serving = asyncio.create_task(self._serve(self._node), name="luna-cluster-mesh")
         _log.info("cluster %d mesh listening on %s", self._id, self.address)
 
     def set_peers(self, peers: Peers) -> None:
         self._peers = peers
-        self._owners = {shard: p.cluster_id for p in peers.peers for shard in p.shard_ids}
+        self._owners = {shard_id: peer.cluster_id for peer in peers.peers for shard_id in peer.shard_ids}
         if self._node is not None:
-            self._node.set_peers({p.cluster_id: p.address for p in peers.peers})
+            self._node.set_peers({peer.cluster_id: peer.address for peer in peers.peers})
 
     async def close(self) -> None:
         if self._node is not None:
@@ -414,18 +405,17 @@ class ClusterClient:
         self._slots.release()
 
     async def _run(self, source: int, topic: str, body: bytes) -> bytes:
-        fn = self._handlers.get(topic)
-        if fn is None:
-            msg = f"no handler for {topic!r}"
-            raise LookupError(msg)
-        return _encoder.encode(await fn(ClusterMessage(source, topic, body)))
+        handler = self._handlers.get(topic)
+        if handler is None:
+            raise LookupError(f"no handler for {topic!r}")
+        return _encoder.encode(await handler(ClusterMessage(source, topic, body)))
 
     async def _handle(self, message: MeshMessage) -> None:
         try:
             reply = await self._run(message.source, message.topic, message.body)
-        except Exception as e:  # noqa: BLE001 - reported to the requester, never fatal here
+        except Exception as error:  # noqa: BLE001 - reported to the requester, never fatal here
             if message.is_request:
-                await message.fail(str(e) or type(e).__name__)
+                await message.fail(str(error) or type(error).__name__)
             else:
                 _log.exception("cluster message %r from %d failed", message.topic, message.source)
             return
@@ -437,8 +427,8 @@ class ClusterClient:
             raise ClusterRequestError(cluster, "this worker has no mesh; only its own cluster is reachable")
         try:
             return await self._run(self._id, topic, body)
-        except Exception as e:
-            raise ClusterRequestError(cluster, str(e) or type(e).__name__) from e
+        except Exception as error:
+            raise ClusterRequestError(cluster, str(error) or type(error).__name__) from error
 
     def _serve_local(self, topic: str, body: bytes) -> None:
         async def run() -> None:
@@ -454,4 +444,6 @@ class ClusterClient:
 
 def peers_from(entries: Sequence[tuple[int, str, Sequence[int]]], shard_count: int) -> Peers:
     """Builds a peer table by hand, for running clusters without a supervisor."""
-    return Peers(shard_count, [Peer(cid, addr, list(ids)) for cid, addr, ids in entries])
+    return Peers(
+        shard_count, [Peer(cluster_id, address, list(shard_ids)) for cluster_id, address, shard_ids in entries]
+    )

@@ -1,14 +1,7 @@
 """Where scheduled jobs live between being scheduled and being run.
 
-A store is split by shard: every job belongs to one shard, and a process only reads and
-writes the jobs of the shards it owns. That is what lets several clusters share one store
-without locks or atomic commands, and it keeps a write down to one shard's jobs.
-
-:class:`MemoryStore` keeps jobs for the life of the process. :class:`FileStore` writes one
-JSON file per shard and :class:`RedisStore` one Redis key per shard; both survive restarts,
-rolling restarts and resharding, and Redis also works across hosts. Anything else, such as
-a database, implements :class:`JobStore`, or :class:`PartitionedStore` to reuse the
-in-memory index and only say where each shard's jobs are saved.
+A process only reads and writes the jobs of the shards it owns, which is what lets several
+clusters share one store without locks or atomic commands.
 """
 
 from __future__ import annotations
@@ -138,13 +131,13 @@ class MemoryStore(JobStore):
     async def due(
         self, before: float, *, names: Collection[str], exclude: Collection[str], limit: int
     ) -> list[StoredJob]:
-        out: list[StoredJob] = []
+        due_jobs: list[StoredJob] = []
         for job in self._in_order():
-            if job.run_at > before or len(out) >= limit:
+            if job.run_at > before or len(due_jobs) >= limit:
                 break
             if job.name in names and job.id not in exclude:
-                out.append(job)
-        return out
+                due_jobs.append(job)
+        return due_jobs
 
     @override
     async def next_run_at(self, *, names: Collection[str], exclude: Collection[str]) -> float | None:
@@ -165,8 +158,9 @@ class MemoryStore(JobStore):
         job = self._jobs.pop(job_id, None)
         if job is None:
             return None
-        i = bisect.bisect_left(self._order, (job.run_at, job.id))
-        del self._order[i]
+
+        position = bisect.bisect_left(self._order, (job.run_at, job.id))
+        del self._order[position]
         if job.key is not None and self._by_key.get((job.name, job.key)) == job.id:
             del self._by_key[job.name, job.key]
         return job
@@ -231,6 +225,7 @@ class PartitionedStore(MemoryStore):
     async def open(self, shard_ids: Sequence[int], shard_count: int) -> None:
         self._shard_count = shard_count
         await self.prepare(shard_count)
+
         jobs: list[StoredJob] = []
         missing: set[int] = set()
         for shard in shard_ids:
@@ -239,27 +234,35 @@ class PartitionedStore(MemoryStore):
                 missing.add(shard)
             else:
                 jobs.extend(_jobs_decoder.decode(blob))
-        migrated = 0
         if missing:
-            for blob in await self.previous_partitions(shard_count):
-                try:
-                    old = _jobs_decoder.decode(blob)
-                except msgspec.DecodeError as e:
-                    _log.warning("skipping an unreadable list of scheduled jobs: %s", e)
-                    continue
-                for job in old:
-                    shard = shard_for(job.guild_id, shard_count) if job.guild_id is not None else job.shard
-                    if shard in missing:
-                        jobs.append(msgspec.structs.replace(job, shard=shard))
-                        migrated += 1
-        if migrated:
-            _log.info("took %d scheduled jobs over from a previous shard layout", migrated)
+            jobs.extend(await self._previous_jobs(missing))
+
         self._clear()
         for job in jobs:
             self._insert(job)
+
         # Saving every missing shard, even empty, records that it exists in this layout.
         self._dirty.update(missing)
         await self._commit()
+
+    async def _previous_jobs(self, missing: set[int]) -> list[StoredJob]:
+        """Jobs from previous layouts that now belong to one of the ``missing`` shards."""
+        migrated: list[StoredJob] = []
+        for blob in await self.previous_partitions(self._shard_count):
+            try:
+                previous = _jobs_decoder.decode(blob)
+            except msgspec.DecodeError as error:
+                _log.warning("skipping an unreadable list of scheduled jobs: %s", error)
+                continue
+
+            for job in previous:
+                shard = shard_for(job.guild_id, self._shard_count) if job.guild_id is not None else job.shard
+                if shard in missing:
+                    migrated.append(msgspec.structs.replace(job, shard=shard))
+
+        if migrated:
+            _log.info("took %d scheduled jobs over from a previous shard layout", len(migrated))
+        return migrated
 
     @override
     async def close(self) -> None:
@@ -267,10 +270,10 @@ class PartitionedStore(MemoryStore):
 
     @override
     async def put(self, job: StoredJob) -> None:
-        old = self._jobs.get(job.id)
+        replaced = self._jobs.get(job.id)
         self._insert(job)
-        if old is not None:
-            self._dirty.add(old.shard)
+        if replaced is not None:
+            self._dirty.add(replaced.shard)
         self._dirty.add(job.shard)
         await self._commit()
 
@@ -296,11 +299,13 @@ class PartitionedStore(MemoryStore):
             # Cleared before writing, so a change made during the write schedules the next one.
             self._pending = None
             dirty, self._dirty = self._dirty, set()
+
             partitions: dict[int, list[StoredJob]] = {shard: [] for shard in dirty}
             for job in self._jobs.values():
                 if job.shard in partitions:
                     partitions[job.shard].append(job)
             blobs = {shard: _encoder.encode(jobs) for shard, jobs in partitions.items()}
+
             try:
                 await self.write_partitions(self._shard_count, blobs)
             except BaseException:
@@ -350,18 +355,20 @@ class FileStore(PartitionedStore):
     @staticmethod
     def _write_files(directory: Path, blobs: dict[int, bytes]) -> None:
         directory.mkdir(parents=True, exist_ok=True)
-        for shard, data in blobs.items():
+        for shard, blob in blobs.items():
             path = directory / f"{shard}.json"
-            tmp = path.with_suffix(".json.tmp")
-            with tmp.open("wb") as f:
-                _ = f.write(data)
-                f.flush()
-                os.fsync(f.fileno())
+            temporary_path = path.with_suffix(".json.tmp")
+
+            with temporary_path.open("wb") as file:
+                _ = file.write(blob)
+                file.flush()
+                os.fsync(file.fileno())
+
             try:
-                _ = tmp.replace(path)
+                _ = temporary_path.replace(path)
             except OSError:
                 with contextlib.suppress(OSError):
-                    tmp.unlink()
+                    temporary_path.unlink()
                 raise
 
 
@@ -405,6 +412,7 @@ class RedisStore(PartitionedStore):
                 msg = "RedisStore() without a URL needs Bot(redis_url=...)"
                 raise LunaError(msg)
             self._connection = await RedisConnection.connect(self._url, self._prefix)
+
         # Every process of one generation writes the same list, so their writes agree.
         layouts = await self._layouts()
         if layout not in layouts:
@@ -417,12 +425,19 @@ class RedisStore(PartitionedStore):
     @override
     async def write_partitions(self, layout: int, blobs: dict[int, bytes]) -> None:
         redis = self._redis()
-        _ = await asyncio.gather(*(redis.put_bytes(_partition_key(layout, s), blob) for s, blob in blobs.items()))
+        _ = await asyncio.gather(
+            *(redis.put_bytes(_partition_key(layout, shard), blob) for shard, blob in blobs.items())
+        )
 
     @override
     async def previous_partitions(self, layout: int) -> list[bytes]:
         redis = self._redis()
-        keys = [_partition_key(old, s) for old in await self._layouts() if old != layout for s in range(old)]
+        keys = [
+            _partition_key(previous_layout, shard)
+            for previous_layout in await self._layouts()
+            if previous_layout != layout
+            for shard in range(previous_layout)
+        ]
         blobs = await asyncio.gather(*(redis.get_bytes(key) for key in keys))
         return [blob for blob in blobs if blob is not None]
 

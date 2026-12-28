@@ -49,16 +49,16 @@ class Tickets(View[FakeBot]):
 
 
 def click(custom_id: str, *, values: list[str] | None = None, message_id: int | None = None) -> Interaction:
-    msg = message("") if message_id is None else msgspec.structs.replace(message(""), id=message_id)
+    source = message("") if message_id is None else msgspec.structs.replace(message(""), id=message_id)
     return Interaction(
         id=1,
         application_id=1,
         type=Interaction.MESSAGE_COMPONENT,
         token="token",
         data=InteractionData(custom_id=custom_id, component_type=2, values=values or []),
-        channel_id=msg.channel_id,
+        channel_id=source.channel_id,
         user=AUTHOR,
-        message=msg,
+        message=source,
     )
 
 
@@ -124,8 +124,8 @@ def test_message_scoped_views_win_and_foreign_classes_cannot_take_an_id() -> Non
         store.add(here, message_id=99)
         _ = await store.dispatch(FakeBot(), click("Tickets.open", message_id=99))
         _ = await store.dispatch(FakeBot(), click("Tickets.open", message_id=98))
-        assert [c[0] for c in here.calls] == ["open"]
-        assert [c[0] for c in everywhere.calls] == ["open"]
+        assert [call[0] for call in here.calls] == ["open"]
+        assert [call[0] for call in everywhere.calls] == ["open"]
 
         class Impostor(View[FakeBot]):
             @button("Open", custom_id="Tickets.open")
@@ -171,7 +171,7 @@ def test_check_and_errors_go_to_the_view() -> None:
         store.add(view)
         _ = await store.dispatch(FakeBot(), click("Guarded.never"))
         _ = await store.dispatch(FakeBot(), click("Guarded.boom"))
-        assert [str(e) for e in view.errors] == ["author"]
+        assert [str(error) for error in view.errors] == ["author"]
 
     asyncio.run(main())
 

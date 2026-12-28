@@ -1,10 +1,4 @@
 //! Voice connections through songbird's driver.
-//!
-//! The driver owns the voice websocket, UDP, encryption (including DAVE end-to-end
-//! encryption) and Opus encoding. The main gateway half stays with the caller: send a voice
-//! state update (opcode 4) on the guild's shard, wait for the `VOICE_STATE_UPDATE` carrying
-//! this bot's `session_id` and the `VOICE_SERVER_UPDATE` carrying `token` and `endpoint`,
-//! then pass all three to [`VoiceCall::connect`].
 
 mod listen;
 
@@ -53,8 +47,8 @@ impl std::fmt::Debug for VoiceServer {
     }
 }
 
-fn id(value: u64, name: &'static str) -> Result<NonZeroU64, VoiceError> {
-    NonZeroU64::new(value).ok_or(VoiceError::InvalidId(name))
+fn nonzero_id(id: u64, name: &'static str) -> Result<NonZeroU64, VoiceError> {
+    NonZeroU64::new(id).ok_or(VoiceError::InvalidId(name))
 }
 
 /// Audio to play. The format is probed: MP3, AAC in MP4, FLAC, WAV, Vorbis and Opus.
@@ -64,7 +58,6 @@ pub enum Source {
     Bytes(Vec<u8>),
 }
 
-/// How a track stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrackEnd {
     Finished,
@@ -77,7 +70,6 @@ pub enum TrackEnd {
 pub struct VoiceCall {
     driver: Mutex<Driver>,
     listener: Mutex<Option<Arc<Listener>>>,
-    /// Which member each audio stream belongs to, kept from the moment the call exists.
     names: Names,
 }
 
@@ -93,28 +85,34 @@ impl VoiceCall {
         crate::install_crypto_provider();
         let names = Names::default();
         let mut driver = Driver::new(Config::default());
-        // Discord names the streams of everyone already in a channel as the bot joins, before
-        // anyone has had the chance to start listening. A listener that only learnt names from
-        // then on never found out who those members were and dropped all they said.
+
+        // Discord names the streams of everyone already in a channel as the bot joins, before a
+        // listener can exist. One that learnt names only from then on would drop all they say.
         for event in [CoreEvent::SpeakingStateUpdate, CoreEvent::ClientDisconnect] {
             driver.add_global_event(Event::Core(event), names.clone());
         }
+
         Self { driver: Mutex::new(driver), listener: Mutex::new(None), names }
     }
 
     /// Connects, or moves the connection to a new server or channel.
+    ///
+    /// The caller first sends a voice state update (opcode 4) on the guild's shard, then takes
+    /// `session_id` from this bot's `VOICE_STATE_UPDATE` and `token` and `endpoint` from the
+    /// `VOICE_SERVER_UPDATE`.
     pub async fn connect(&self, server: VoiceServer) -> Result<(), VoiceError> {
         let info = ConnectionInfo {
-            channel_id: id(server.channel_id, "channel_id")?.into(),
-            guild_id: id(server.guild_id, "guild_id")?.into(),
-            user_id: id(server.user_id, "user_id")?.into(),
+            channel_id: nonzero_id(server.channel_id, "channel_id")?.into(),
+            guild_id: nonzero_id(server.guild_id, "guild_id")?.into(),
+            user_id: nonzero_id(server.user_id, "user_id")?.into(),
             endpoint: server.endpoint,
             session_id: server.session_id,
             token: server.token,
         };
+
         // Hold the lock only to submit; the handshake itself is awaited unlocked.
         let pending = self.driver.lock().await.connect(info);
-        pending.await.map_err(|e| VoiceError::Connect(e.to_string()))
+        pending.await.map_err(|error| VoiceError::Connect(error.to_string()))
     }
 
     /// Replaces whatever is playing.
@@ -140,6 +138,7 @@ impl VoiceCall {
         for event in [CoreEvent::SpeakingStateUpdate, CoreEvent::ClientDisconnect, CoreEvent::RtpPacket] {
             driver.add_global_event(Event::Core(event), ear.clone());
         }
+
         Arc::clone(listener.insert(Arc::new(created)))
     }
 
@@ -159,7 +158,6 @@ impl VoiceCall {
     }
 }
 
-/// A playing track.
 #[derive(Debug, Clone)]
 pub struct Track {
     handle: TrackHandle,
@@ -171,23 +169,25 @@ struct EndNotifier(watch::Sender<Option<TrackEnd>>);
 #[async_trait]
 impl EventHandler for EndNotifier {
     async fn act(&self, ctx: &EventContext<'_>) -> Option<Event> {
-        if let EventContext::Track(tracks) = ctx {
-            let outcome = match tracks.first().map(|(state, _)| &state.playing) {
-                Some(PlayMode::Errored(_)) => TrackEnd::Failed,
-                Some(PlayMode::Stop) => TrackEnd::Stopped,
-                _ => TrackEnd::Finished,
-            };
-            let _ = self.0.send(Some(outcome));
-        }
+        let EventContext::Track(tracks) = ctx else { return None };
+
+        let outcome = match tracks.first().map(|(state, _)| &state.playing) {
+            Some(PlayMode::Errored(_)) => TrackEnd::Failed,
+            Some(PlayMode::Stop) => TrackEnd::Stopped,
+            _ => TrackEnd::Finished,
+        };
+        let _ = self.0.send(Some(outcome));
         None
     }
 }
 
 impl Track {
     fn watch(handle: TrackHandle) -> Result<Self, VoiceError> {
-        let (tx, ended) = watch::channel(None);
+        let (end_sender, ended) = watch::channel(None);
         for event in [TrackEvent::End, TrackEvent::Error] {
-            handle.add_event(Event::Track(event), EndNotifier(tx.clone())).map_err(|_| VoiceError::TrackGone)?;
+            handle
+                .add_event(Event::Track(event), EndNotifier(end_sender.clone()))
+                .map_err(|_| VoiceError::TrackGone)?;
         }
         Ok(Self { handle, ended })
     }

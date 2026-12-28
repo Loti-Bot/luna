@@ -19,9 +19,8 @@ class RoleEndpoints(Transport):
     __slots__: tuple[str, ...] = ()
 
     async def get_roles(self, guild_id: int) -> list[Role]:
-        return all_in_guild(
-            _roles.decode(await self.raw(Route.of("GET", "/guilds/{guild_id}/roles", guild_id=guild_id))), guild_id
-        )
+        route = Route.of("GET", "/guilds/{guild_id}/roles", guild_id=guild_id)
+        return all_in_guild(_roles.decode(await self.raw(route)), guild_id)
 
     async def get_role(self, guild_id: int, role_id: int) -> Role:
         return in_guild(_role.decode(await self.raw(_role_route("GET", guild_id, role_id))), guild_id)
@@ -31,9 +30,8 @@ class RoleEndpoints(Transport):
         return in_guild(_role.decode(await self.raw(route, json=payload, reason=reason)), guild_id)
 
     async def edit_role(self, guild_id: int, role_id: int, payload: RolePayload, *, reason: str | None = None) -> Role:
-        return in_guild(
-            _role.decode(await self.raw(_role_route("PATCH", guild_id, role_id), json=payload, reason=reason)), guild_id
-        )
+        route = _role_route("PATCH", guild_id, role_id)
+        return in_guild(_role.decode(await self.raw(route, json=payload, reason=reason)), guild_id)
 
     async def edit_role_positions(
         self, guild_id: int, positions: Sequence[RolePositionPayload], *, reason: str | None = None

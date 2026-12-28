@@ -21,7 +21,9 @@ def test_callback_sink_reports_each_kind_with_empty_defaults() -> None:
     sink.gauge("latency", 0.25, {"shard": "0"})
     sink.observe("duration", 1.5)
     sink.event("joined", {"guild": 1}, distinct_id="u1")
-    assert [(m.kind, m.name, m.value, dict(m.labels)) for m in seen] == [
+    assert [
+        (measurement.kind, measurement.name, measurement.value, dict(measurement.labels)) for measurement in seen
+    ] == [
         ("increment", "commands", 1.0, {}),
         ("gauge", "latency", 0.25, {"shard": "0"}),
         ("observe", "duration", 1.5, {}),
@@ -58,7 +60,7 @@ def test_multi_sink_fans_out_and_starts_and_closes_every_sink() -> None:
         await multi.close()
 
     asyncio.run(main())
-    assert [m.kind for m in first] == ["increment", "gauge", "observe", "event"]
+    assert [measurement.kind for measurement in first] == ["increment", "gauge", "observe", "event"]
     assert first == second
     assert lifecycle == ["start", "close"]
 
@@ -136,9 +138,9 @@ def test_prometheus_ignores_events() -> None:
 
 
 def _free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port: int = s.getsockname()[1]  # pyright: ignore[reportAny]
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port: int = probe.getsockname()[1]  # pyright: ignore[reportAny]
         return port
 
 
@@ -220,8 +222,8 @@ class _Batch(msgspec.Struct):
 
 def _batches(sink: RecordingPostHog) -> list[list[tuple[str, str]]]:
     decoded = [msgspec.json.decode(body, type=_Batch) for body in sink.posted]
-    assert all(b.api_key == "key" for b in decoded)
-    return [[(c.event, c.distinct_id) for c in b.batch] for b in decoded]
+    assert all(batch.api_key == "key" for batch in decoded)
+    return [[(capture.event, capture.distinct_id) for capture in batch.batch] for batch in decoded]
 
 
 def test_posthog_needs_https() -> None:
@@ -234,8 +236,8 @@ def test_posthog_sends_only_events_in_batches() -> None:
     sink.increment("ignored")
     sink.gauge("ignored", 1.0)
     sink.observe("ignored", 1.0)
-    for i in range(3):
-        sink.event(f"e{i}", {"n": i}, distinct_id="user" if i == 1 else None)
+    for index in range(3):
+        sink.event(f"e{index}", {"n": index}, distinct_id="user" if index == 1 else None)
 
     asyncio.run(sink.flush())
     assert _batches(sink) == [[("e0", "luna-bot"), ("e1", "user")], [("e2", "luna-bot")]]
@@ -243,8 +245,8 @@ def test_posthog_sends_only_events_in_batches() -> None:
 
 def test_posthog_buffer_drops_the_oldest_events() -> None:
     sink = RecordingPostHog(max_buffer=2)
-    for i in range(3):
-        sink.event(f"e{i}", {})
+    for index in range(3):
+        sink.event(f"e{index}", {})
     asyncio.run(sink.flush())
     assert _batches(sink) == [[("e1", "luna-bot"), ("e2", "luna-bot")]]
 
@@ -278,7 +280,7 @@ def test_posthog_flushes_periodically_and_on_close() -> None:
         await sink.close()
 
     asyncio.run(main())
-    assert [e for batch in _batches(sink) for e, _ in batch] == ["periodic", "final"]
+    assert [event_name for batch in _batches(sink) for event_name, _ in batch] == ["periodic", "final"]
 
 
 @pytest.mark.xfail(

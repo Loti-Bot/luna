@@ -1,10 +1,4 @@
-"""Model factories with fixed, readable defaults.
-
-Every factory method fills in what Discord would send and takes keyword overrides for the fields
-tests usually care about. For anything else, ``msgspec.structs.replace`` the result. Snowflakes
-come from a counter on the :class:`Factory`, so two factories produce the same ids in the same
-order and test failures are reproducible.
-"""
+"""Model factories with fixed, readable defaults."""
 
 from __future__ import annotations
 
@@ -49,13 +43,14 @@ BASIC_PERMISSIONS = Permissions.direct_message()
 type OptionValue = str | int | float | bool
 """A slash option value. The option type is inferred from the Python type."""
 
-# Discord's application command option types for the values a test passes directly.
+# Discord's application command option types.
 _SUB_COMMAND = 1
 _SUB_COMMAND_GROUP = 2
 _STRING = 3
 _INTEGER = 4
 _BOOLEAN = 5
 _NUMBER = 10
+
 _BUTTON = 2
 _CHAT_INPUT = 1
 
@@ -74,17 +69,20 @@ def _option_type(value: OptionValue) -> int:
 
 def _options(values: Mapping[str, OptionValue] | Sequence[InteractionOption]) -> list[InteractionOption]:
     if isinstance(values, Mapping):
-        return [InteractionOption(name=k, type=_option_type(v), value=v) for k, v in values.items()]
+        return [InteractionOption(name=name, type=_option_type(value), value=value) for name, value in values.items()]
     return list(values)
 
 
 def _nest(path: str, leaf: list[InteractionOption]) -> tuple[str, list[InteractionOption]]:
     """Splits ``"tag edit"`` into the top-level name and the subcommand options Discord nests under it."""
-    top, *subs = path.split()
+    top, *subcommands = path.split()
     options = leaf
-    for depth, name in reversed(list(enumerate(subs))):
-        kind = _SUB_COMMAND if depth == len(subs) - 1 else _SUB_COMMAND_GROUP
+    kind = _SUB_COMMAND
+
+    for name in reversed(subcommands):
         options = [InteractionOption(name=name, type=kind, options=options)]
+        kind = _SUB_COMMAND_GROUP
+
     return top, options
 
 
@@ -93,7 +91,8 @@ class Factory:
 
     The defaults describe one guild with one text channel, an ``author`` who is not an owner, an
     ``owner`` listed in the application, and the bot user. Pass ``dm=True`` to the message and
-    interaction factories for a direct message instead.
+    interaction factories for a direct message instead, and ``msgspec.structs.replace`` the result
+    for fields without a keyword. Ids come from a counter, so every factory produces the same ones.
     """
 
     __slots__: tuple[str, ...] = ("_ids", "author", "bot_user", "channel_id", "guild_id", "owner")
@@ -184,6 +183,7 @@ class Factory:
         guild_id = None if dm else self.guild_id
         if member is None and guild_id is not None:
             member = Member(roles=[])
+
         return MessageCreate(
             id=id or self.snowflake(),
             channel_id=channel_id or self.channel_id,

@@ -73,8 +73,6 @@ class Role(Model, kw_only=True):
 
 
 class RolePayload(Payload, kw_only=True):
-    """Body of Create Guild Role and Modify Guild Role. Every field is optional."""
-
     name: str | UnsetType = UNSET
     permissions: str | UnsetType = UNSET
     """Bitfield as a decimal string, e.g. ``str(int(Permissions.SEND_MESSAGES | Permissions.VIEW_CHANNEL))``."""

@@ -1,4 +1,4 @@
-"""Fakes shared by Luna's own tests. The reusable parts live in :mod:`luna.testing`."""
+"""Fakes shared by Luna's own tests; the reusable parts live in :mod:`luna.testing`."""
 
 from __future__ import annotations
 

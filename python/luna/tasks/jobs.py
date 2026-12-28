@@ -1,22 +1,4 @@
-"""Job types: what a scheduled job does, and the handles ``schedule`` returns.
-
-A job type wraps one async function. Its first parameter's annotation is the payload type,
-so a job is scheduled with a typed value and its handler receives that same type back,
-decoded and validated, even after a restart::
-
-    class Reminder(msgspec.Struct):
-        channel_id: int
-        user_id: int
-        text: str
-
-    @bot.scheduler.job(retries=3)
-    async def remind(reminder: Reminder) -> None: ...
-
-    await remind.schedule(Reminder(...), after=timedelta(minutes=10))
-
-A handler that also wants the run's details (id, key, attempt, how late it is) takes a
-second parameter, ``job: Job[Reminder]``. A handler with no parameters has no payload.
-"""
+"""Job types: what a scheduled job does, and the handles ``schedule`` returns."""
 
 from __future__ import annotations
 
@@ -246,7 +228,7 @@ class JobType[P](JobTypeBase):
         return self._job(scheduler, found[0]) if found else None
 
     async def cancel(self, key: str) -> bool:
-        """Cancels the pending job with ``key``. False if there is none."""
+        """False if no job with ``key`` is pending."""
         job = await self.get(key)
         return job is not None and await job.cancel()
 
@@ -267,8 +249,9 @@ class JobType[P](JobTypeBase):
     async def run_stored(self, scheduler: Scheduler, stored: StoredJob) -> None:
         try:
             job = self._job(scheduler, stored)
-        except (msgspec.ValidationError, msgspec.DecodeError) as e:
-            raise PayloadError(str(e)) from e
+        except (msgspec.ValidationError, msgspec.DecodeError) as error:
+            raise PayloadError(str(error)) from error
+
         await self._call(job)
 
     @override
@@ -320,21 +303,28 @@ class _Signature:
         if not isinstance(fn, types.FunctionType):
             msg = f"jobs must be plain async functions, got {type(fn).__name__}"
             raise TypeError(msg)
-        params = [p for p in parameters(fn) if p.kind == "positional" and not p.has_default]
+
+        required = [
+            parameter for parameter in parameters(fn) if parameter.kind == "positional" and not parameter.has_default
+        ]
         if method:
-            params = params[1:]
-        if len(params) > 2:  # noqa: PLR2004 - the payload and the job
-            msg = f"job {fn.__name__} takes at most a payload and the job, got {len(params)} parameters"
+            required = required[1:]
+        if len(required) > 2:  # noqa: PLR2004 - the payload and the job
+            msg = f"job {fn.__name__} takes at most a payload and the job, got {len(required)} parameters"
             raise TypeError(msg)
-        self.takes_data = len(params) >= 1
-        self.takes_job = len(params) == 2  # noqa: PLR2004
-        unannotated = not self.takes_data or params[0].name not in fn.__annotations__
-        # A payload with no annotation decodes to plain JSON values.
-        annotation = object if unannotated else params[0].annotation
-        self.decoder = msgspec.json.Decoder(annotation) if self.takes_data else None
+
+        self.takes_data = len(required) >= 1
+        self.takes_job = len(required) == 2  # noqa: PLR2004
+        self.decoder = None
+        if self.takes_data:
+            payload = required[0]
+            # A payload with no annotation decodes to plain JSON values.
+            annotation = payload.annotation if payload.name in fn.__annotations__ else object
+            self.decoder = msgspec.json.Decoder(annotation)
 
     def invoker[P](self, fn: Callable[..., Awaitable[None]], *bound: object) -> Callable[[Job[P]], Awaitable[None]]:
-        takes_data, takes_job = self.takes_data, self.takes_job
+        takes_data = self.takes_data
+        takes_job = self.takes_job
 
         async def call(job: Job[P]) -> None:
             if takes_job:
@@ -355,11 +345,11 @@ def make_job_type(
     backoff: timedelta,
     max_lateness: timedelta | None,
 ) -> JobType[object]:
-    sig = _Signature(fn, method=False)
+    signature = _Signature(fn, method=False)
     return JobType(
         name or getattr(fn, "__name__", "job"),
-        sig.invoker(fn),
-        sig.decoder,
+        signature.invoker(fn),
+        signature.decoder,
         retries=retries,
         backoff=backoff,
         max_lateness=max_lateness,
@@ -407,19 +397,20 @@ class CogJob[S, P]:
 
     def bind(self, instance: S) -> JobType[P]:
         bound = self._bound.get(instance)
-        if bound is None:
-            cog_name: object = getattr(instance, "qualified_name", type(instance).__name__)
-            name = self.name or f"{cog_name}.{getattr(self.callback, '__name__', 'job')}"
-            decoder: msgspec.json.Decoder[P] | None = self._signature.decoder  # pyright: ignore[reportAssignmentType] - built from P's annotation
-            bound = JobType(
-                name,
-                self._signature.invoker(self.callback, instance),
-                decoder,
-                retries=self.retries,
-                backoff=self.backoff,
-                max_lateness=self.max_lateness,
-            )
-            self._bound[instance] = bound
+        if bound is not None:
+            return bound
+
+        cog_name: object = getattr(instance, "qualified_name", type(instance).__name__)
+        decoder: msgspec.json.Decoder[P] | None = self._signature.decoder  # pyright: ignore[reportAssignmentType] - built from P's annotation
+        bound = JobType(
+            self.name or f"{cog_name}.{getattr(self.callback, '__name__', 'job')}",
+            self._signature.invoker(self.callback, instance),
+            decoder,
+            retries=self.retries,
+            backoff=self.backoff,
+            max_lateness=self.max_lateness,
+        )
+        self._bound[instance] = bound
         return bound
 
 

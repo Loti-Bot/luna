@@ -1,6 +1,5 @@
 # pyright: reportImportCycles=false
-# Model methods return and build higher-level resources (User.send returns a Message);
-# those imports are type-only or deferred into the method, so nothing cycles at runtime.
+# Model methods return higher-level resources; those imports are type-only or deferred, so nothing cycles at runtime.
 from __future__ import annotations
 
 from collections.abc import Sequence
@@ -124,7 +123,7 @@ class PartialChannel(Model, kw_only=True):
 
     async def delete_messages(self, messages: Sequence[Snowflake], *, reason: str | None = None) -> None:
         """Deletes 2 to 100 messages at once. Discord rejects messages older than two weeks."""
-        await client().bulk_delete_messages(self.id, [snowflake_id(m) for m in messages], reason=reason)
+        await client().bulk_delete_messages(self.id, [snowflake_id(message) for message in messages], reason=reason)
 
     async def fetch_pins(self, *, before: datetime | None = None, limit: int | None = None) -> PinList:
         return await client().get_pins(self.id, before=before, limit=limit)
@@ -260,8 +259,6 @@ class ThreadMember(Model, kw_only=True):
 
 
 class Channel(PartialChannel, kw_only=True):
-    """A full channel object, as returned by the channel endpoints."""
-
     position: int | None = None
     permission_overwrites: list[PermissionOverwrite] = msgspec.field(default_factory=list[PermissionOverwrite])
     topic: str | None = None
@@ -295,8 +292,6 @@ class Channel(PartialChannel, kw_only=True):
 
 
 class ChannelCreatePayload(Payload, kw_only=True):
-    """Body of Create Guild Channel."""
-
     name: str
     type: int | UnsetType = UNSET
     topic: str | UnsetType | None = UNSET
@@ -319,7 +314,7 @@ class ChannelCreatePayload(Payload, kw_only=True):
 
 
 class ChannelEditPayload(Payload, kw_only=True):
-    """Body of Modify Channel for a guild channel or a group DM (``name`` and ``icon`` only)."""
+    """Group DMs only accept ``name`` and ``icon``."""
 
     name: str | UnsetType = UNSET
     icon: str | UnsetType = UNSET
@@ -344,7 +339,7 @@ class ChannelEditPayload(Payload, kw_only=True):
 
 
 class ChannelPositionPayload(Payload, kw_only=True):
-    """One entry of Modify Guild Channel Positions. At most one entry may change ``parent_id``."""
+    """At most one entry per request may change ``parent_id``."""
 
     id: int
     position: int | UnsetType | None = UNSET

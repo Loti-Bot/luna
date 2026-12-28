@@ -37,21 +37,21 @@ class MemberEndpoints(Transport):
     async def list_members(self, guild_id: int, *, limit: int | None = None, after: int | None = None) -> list[Member]:
         """Needs the ``GUILD_MEMBERS`` intent. Page by passing the highest user id seen as ``after``."""
         route = Route.of("GET", "/guilds/{guild_id}/members", guild_id=guild_id)
-        return all_in_guild(
-            _members.decode(await self.raw(route, query=query_string(limit=limit, after=after))), guild_id
-        )
+        members = _members.decode(await self.raw(route, query=query_string(limit=limit, after=after)))
+        return all_in_guild(members, guild_id)
 
     async def search_members(self, guild_id: int, query: str, *, limit: int | None = None) -> list[Member]:
         """Members whose username or nickname starts with ``query``."""
         route = Route.of("GET", "/guilds/{guild_id}/members/search", guild_id=guild_id)
-        return all_in_guild(
-            _members.decode(await self.raw(route, query=query_string(query=query, limit=limit))), guild_id
-        )
+        members = _members.decode(await self.raw(route, query=query_string(query=query, limit=limit)))
+        return all_in_guild(members, guild_id)
 
     async def add_member(self, guild_id: int, user_id: int, payload: MemberAddPayload) -> Member | None:
         """Joins a user who authorised the app with ``guilds.join``. ``None`` if already a member."""
         response = await self.request(_member_route("PUT", guild_id, user_id), json=payload)
-        return in_guild(_member.decode(response.body), guild_id) if response.status == _CREATED else None
+        if response.status != _CREATED:
+            return None
+        return in_guild(_member.decode(response.body), guild_id)
 
     async def edit_member(
         self, guild_id: int, user_id: int, payload: MemberEditPayload, *, reason: str | None = None

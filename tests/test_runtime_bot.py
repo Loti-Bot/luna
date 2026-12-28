@@ -1,9 +1,4 @@
-"""Bot behaviour that needs no gateway: login, command sync, message and interaction routing,
-extensions, snapshots and stats. Runs against the loopback fake Discord.
-
-test_runtime.py covers the watchdog, global checks and the gateway message filter; this file
-does not repeat those.
-"""
+"""Bot behaviour that needs no gateway, run against the loopback fake Discord."""
 
 from __future__ import annotations
 
@@ -123,7 +118,6 @@ def test_sync_uploads_only_scopes_that_changed() -> None:
 
     def commands(method: str, path: str) -> Reply:
         if method == "GET":
-            # The list is fetched with its localizations; the query does not change which list it is.
             return 200, {}, remote.get(path.partition("?")[0], b"[]")
         return 200, {}, b"[]"
 
@@ -139,7 +133,6 @@ def test_sync_uploads_only_scopes_that_changed() -> None:
             start = len(fake.requests)
             await bot.sync_commands()
             first = paths(fake)[start:]
-            # Discord now has what was uploaded.
             remote[f"/api/v10/applications/{APP_ID}/commands"] = fake.bodies[-1]
             start = len(fake.requests)
             await bot.sync_commands()
@@ -208,9 +201,9 @@ def test_mention_prefix_follows_the_cached_bot_user() -> None:
 def test_prefix_resolvers_run_per_message() -> None:
     ran: list[str] = []
 
-    async def per_channel(bot: Bot, msg: MessageCreate) -> list[str]:
+    async def per_channel(bot: Bot, incoming: MessageCreate) -> list[str]:
         del bot
-        return ["?"] if msg.channel_id == CHANNEL else ["!"]
+        return ["?"] if incoming.channel_id == CHANNEL else ["!"]
 
     bot = Bot("token", prefix=per_channel, mention_prefix=False)
 
@@ -257,7 +250,7 @@ def test_commands_are_metered_when_a_sink_is_set() -> None:
         del ctx
 
     asyncio.run(bot.process_message(message("!hello")))
-    assert [(m.kind, m.name) for m in seen] == [
+    assert [(measurement.kind, measurement.name) for measurement in seen] == [
         ("increment", "luna_command_invocations_total"),
         ("observe", "luna_command_duration_seconds"),
         ("event", "command_used"),
@@ -300,7 +293,7 @@ def test_autocomplete_answers_with_at_most_25_choices_and_survives_a_broken_comp
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     async def main() -> list[_Response]:
-        async with FakeDiscord(discord(lambda _m, _p: (204, {}, b""))) as fake:
+        async with FakeDiscord(discord(lambda _method, _path: (204, {}, b""))) as fake:
             bot = make_bot(fake)
 
             @bot.slash_command(description="Pick")
@@ -312,13 +305,13 @@ def test_autocomplete_answers_with_at_most_25_choices_and_survives_a_broken_comp
                 del ctx
                 if current == "fail":
                     raise RuntimeError("completer broke")
-                return [Choice(current * 101, str(i)) for i in range(30)]
+                return [Choice(current * 101, str(index)) for index in range(30)]
 
             with caplog.at_level(logging.ERROR, logger="luna"):
                 await bot.process_interaction(autocomplete("a"))
                 await bot.process_interaction(autocomplete("fail"))
             assert all(path.startswith("/api/v10/interactions/5/tok/callback") for _, path, _ in fake.requests)
-            return [msgspec.json.decode(b, type=_Response) for b in fake.bodies]
+            return [msgspec.json.decode(body, type=_Response) for body in fake.bodies]
 
     full, empty = asyncio.run(main())
     assert full.type == 8
@@ -446,9 +439,11 @@ def test_collect_stats_reports_deltas_not_totals() -> None:
             bot.collect_stats()
 
     asyncio.run(main())
-    requests = [m.value for m in seen if m.name == "luna_rest_requests_total"]
+    requests = [measurement.value for measurement in seen if measurement.name == "luna_rest_requests_total"]
     assert requests == [2.0, 0.0]
-    assert {dict(m.labels)["resource"] for m in seen if m.name == "luna_cache_entries"} >= {"guilds", "users"}
+    assert {
+        dict(measurement.labels)["resource"] for measurement in seen if measurement.name == "luna_cache_entries"
+    } >= {"guilds", "users"}
 
 
 def test_supervisor_commands_are_unknown_by_default() -> None:
@@ -465,7 +460,7 @@ def test_shard_ranges_are_compact_in_logs() -> None:
 @pytest.mark.xfail(strict=True, reason="bug: autocomplete cuts choice names to 100 characters but not string values")
 def test_autocomplete_values_respect_discords_length_limit() -> None:
     async def main() -> _Response:
-        async with FakeDiscord(discord(lambda _m, _p: (204, {}, b""))) as fake:
+        async with FakeDiscord(discord(lambda _method, _path: (204, {}, b""))) as fake:
             bot = make_bot(fake)
 
             @bot.slash_command(description="Pick")

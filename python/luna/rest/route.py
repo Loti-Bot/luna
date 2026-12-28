@@ -21,7 +21,7 @@ class Route:
 
     @classmethod
     def of(cls, method: str, template: str, **params: Param) -> Route:
-        return cls(method, template, tuple((k, str(v)) for k, v in params.items()))
+        return cls(method, template, tuple((name, str(value)) for name, value in params.items()))
 
 
 @dataclass(frozen=True, slots=True)

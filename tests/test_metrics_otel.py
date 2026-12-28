@@ -14,14 +14,17 @@ from luna.metrics.otel import OpenTelemetrySink
 
 def _points(data: MetricsData | None) -> dict[str, list[tuple[dict[str, object], object]]]:
     assert data is not None
-    out: dict[str, list[tuple[dict[str, object], object]]] = {}
-    for resource in data.resource_metrics:
-        for scope in resource.scope_metrics:
-            for metric in scope.metrics:
-                for point in metric.data.data_points:
-                    value: object = getattr(point, "value", None) or getattr(point, "sum", None)
-                    out.setdefault(metric.name, []).append((dict(point.attributes or {}), value))
-    return out
+    metrics = [
+        metric for resource in data.resource_metrics for scope in resource.scope_metrics for metric in scope.metrics
+    ]
+    points: dict[str, list[tuple[dict[str, object], object]]] = {}
+
+    for metric in metrics:
+        for point in metric.data.data_points:
+            value: object = getattr(point, "value", None) or getattr(point, "sum", None)
+            points.setdefault(metric.name, []).append((dict(point.attributes or {}), value))
+
+    return points
 
 
 def test_otel_sink_records_metrics_and_events() -> None:

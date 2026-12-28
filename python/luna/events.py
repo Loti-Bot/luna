@@ -1,9 +1,4 @@
-"""Typed gateway events.
-
-Listeners subscribe by class, not by string: ``@bot.listen(MessageCreate)``. Only events
-with at least one listener are forwarded from the Rust core, so unused event types cost
-nothing beyond the cache update.
-"""
+"""Typed gateway events. The Rust core only forwards those with a listener: ``@bot.listen(MessageCreate)``."""
 
 from __future__ import annotations
 
@@ -259,8 +254,8 @@ class VoiceStateUpdate(Model, kw_only=True):
 
 
 class VoiceServerUpdate(Model, kw_only=True):
-    """The voice server for a connection this bot requested. endpoint is None while
-    Discord allocates a server; another update follows. token is a credential."""
+    """The voice server for a connection this bot requested. ``endpoint`` is ``None`` while
+    Discord allocates a server; another update follows. ``token`` is a credential."""
 
     __event_name__: ClassVar[str] = "VOICE_SERVER_UPDATE"
     shard_id: int = -1
@@ -338,8 +333,6 @@ class AnyListener(Protocol):
 
 
 class Listener[E: Event]:
-    """A callback bound to one event type."""
-
     __slots__: tuple[str, ...] = ("callback", "event_type")
 
     event_type: type[E]

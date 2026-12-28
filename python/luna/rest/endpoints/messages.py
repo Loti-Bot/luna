@@ -70,7 +70,7 @@ class MessageSearchQuery:
             sort_order=self.sort_order,
             include_nsfw=self.include_nsfw,
         )
-        lists: tuple[tuple[str, Sequence[int | str]], ...] = (
+        list_filters: tuple[tuple[str, Sequence[int | str]], ...] = (
             ("channel_id", self.channel_id),
             ("author_type", self.author_type),
             ("author_id", self.author_id),
@@ -86,7 +86,7 @@ class MessageSearchQuery:
             ("attachment_extension", self.attachment_extension),
         )
         # A repeated key means "any of these values".
-        pairs.extend((name, str(value)) for name, values in lists for value in values)
+        pairs.extend((name, str(value)) for name, values in list_filters for value in values)
         return pairs
 
 
@@ -165,7 +165,7 @@ class MessageEndpoints(Transport):
             "/channels/{channel_id}/messages/{message_id}/reactions/{emoji}/@me",
             channel_id=channel_id,
             message_id=message_id,
-            emoji=_emoji(emoji),
+            emoji=_format_emoji(emoji),
         )
         _ = await self.raw(route)
 
@@ -175,7 +175,7 @@ class MessageEndpoints(Transport):
             "/channels/{channel_id}/messages/{message_id}/reactions/{emoji}/@me",
             channel_id=channel_id,
             message_id=message_id,
-            emoji=_emoji(emoji),
+            emoji=_format_emoji(emoji),
         )
         _ = await self.raw(route)
 
@@ -185,7 +185,7 @@ class MessageEndpoints(Transport):
             "/channels/{channel_id}/messages/{message_id}/reactions/{emoji}/{user_id}",
             channel_id=channel_id,
             message_id=message_id,
-            emoji=_emoji(emoji),
+            emoji=_format_emoji(emoji),
             user_id=user_id,
         )
         _ = await self.raw(route)
@@ -264,7 +264,7 @@ class MessageEndpoints(Transport):
         return _search.decode(response.body)
 
 
-def _emoji(emoji: Emoji) -> str:
+def _format_emoji(emoji: Emoji) -> str:
     if isinstance(emoji, str):
         return emoji
     if emoji.id is None:
@@ -287,7 +287,7 @@ def _emoji_reactions_route(method: str, channel_id: int, message_id: int, emoji:
         "/channels/{channel_id}/messages/{message_id}/reactions/{emoji}",
         channel_id=channel_id,
         message_id=message_id,
-        emoji=_emoji(emoji),
+        emoji=_format_emoji(emoji),
     )
 
 

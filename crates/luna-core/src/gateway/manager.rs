@@ -16,9 +16,6 @@ use super::inflate::Compression;
 use super::shard::{self, SessionState, ShardCommand, ShardConfig, ShardContext, ShardEvent, ShardInfo, ShardStatus};
 use crate::cache::Cache;
 
-/// How long shutdown waits for shards to close cleanly before aborting them.
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
-
 #[derive(Clone)]
 pub struct ManagerConfig {
     pub token: Arc<str>,
@@ -93,7 +90,8 @@ impl ShardManager {
         if let Some(&id) = config.shard_ids.iter().find(|id| **id >= config.shard_count) {
             return Err(ManagerError::ShardOutOfRange { id, count: config.shard_count });
         }
-        let (tx, rx) = mpsc::channel(config.event_buffer.max(16));
+
+        let (sender, receiver) = mpsc::channel(config.event_buffer.max(16));
         Ok(Arc::new(Self {
             config,
             gate,
@@ -101,8 +99,8 @@ impl ShardManager {
             filter: Arc::new(EventFilter::default()),
             counts: Arc::new(EventCounts::default()),
             shards: Mutex::new(HashMap::new()),
-            sender: Mutex::new(Some(tx)),
-            receiver: AsyncMutex::new(rx),
+            sender: Mutex::new(Some(sender)),
+            receiver: AsyncMutex::new(receiver),
         }))
     }
 
@@ -114,65 +112,72 @@ impl ShardManager {
     /// Spawns every shard. Shards with a matching entry in `sessions` resume instead of
     /// identifying, which is how a restarted process takes over without a new session.
     pub fn start(&self, sessions: Vec<SessionState>) -> Result<(), ManagerError> {
-        let mut by_shard: HashMap<u32, SessionState> = HashMap::new();
-        for s in sessions {
-            if s.shard_count != self.config.shard_count {
+        let mut sessions_by_shard: HashMap<u32, SessionState> = HashMap::new();
+        for session in sessions {
+            if session.shard_count != self.config.shard_count {
                 return Err(ManagerError::SessionMismatch {
-                    shard_id: s.shard_id,
-                    count: s.shard_count,
+                    shard_id: session.shard_id,
+                    count: session.shard_count,
                     expected: self.config.shard_count,
                 });
             }
-            by_shard.insert(s.shard_id, s);
+            sessions_by_shard.insert(session.shard_id, session);
         }
-        let Some(tx) = self.sender.lock().clone() else { return Err(ManagerError::AlreadyStarted) };
+
+        let Some(events) = self.sender.lock().clone() else { return Err(ManagerError::AlreadyStarted) };
         let mut shards = self.shards.lock();
         if !shards.is_empty() {
             return Err(ManagerError::AlreadyStarted);
         }
-        let mut ids = self.config.shard_ids.clone();
-        ids.sort_unstable();
-        ids.dedup();
-        for id in ids {
-            let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-            let info = Arc::new(ShardInfo::default());
-            let cfg = ShardConfig {
-                token: Arc::clone(&self.config.token),
-                intents: self.config.intents,
-                shard_id: id,
-                shard_count: self.config.shard_count,
-                gateway_url: Arc::clone(&self.config.gateway_url),
-                large_threshold: self.config.large_threshold,
-                presence: self.config.presence.clone(),
-                compression: self.config.compression,
-                max_message_size: self.config.max_message_size,
-            };
-            let ctx = ShardContext {
-                events: tx.clone(),
-                commands: cmd_rx,
-                cache: self.cache.clone(),
-                filter: Arc::clone(&self.filter),
-                counts: Arc::clone(&self.counts),
-                info: Arc::clone(&info),
-                gate: Arc::clone(&self.gate),
-            };
-            let task = tokio::spawn(shard::run(cfg, by_shard.remove(&id), ctx));
-            shards.insert(id, Handle { commands: cmd_tx, info, task });
+
+        let mut shard_ids = self.config.shard_ids.clone();
+        shard_ids.sort_unstable();
+        shard_ids.dedup();
+        for shard_id in shard_ids {
+            let handle = self.spawn_shard(shard_id, sessions_by_shard.remove(&shard_id), events.clone());
+            shards.insert(shard_id, handle);
         }
         drop(shards);
+
         // Only shards hold senders now, so the stream ends once every shard has stopped.
         self.sender.lock().take();
         Ok(())
     }
 
+    fn spawn_shard(&self, shard_id: u32, session: Option<SessionState>, events: mpsc::Sender<ShardEvent>) -> Handle {
+        let (commands, command_receiver) = mpsc::unbounded_channel();
+        let info = Arc::new(ShardInfo::default());
+        let config = ShardConfig {
+            token: Arc::clone(&self.config.token),
+            intents: self.config.intents,
+            shard_id,
+            shard_count: self.config.shard_count,
+            gateway_url: Arc::clone(&self.config.gateway_url),
+            large_threshold: self.config.large_threshold,
+            presence: self.config.presence.clone(),
+            compression: self.config.compression,
+            max_message_size: self.config.max_message_size,
+        };
+        let context = ShardContext {
+            events,
+            commands: command_receiver,
+            cache: self.cache.clone(),
+            filter: Arc::clone(&self.filter),
+            counts: Arc::clone(&self.counts),
+            info: Arc::clone(&info),
+            gate: Arc::clone(&self.gate),
+        };
+        let task = tokio::spawn(shard::run(config, session, context));
+
+        Handle { commands, info, task }
+    }
+
     /// Waits for at least one event and returns up to `max`. Empty means every shard stopped.
     pub async fn recv_batch(&self, max: usize) -> Vec<ShardEvent> {
-        let mut rx = self.receiver.lock().await;
-        let mut out = Vec::with_capacity(max.min(256));
-        if rx.recv_many(&mut out, max.max(1)).await == 0 {
-            return Vec::new();
-        }
-        out
+        let mut events = Vec::with_capacity(max.min(256));
+        self.receiver.lock().await.recv_many(&mut events, max.max(1)).await;
+
+        events
     }
 
     pub fn send(&self, shard_id: u32, payload: String) -> Result<(), ManagerError> {
@@ -189,17 +194,18 @@ impl ShardManager {
     #[must_use]
     pub fn summaries(&self) -> Vec<ShardSummary> {
         let shards = self.shards.lock();
-        let mut out: Vec<ShardSummary> = shards
+        let mut summaries: Vec<ShardSummary> = shards
             .iter()
-            .map(|(id, h)| ShardSummary {
-                shard_id: *id,
-                status: h.info.status(),
-                latency: h.info.latency(),
-                session: h.info.session(),
+            .map(|(shard_id, handle)| ShardSummary {
+                shard_id: *shard_id,
+                status: handle.info.status(),
+                latency: handle.info.latency(),
+                session: handle.info.session(),
             })
             .collect();
-        out.sort_unstable_by_key(|s| s.shard_id);
-        out
+        summaries.sort_unstable_by_key(|summary| summary.shard_id);
+
+        summaries
     }
 
     /// Stops every shard without ending its session and returns the resumable states.
@@ -212,15 +218,17 @@ impl ShardManager {
             let shards = self.shards.lock();
             shards
                 .values()
-                .filter_map(|h| {
-                    let (tx, rx) = oneshot::channel();
-                    h.commands.send(ShardCommand::Freeze(tx)).ok().map(|()| rx)
+                .filter_map(|handle| {
+                    let (reply, frozen) = oneshot::channel();
+                    handle.commands.send(ShardCommand::Freeze(reply)).ok().map(|()| frozen)
                 })
                 .collect()
         };
+
         let mut sessions: Vec<SessionState> =
-            join_all(replies).await.into_iter().filter_map(|r| r.ok().flatten()).collect();
-        sessions.sort_unstable_by_key(|s| s.shard_id);
+            join_all(replies).await.into_iter().filter_map(|reply| reply.ok().flatten()).collect();
+        sessions.sort_unstable_by_key(|session| session.shard_id);
+
         sessions
     }
 
@@ -230,15 +238,16 @@ impl ShardManager {
             let mut shards = self.shards.lock();
             shards
                 .drain()
-                .map(|(_, h)| {
-                    let (tx, rx) = oneshot::channel();
-                    let _ = h.commands.send(ShardCommand::Shutdown(tx));
-                    (rx, h.task)
+                .map(|(_, handle)| {
+                    let (reply, closed) = oneshot::channel();
+                    let _ = handle.commands.send(ShardCommand::Shutdown(reply));
+                    (closed, handle.task)
                 })
                 .unzip()
         };
+
         // One deadline for all shards; waiting on each in turn made shutdown take 5s per stuck shard.
-        let _ = tokio::time::timeout(SHUTDOWN_GRACE, join_all(replies)).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), join_all(replies)).await;
         for task in &tasks {
             task.abort();
         }

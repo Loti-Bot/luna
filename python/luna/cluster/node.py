@@ -1,21 +1,6 @@
 """``luna-node``: runs a supervisor's clusters on another server.
 
-    LUNA_CLUSTER_SECRET=... luna-node --connect supervisor.internal:7400 --capacity 8 \\
-        --mesh-ports 7500-7599 -- python bot.py
-
-The node dials the supervisor, authenticates with the shared secret, and starts workers when
-told to, relaying their protocol over its link. Workers listen for mesh traffic on this host
-(``--mesh-host``, ``--mesh-ports``) and are reached at ``--advertise``, by default the address
-this host uses to reach the supervisor.
-
-If the supervisor goes away, the node closes its workers the way a local supervisor's exit
-would (sessions are kept and, with Redis, saved for whoever runs those shards next), then keeps
-reconnecting. Workers still running ``close_grace`` seconds later are killed. The supervisor
-moves a lost node's clusters elsewhere after its ``node_grace``, so keep ``close_grace`` below
-it: that is what stops a cut-off node and its replacement from running the same shards.
-
-The node only ever runs its own ``command``; the supervisor chooses which shards, never what
-code. Variables the supervisor sends are limited to ``LUNA_*`` names.
+It only ever runs its own ``command``: the supervisor chooses which shards, never what code.
 """
 
 from __future__ import annotations
@@ -62,8 +47,6 @@ __all__ = ("NodeAgent", "main")
 
 _log = logging.getLogger("luna.cluster.node")
 _LINK_TIMEOUT = 20.0
-# The node owns these; a supervisor cannot point a worker's mesh elsewhere.
-_RESERVED = ("LUNA_MESH_",)
 
 
 class RefusedError(ConnectionError):
@@ -92,14 +75,14 @@ class NodeAgent:
     handoff_dir: Path = field(default_factory=lambda: Path(tempfile.mkdtemp(prefix="luna-node-handoff-")))
     env: Mapping[str, str] = field(default_factory=lambda: dict(os.environ))
     close_grace: float = 10.0
-    """Seconds workers get to close after losing the supervisor before they are killed."""
+    """Seconds workers get to close after losing the supervisor before they are killed. Keep it
+    below the supervisor's ``node_grace``, or a cut-off node and its replacement run the same shards."""
     workers: dict[str, _Worker] = field(default_factory=dict[str, _Worker])
     _stopping: bool = False
 
     def __post_init__(self) -> None:
         if len(self.secret) < MIN_SECRET:
-            msg = f"the cluster secret must be at least {MIN_SECRET} bytes"
-            raise ValueError(msg)
+            raise ValueError(f"the cluster secret must be at least {MIN_SECRET} bytes")
         self.handoff_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
 
     async def run(self) -> None:
@@ -110,19 +93,20 @@ class NodeAgent:
                 link = await open_link(
                     self.host, self.port, self.secret, ssl=self.ssl, server_hostname=self.server_hostname or self.host
                 )
-            except (OSError, LinkError, TimeoutError) as e:
+            except (OSError, LinkError, TimeoutError) as error:
                 _log.warning(
-                    "cannot reach the supervisor at %s:%d: %s; retrying in %.0fs", self.host, self.port, e, delay
+                    "cannot reach the supervisor at %s:%d: %s; retrying in %.0fs", self.host, self.port, error, delay
                 )
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, 30.0)
                 continue
+
             delay = 1.0
             _log.info("connected to the supervisor at %s:%d as %s", self.host, self.port, self.name)
             try:
                 await self.serve(link)
-            except RefusedError as e:
-                _log.error("the supervisor refused this node: %s", e)
+            except RefusedError as error:
+                _log.error("the supervisor refused this node: %s", error)
                 await asyncio.sleep(30)
             finally:
                 await link.close()
@@ -140,8 +124,8 @@ class NodeAgent:
             except TimeoutError:
                 _log.error("the supervisor stopped answering")
                 return
-            except LinkError as e:
-                _log.error("supervisor link: %s", e)
+            except LinkError as error:
+                _log.error("supervisor link: %s", error)
                 return
             if order is None:
                 _log.warning("the supervisor closed the link")
@@ -158,12 +142,16 @@ class NodeAgent:
             case ToWorker(key=key, line=line):
                 self._to_worker(key, bytes(line))
             case Kill(key=key):
-                worker = self.workers.get(key)
-                if worker is not None:
-                    with contextlib.suppress(ProcessLookupError):
-                        worker.process.kill()
+                self._kill(key)
             case Refused(reason=reason):
                 raise RefusedError(reason)
+
+    def _kill(self, key: str) -> None:
+        worker = self.workers.get(key)
+        if worker is None:
+            return
+        with contextlib.suppress(ProcessLookupError):
+            worker.process.kill()
 
     def _mesh(self, link: Link[SupervisorOrder, NodeMessage]) -> MeshSettings:
         base = self.mesh or MeshSettings(secret=b"", host="0.0.0.0")  # noqa: S104 - peers on other hosts dial in
@@ -173,12 +161,18 @@ class NodeAgent:
     async def _spawn(
         self, link: Link[SupervisorOrder, NodeMessage], key: str, env: Mapping[str, str], mesh: MeshSettings
     ) -> None:
-        allowed = {k: v for k, v in env.items() if k.startswith("LUNA_") and not k.startswith(_RESERVED)}
+        # The mesh variables are this node's own; a supervisor cannot point a worker's mesh elsewhere.
+        allowed = {
+            name: setting
+            for name, setting in env.items()
+            if name.startswith("LUNA_") and not name.startswith("LUNA_MESH_")
+        }
         try:
             process = await spawn_worker(self.command, {**self.env, **allowed, **mesh.env()})
-        except OSError as e:
-            link.send(SpawnFailed(key, str(e)))
+        except OSError as error:
+            link.send(SpawnFailed(key, str(error)))
             return
+
         worker = _Worker(key, process)
         self.workers[key] = worker
         worker.relay = asyncio.create_task(self._relay(link, worker), name=f"luna-node-{key}")
@@ -188,8 +182,7 @@ class NodeAgent:
     def _resolve(self, name: str) -> str:
         """Maps a snapshot name from the supervisor into this node's handoff directory."""
         if not name or Path(name).name != name or name in {".", ".."}:
-            msg = f"refusing snapshot name {name!r}"
-            raise ValueError(msg)
+            raise ValueError(f"refusing snapshot name {name!r}")
         return str(self.handoff_dir / name)
 
     def _to_worker(self, key: str, line: bytes) -> None:
@@ -204,8 +197,8 @@ class NodeAgent:
                     message = msgspec.structs.replace(message, snapshot=self._resolve(name))
                 case _:
                     pass
-        except (msgspec.DecodeError, ValueError) as e:
-            _log.warning("dropping a message for %s: %s", key, e)
+        except (msgspec.DecodeError, ValueError) as error:
+            _log.warning("dropping a message for %s: %s", key, error)
             return
         stdin.write(encode(message))
 
@@ -222,32 +215,32 @@ class NodeAgent:
             link.send(WorkerExited(worker.key, code))
 
     async def release_workers(self) -> None:
-        """Without a supervisor, workers close and keep their sessions, exactly as they do
-        when a local supervisor exits: closing stdin is that signal."""
+        """Closes every worker's stdin, which tells it the supervisor is gone: it shuts down and
+        keeps its sessions."""
         workers = list(self.workers.values())
-        for w in workers:
-            if w.process.stdin is not None:
-                w.process.stdin.close()
+        for worker in workers:
+            if worker.process.stdin is not None:
+                worker.process.stdin.close()
 
         # One deadline for all of them: the supervisor's node_grace runs for the whole node.
-        async def release(w: _Worker) -> None:
+        async def release(worker: _Worker) -> None:
             try:
                 async with asyncio.timeout(self.close_grace):
-                    _ = await w.process.wait()
+                    _ = await worker.process.wait()
             except TimeoutError:
                 with contextlib.suppress(ProcessLookupError):
-                    w.process.kill()
-                _ = await w.process.wait()
-            if w.relay is not None:
-                _ = w.relay.cancel()
+                    worker.process.kill()
+                _ = await worker.process.wait()
+            if worker.relay is not None:
+                _ = worker.relay.cancel()
 
-        _ = await asyncio.gather(*(release(w) for w in workers))
+        _ = await asyncio.gather(*(release(worker) for worker in workers))
         self.workers.clear()
 
 
 def _address(raw: str, default_port: int) -> tuple[str, int]:
-    host, sep, port = raw.rpartition(":")
-    if not sep:
+    host, separator, port = raw.rpartition(":")
+    if not separator:
         return raw, default_port
     return host.strip("[]"), int(port)
 
@@ -260,8 +253,9 @@ def _ports(raw: str) -> tuple[int, int]:
 def cluster_secret() -> bytes:
     raw = os.environ.get("LUNA_CLUSTER_SECRET", "")
     if len(raw) < MIN_SECRET:
-        msg = f"set LUNA_CLUSTER_SECRET to a random string of at least {MIN_SECRET} characters, the same on every host"
-        raise SystemExit(msg)
+        raise SystemExit(
+            f"set LUNA_CLUSTER_SECRET to a random string of at least {MIN_SECRET} characters, the same on every host"
+        )
     return raw.encode()
 
 
@@ -292,7 +286,7 @@ class _Args(argparse.Namespace):
         self.command = []
 
 
-def main() -> None:
+def _parse_args() -> _Args:
     parser = argparse.ArgumentParser(prog="luna-node", description="Runs clusters for a remote luna-supervisor.")
     _ = parser.add_argument("--connect", required=True, help="supervisor address, HOST:PORT")
     _ = parser.add_argument("--name", default=None, help="unique node name (default: hostname)")
@@ -309,15 +303,40 @@ def main() -> None:
     _ = parser.add_argument("--handoff-dir", default=None)
     _ = parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args(namespace=_Args())
-    command = [c for c in args.command if c != "--"]
-    if not command:
+
+    args.command = [part for part in args.command if part != "--"]
+    if not args.command:
         parser.error("give the worker command after --, e.g. -- python bot.py")
-    # --tls-ca alone secures the supervisor link; the mesh also needs this host's certificate.
-    mesh_tls = args.tls_cert is not None and args.tls_key is not None and args.tls_ca is not None
     if (args.tls_cert is None) != (args.tls_key is None):
         parser.error("--tls-cert and --tls-key go together")
+
+    return args
+
+
+async def _run(agent: NodeAgent) -> None:
+    loop = asyncio.get_running_loop()
+    task = asyncio.create_task(agent.run())
+
+    def stop() -> None:
+        agent.stop()
+        _ = task.cancel()
+
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        with contextlib.suppress(NotImplementedError):
+            loop.add_signal_handler(signum, stop)
+
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+    await agent.release_workers()
+
+
+def main() -> None:
+    args = _parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+
     host, port = _address(args.connect, 7400)
+    # --tls-ca alone secures the supervisor link; the mesh also needs this host's certificate.
+    mesh_tls = args.tls_cert is not None and args.tls_key is not None and args.tls_ca is not None
     mesh = MeshSettings(
         secret=b"",
         host=args.mesh_host,
@@ -331,7 +350,7 @@ def main() -> None:
         host,
         port,
         cluster_secret(),
-        command,
+        args.command,
         name=args.name or socket.gethostname(),
         capacity=args.capacity or os.cpu_count() or 1,
         mesh=mesh,
@@ -339,23 +358,8 @@ def main() -> None:
         handoff_dir=Path(args.handoff_dir) if args.handoff_dir else Path(tempfile.mkdtemp(prefix="luna-node-handoff-")),
     )
 
-    async def run() -> None:
-        loop = asyncio.get_running_loop()
-        task = asyncio.create_task(agent.run())
-
-        def stop() -> None:
-            agent.stop()
-            _ = task.cancel()
-
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            with contextlib.suppress(NotImplementedError):
-                loop.add_signal_handler(sig, stop)
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
-        await agent.release_workers()
-
     with contextlib.suppress(KeyboardInterrupt):
-        asyncio.run(run())
+        asyncio.run(_run(agent))
 
 
 if __name__ == "__main__":

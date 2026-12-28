@@ -1,6 +1,5 @@
 # pyright: reportImportCycles=false
-# Model methods return and build higher-level resources (User.send returns a Message);
-# those imports are type-only or deferred into the method, so nothing cycles at runtime.
+# Model methods return higher-level resources; those imports are type-only or deferred, so nothing cycles at runtime.
 from __future__ import annotations
 
 from datetime import datetime
@@ -224,7 +223,7 @@ class GuildPreview(Model, kw_only=True):
 
 
 class GuildEditPayload(Payload, kw_only=True):
-    """Body of Modify Guild. Images are data URIs; ``None`` removes one."""
+    """Images are data URIs; ``None`` removes one."""
 
     name: str | UnsetType = UNSET
     verification_level: int | UnsetType | None = UNSET

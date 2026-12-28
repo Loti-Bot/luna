@@ -1,5 +1,3 @@
-"""How a context answers: prefix messages, and the interaction response, edit and follow-up sequence."""
-
 from __future__ import annotations
 
 import asyncio
@@ -114,7 +112,7 @@ def test_permissions_sent_by_discord_win_and_unknown_bits_are_dropped() -> None:
     assert ctx.bot_permissions == Permissions.BAN_MEMBERS
 
 
-async def _record(fake: FakeDiscord) -> list[tuple[str, str, object]]:
+def _record(fake: FakeDiscord) -> list[tuple[str, str, object]]:
     return [
         (method, path.removeprefix("/api/v10"), msgspec.json.decode(body) if body else None)
         for (method, path, _), body in zip(fake.requests, fake.bodies, strict=True)
@@ -123,13 +121,13 @@ async def _record(fake: FakeDiscord) -> list[tuple[str, str, object]]:
 
 def test_prefix_send_reply_and_defer() -> None:
     async def main() -> list[tuple[str, str, object]]:
-        async with FakeDiscord(lambda _m, _p: (200, {}, MESSAGE)) as fake:
+        async with FakeDiscord(lambda _method, _path: (200, {}, MESSAGE)) as fake:
             ctx = prefix_ctx(FakeBot(fake.base_url))
             sent = await ctx.send("hi", ephemeral=True)
             assert sent.id == 77
             _ = await ctx.reply("re")
             await ctx.defer()
-            return await _record(fake)
+            return _record(fake)
 
     sent, reply, typing = asyncio.run(main())
     assert sent[:2] == ("POST", f"/channels/{CHANNEL}/messages")
@@ -155,7 +153,7 @@ def test_interaction_responds_once_then_follows_up() -> None:
             responded = ctx.responded
             _ = await ctx.send("two")
             await ctx.defer()
-            return await _record(fake), responded
+            return _record(fake), responded
 
     (response, followup), responded = asyncio.run(main())
     assert responded
@@ -169,13 +167,13 @@ def test_interaction_responds_once_then_follows_up() -> None:
 
 def test_deferred_interaction_edits_the_original_response() -> None:
     async def main() -> list[tuple[str, str, object]]:
-        async with FakeDiscord(lambda _m, _p: (200, {}, MESSAGE)) as fake:
+        async with FakeDiscord(lambda _method, _path: (200, {}, MESSAGE)) as fake:
             ctx = slash_ctx(FakeBot(fake.base_url))
             await ctx.defer(ephemeral=True)
             await ctx.defer()
             _ = await ctx.send("done")
             _ = await ctx.send("more")
-            return await _record(fake)
+            return _record(fake)
 
     deferred, edit, followup = asyncio.run(main())
     assert deferred[1].startswith("/interactions/1/tok/callback")
@@ -192,7 +190,7 @@ def test_a_response_without_a_body_fetches_the_message_it_created() -> None:
         async with FakeDiscord(handler) as fake:
             sent = await slash_ctx(FakeBot(fake.base_url)).send("hi")
             assert sent.id == 77
-            return await _record(fake)
+            return _record(fake)
 
     _, fetch = asyncio.run(main())
     assert fetch == ("PATCH", "/webhooks/2/tok/messages/@original", {})

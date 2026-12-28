@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
@@ -18,12 +19,12 @@ pub struct SnapshotInfo {
     age: f64,
 }
 
-fn err(e: snapshot::SnapshotError) -> PyErr {
-    SnapshotError::new_err(e.to_string())
+fn to_py_err(error: snapshot::SnapshotError) -> PyErr {
+    SnapshotError::new_err(error.to_string())
 }
 
-fn key(raw: Option<Vec<u8>>) -> PyResult<Option<SnapshotKey>> {
-    raw.map(|k| SnapshotKey::new(&k)).transpose().map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
+fn parse_key(key: Option<Vec<u8>>) -> PyResult<Option<SnapshotKey>> {
+    key.map(|bytes| SnapshotKey::new(&bytes)).transpose().map_err(|error| PyValueError::new_err(error.to_string()))
 }
 
 fn restore(cache: &luna_core::cache::Cache, data: SnapshotData, max_session_age: f64) -> SnapshotInfo {
@@ -34,9 +35,9 @@ fn restore(cache: &luna_core::cache::Cache, data: SnapshotData, max_session_age:
     } else {
         Vec::new()
     };
-    let shard_count = data.shard_count;
     cache.restore(data.cache);
-    SnapshotInfo { sessions, shard_count, age }
+
+    SnapshotInfo { sessions, shard_count: data.shard_count, age }
 }
 
 /// Writes the cache and sessions to `path` on a worker thread. Returns the size in bytes.
@@ -51,16 +52,17 @@ pub fn save_snapshot<'py>(
     shard_count: u32,
     key: Option<Vec<u8>>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let key = self::key(key)?;
+    let key = parse_key(key)?;
     let cache = Arc::clone(&cache.inner);
-    let sessions = sessions.into_iter().map(|s| s.inner).collect();
+    let sessions = sessions.into_iter().map(|session| session.inner).collect();
+
     pyo3_async_runtimes::tokio::future_into_py(py, async move {
         tokio::task::spawn_blocking(move || {
             snapshot::save(&path, &SnapshotData::new(shard_count, sessions, cache.dump()), key.as_ref())
         })
         .await
-        .map_err(|e| SnapshotError::new_err(e.to_string()))?
-        .map_err(err)
+        .map_err(|error| SnapshotError::new_err(error.to_string()))?
+        .map_err(to_py_err)
     })
 }
 
@@ -75,15 +77,15 @@ pub fn load_snapshot<'py>(
     max_session_age: f64,
     key: Option<Vec<u8>>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let key = self::key(key)?;
+    let key = parse_key(key)?;
     let cache = Arc::clone(&cache.inner);
     pyo3_async_runtimes::tokio::future_into_py(py, async move {
         tokio::task::spawn_blocking(move || {
-            snapshot::load(&path, max_bytes, key.as_ref()).map(|d| restore(&cache, d, max_session_age))
+            snapshot::load(&path, max_bytes, key.as_ref()).map(|snapshot| restore(&cache, snapshot, max_session_age))
         })
         .await
-        .map_err(|e| SnapshotError::new_err(e.to_string()))?
-        .map_err(err)
+        .map_err(|error| SnapshotError::new_err(error.to_string()))?
+        .map_err(to_py_err)
     })
 }
 
@@ -96,12 +98,12 @@ pub fn encode_snapshot<'py>(
     shard_count: u32,
     key: Option<Vec<u8>>,
 ) -> PyResult<Bound<'py, PyBytes>> {
-    let key = self::key(key)?;
+    let key = parse_key(key)?;
     let cache = Arc::clone(&cache.inner);
-    let sessions = sessions.into_iter().map(|s| s.inner).collect();
+    let sessions = sessions.into_iter().map(|session| session.inner).collect();
     let bytes = py
         .detach(move || snapshot::encode(&SnapshotData::new(shard_count, sessions, cache.dump()), key.as_ref()))
-        .map_err(err)?;
+        .map_err(to_py_err)?;
     Ok(PyBytes::new(py, &bytes))
 }
 
@@ -115,8 +117,11 @@ pub fn decode_snapshot(
     max_session_age: f64,
     key: Option<Vec<u8>>,
 ) -> PyResult<SnapshotInfo> {
-    let key = self::key(key)?;
+    let key = parse_key(key)?;
     let cache = Arc::clone(&cache.inner);
-    py.detach(move || snapshot::decode(&data, max_bytes, key.as_ref()).map(|d| restore(&cache, d, max_session_age)))
-        .map_err(err)
+
+    py.detach(move || {
+        snapshot::decode(&data, max_bytes, key.as_ref()).map(|snapshot| restore(&cache, snapshot, max_session_age))
+    })
+    .map_err(to_py_err)
 }

@@ -16,7 +16,7 @@ use tokio_tungstenite::tungstenite::Message;
 async fn next_json(ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>) -> Value {
     loop {
         match ws.next().await.expect("client closed").expect("read") {
-            Message::Text(t) => return serde_json::from_str(&t).unwrap(),
+            Message::Text(text) => return serde_json::from_str(&text).unwrap(),
             Message::Close(_) => panic!("client closed"),
             _ => {}
         }
@@ -45,17 +45,18 @@ fn gate() -> Arc<LocalIdentifyGate> {
     ))
 }
 
-async fn dispatches(manager: &ShardManager, n: usize) -> Vec<(String, u64)> {
-    let mut out = Vec::new();
-    while out.len() < n {
+async fn dispatches(manager: &ShardManager, count: usize) -> Vec<(String, u64)> {
+    let mut received = Vec::new();
+    while received.len() < count {
         let batch = tokio::time::timeout(Duration::from_secs(5), manager.recv_batch(16)).await.expect("events");
-        for e in batch {
-            if let ShardEvent::Dispatch { name, seq, .. } = e {
-                out.push((name.into(), seq));
+        for event in batch {
+            if let ShardEvent::Dispatch { name, seq, .. } = event {
+                received.push((name.into(), seq));
             }
         }
     }
-    out
+
+    received
 }
 
 #[tokio::test]
@@ -77,10 +78,10 @@ async fn identify_freeze_and_resume_elsewhere() {
             "user": {"id": "42", "username": "luna", "discriminator": "0"}, "guilds": []
         }});
         ws.send(Message::Text(ready.to_string().into())).await.unwrap();
-        let msg = json!({"op": 0, "s": 2, "t": "MESSAGE_CREATE", "d": {
+        let message = json!({"op": 0, "s": 2, "t": "MESSAGE_CREATE", "d": {
             "id": "7", "channel_id": "9", "author": {"id": "5", "username": "u"}, "content": "hi"
         }});
-        ws.send(Message::Text(msg.to_string().into())).await.unwrap();
+        ws.send(Message::Text(message.to_string().into())).await.unwrap();
         // The client freezes; it must close with a resumable code, never 1000/1001.
         if let Some(Ok(Message::Close(Some(frame)))) = ws.next().await {
             seen_tx.send(json!({"close": u16::from(frame.code)})).unwrap();
@@ -143,7 +144,7 @@ async fn filtered_events_still_update_cache_and_sequence() {
         let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
         ws.send(Message::Text(json!({"op": 10, "d": {"heartbeat_interval": 45000}}).to_string().into())).await.unwrap();
         let _identify = next_json(&mut ws).await;
-        for (s, t, d) in [
+        for (sequence, name, data) in [
             (
                 1,
                 "READY",
@@ -152,7 +153,9 @@ async fn filtered_events_still_update_cache_and_sequence() {
             (2, "GUILD_CREATE", json!({"id": "100", "name": "g", "owner_id": "1"})),
             (3, "TYPING_START", json!({"channel_id": "1", "user_id": "2", "timestamp": 0})),
         ] {
-            ws.send(Message::Text(json!({"op": 0, "s": s, "t": t, "d": d}).to_string().into())).await.unwrap();
+            ws.send(Message::Text(json!({"op": 0, "s": sequence, "t": name, "d": data}).to_string().into()))
+                .await
+                .unwrap();
         }
         tokio::time::sleep(Duration::from_secs(3)).await;
     });

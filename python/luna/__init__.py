@@ -17,11 +17,9 @@ from luna.runtime.config import Activity, Presence, RestConfig, ShardConfig, Sna
 from luna.runtime.intents import Intents
 from luna.views import View
 
-# The Cargo workspace version is the single source of truth. maturin writes it into the
-# distribution metadata in PEP 440 form, so this matches what pip reports for the install.
+# maturin writes the Cargo workspace version into the distribution metadata in PEP 440 form.
 __version__: str = _dist_version("luna")
 
-# Core diagnostics reach `logging` without any setup; see luna.log to tune or stop it.
 log.install()
 
 __all__ = (

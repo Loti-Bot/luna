@@ -6,7 +6,7 @@ __all__ = ("Permissions",)
 
 
 class Permissions(IntFlag):
-    """Bitwise permission flags from https://docs.discord.com/developers/topics/permissions."""
+    """See https://docs.discord.com/developers/topics/permissions."""
 
     CREATE_INSTANT_INVITE = 1 << 0
     KICK_MEMBERS = 1 << 1

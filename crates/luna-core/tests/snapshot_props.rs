@@ -1,5 +1,3 @@
-//! Property tests for the snapshot container, which is read back from disk or Redis.
-
 use luna_core::cache::{Cache, CachePolicy};
 use luna_core::gateway::SessionState;
 use luna_core::snapshot::{DEFAULT_MAX_BYTES, SnapshotData, SnapshotError, SnapshotKey, decode, encode};
@@ -31,13 +29,13 @@ fn data(sessions: Vec<SessionState>, guilds: &[u64]) -> SnapshotData {
 
 /// Wraps `payload` in a well-formed header with a matching CRC, so the bytes reach postcard.
 fn container(payload: &[u8], declared: u64) -> Vec<u8> {
-    let mut out = b"LUNASNAP".to_vec();
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&declared.to_le_bytes());
-    out.extend_from_slice(&crc32fast::hash(payload).to_le_bytes());
-    out.extend_from_slice(payload);
-    out
+    let mut snapshot = b"LUNASNAP".to_vec();
+    snapshot.extend_from_slice(&1u16.to_le_bytes());
+    snapshot.extend_from_slice(&0u16.to_le_bytes());
+    snapshot.extend_from_slice(&declared.to_le_bytes());
+    snapshot.extend_from_slice(&crc32fast::hash(payload).to_le_bytes());
+    snapshot.extend_from_slice(payload);
+    snapshot
 }
 
 fn key() -> SnapshotKey {
@@ -54,9 +52,9 @@ proptest! {
         let guilds: Vec<u64> = guilds.into_iter().collect();
         let key = signed.then(key);
         let bytes = encode(&data(sessions.clone(), &guilds), key.as_ref()).unwrap();
-        let back = decode(&bytes, DEFAULT_MAX_BYTES, key.as_ref()).unwrap();
-        prop_assert_eq!(back.sessions, sessions);
-        let mut ids: Vec<u64> = back.cache.guilds.iter().map(|(g, _)| g.id).collect();
+        let decoded = decode(&bytes, DEFAULT_MAX_BYTES, key.as_ref()).unwrap();
+        prop_assert_eq!(decoded.sessions, sessions);
+        let mut ids: Vec<u64> = decoded.cache.guilds.iter().map(|(guild, _)| guild.id).collect();
         ids.sort_unstable();
         prop_assert_eq!(ids, guilds);
     }
@@ -79,8 +77,8 @@ proptest! {
     fn truncated_snapshots_are_errors(sessions in proptest::collection::vec(session(), 0..3), cut in any::<prop::sample::Index>(), signed in any::<bool>()) {
         let key = signed.then(key);
         let bytes = encode(&data(sessions, &[1, 2]), key.as_ref()).unwrap();
-        let at = cut.index(bytes.len());
-        prop_assert!(decode(&bytes[..at], DEFAULT_MAX_BYTES, key.as_ref()).is_err());
+        let cut_at = cut.index(bytes.len());
+        prop_assert!(decode(&bytes[..cut_at], DEFAULT_MAX_BYTES, key.as_ref()).is_err());
     }
 
     #[test]

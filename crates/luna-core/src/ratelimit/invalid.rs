@@ -1,9 +1,5 @@
-//! Sliding-window counter for the invalid request limit.
-//!
-//! Discord bans an IP after 10,000 responses with status 401, 403 or 429 inside any
-//! 10 minute window. A 429 carrying `X-RateLimit-Scope: shared` is exempt. The guard
-//! keeps one counter per second of the window so the total is exact to one second,
-//! and it halts outgoing traffic before the ban threshold instead of after it.
+//! Sliding-window count of the 401, 403 and 429 responses Discord bans an IP for, which halts
+//! outgoing traffic before the ban threshold.
 
 use std::time::{Duration, Instant};
 
@@ -17,7 +13,7 @@ pub enum InvalidKind {
 }
 
 impl InvalidKind {
-    /// Classifies a response. `scope` is the value of `X-RateLimit-Scope`, if present.
+    /// `scope` is the value of `X-RateLimit-Scope`; Discord does not count 429s with a shared one.
     #[must_use]
     pub fn classify(status: u16, scope: Option<&str>) -> Option<Self> {
         match status {
@@ -76,19 +72,22 @@ impl InvalidSnapshot {
 
 #[derive(Debug)]
 struct Window {
-    /// `slots[i]` holds counts for the second `seconds[i]`; stale slots are reset lazily.
+    /// One slot per second of the window. `slots[i]` holds the counts for `seconds[i]`; stale slots
+    /// are reset lazily.
     slots: Box<[InvalidSnapshot]>,
+    /// `u64::MAX` marks a slot that was never used.
     seconds: Box<[u64]>,
 }
 
 impl Window {
     fn live(&self, second: u64) -> impl Iterator<Item = (u64, InvalidSnapshot)> + '_ {
-        let span = self.slots.len() as u64;
-        self.slots
-            .iter()
-            .zip(self.seconds.iter())
-            .filter(move |(_, sec)| **sec != u64::MAX && **sec <= second && second - **sec < span)
-            .map(|(slot, sec)| (*sec, *slot))
+        let window_secs = self.slots.len() as u64;
+
+        self.seconds.iter().zip(self.slots.iter()).map(|(slot_second, counts)| (*slot_second, *counts)).filter(
+            move |(slot_second, _)| {
+                *slot_second != u64::MAX && *slot_second <= second && second - *slot_second < window_secs
+            },
+        )
     }
 }
 
@@ -102,13 +101,14 @@ pub struct InvalidRequestGuard {
 impl InvalidRequestGuard {
     #[must_use]
     pub fn new(config: InvalidRequestConfig) -> Self {
-        let len = usize::try_from(config.window.as_secs().max(1)).unwrap_or(usize::MAX);
+        let slot_count = usize::try_from(config.window.as_secs().max(1)).unwrap_or(usize::MAX);
+
         Self {
             config,
             origin: Instant::now(),
             window: Mutex::new(Window {
-                slots: vec![InvalidSnapshot::default(); len].into_boxed_slice(),
-                seconds: vec![u64::MAX; len].into_boxed_slice(),
+                slots: vec![InvalidSnapshot::default(); slot_count].into_boxed_slice(),
+                seconds: vec![u64::MAX; slot_count].into_boxed_slice(),
             }),
         }
     }
@@ -137,69 +137,78 @@ impl InvalidRequestGuard {
     }
 
     fn record_at(&self, kind: InvalidKind, second: u64) {
-        let mut w = self.window.lock();
-        let idx = slot_index(second, w.slots.len());
-        if w.seconds[idx] != second {
-            w.seconds[idx] = second;
-            w.slots[idx] = InvalidSnapshot::default();
+        let mut window = self.window.lock();
+        let index = slot_index(second, window.slots.len());
+
+        if window.seconds[index] != second {
+            window.seconds[index] = second;
+            window.slots[index] = InvalidSnapshot::default();
         }
-        let slot = &mut w.slots[idx];
+
+        let counts = &mut window.slots[index];
         match kind {
-            InvalidKind::Unauthorized => slot.unauthorized += 1,
-            InvalidKind::Forbidden => slot.forbidden += 1,
-            InvalidKind::TooManyRequests => slot.too_many_requests += 1,
+            InvalidKind::Unauthorized => counts.unauthorized += 1,
+            InvalidKind::Forbidden => counts.forbidden += 1,
+            InvalidKind::TooManyRequests => counts.too_many_requests += 1,
         }
     }
 
     fn counts_at(&self, second: u64) -> InvalidSnapshot {
-        let w = self.window.lock();
+        let window = self.window.lock();
         let mut total = InvalidSnapshot::default();
-        for (_, slot) in w.live(second) {
-            total.add(slot);
+
+        for (_, counts) in window.live(second) {
+            total.add(counts);
         }
+
         total
     }
 
     fn threshold(&self, ratio: f32) -> u32 {
         #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_precision_loss)]
-        let t = (self.config.limit as f32 * ratio) as u32;
-        t.max(1)
+        let threshold = (self.config.limit as f32 * ratio) as u32;
+        threshold.max(1)
     }
 
     fn state_at(&self, second: u64) -> GuardState {
         let halt = self.threshold(self.config.halt_ratio);
         let warn = self.threshold(self.config.warn_ratio);
-        let w = self.window.lock();
-        let span = w.slots.len() as u64;
-        let mut live: Vec<(u64, u32)> = w.live(second).map(|(sec, slot)| (sec, slot.total())).collect();
-        drop(w);
-        let total: u32 = live.iter().map(|(_, n)| n).sum();
+
+        let window = self.window.lock();
+        let window_secs = window.slots.len() as u64;
+        let mut live: Vec<(u64, u32)> =
+            window.live(second).map(|(slot_second, counts)| (slot_second, counts.total())).collect();
+        drop(window);
+
+        let total: u32 = live.iter().map(|(_, count)| count).sum();
         if total < halt {
             return if total >= warn { GuardState::Warn } else { GuardState::Ok };
         }
+
         // Walk from the oldest second until enough counts expire to fall below the threshold.
-        live.sort_unstable_by_key(|(sec, _)| *sec);
+        live.sort_unstable_by_key(|(slot_second, _)| *slot_second);
         let mut remaining = total;
-        for (sec, n) in live {
-            remaining -= n;
+        for (slot_second, count) in live {
+            remaining -= count;
             if remaining < halt {
-                return GuardState::Halt(Duration::from_secs(sec + span - second));
+                return GuardState::Halt(Duration::from_secs(slot_second + window_secs - second));
             }
         }
+
         GuardState::Halt(self.config.window)
     }
 }
 
 #[expect(clippy::cast_possible_truncation)]
-fn slot_index(second: u64, len: usize) -> usize {
-    (second % len as u64) as usize
+fn slot_index(second: u64, slot_count: usize) -> usize {
+    (second % slot_count as u64) as usize
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn guard(limit: u32) -> InvalidRequestGuard {
+    fn guard_with_limit(limit: u32) -> InvalidRequestGuard {
         InvalidRequestGuard::new(InvalidRequestConfig { limit, ..InvalidRequestConfig::default() })
     }
 
@@ -215,34 +224,34 @@ mod tests {
 
     #[test]
     fn counts_expire_after_window() {
-        let g = guard(10_000);
-        g.record_at(InvalidKind::Forbidden, 0);
-        g.record_at(InvalidKind::Unauthorized, 300);
-        assert_eq!(g.counts_at(599).total(), 2);
-        assert_eq!(g.counts_at(600).total(), 1);
-        assert_eq!(g.counts_at(900).total(), 0);
+        let guard = guard_with_limit(10_000);
+        guard.record_at(InvalidKind::Forbidden, 0);
+        guard.record_at(InvalidKind::Unauthorized, 300);
+        assert_eq!(guard.counts_at(599).total(), 2);
+        assert_eq!(guard.counts_at(600).total(), 1);
+        assert_eq!(guard.counts_at(900).total(), 0);
     }
 
     #[test]
     fn halts_before_limit_and_reports_drain_time() {
-        let g = guard(100);
+        let guard = guard_with_limit(100);
         for _ in 0..50 {
-            g.record_at(InvalidKind::Forbidden, 10);
+            guard.record_at(InvalidKind::Forbidden, 10);
         }
-        assert_eq!(g.state_at(10), GuardState::Warn);
+        assert_eq!(guard.state_at(10), GuardState::Warn);
         for _ in 0..40 {
-            g.record_at(InvalidKind::TooManyRequests, 20);
+            guard.record_at(InvalidKind::TooManyRequests, 20);
         }
         // 90 is 90% of 100. Once the 50 from second 10 expire at 610 the total is 40.
-        assert_eq!(g.state_at(30), GuardState::Halt(Duration::from_secs(580)));
-        assert_eq!(g.state_at(610), GuardState::Ok);
+        assert_eq!(guard.state_at(30), GuardState::Halt(Duration::from_secs(580)));
+        assert_eq!(guard.state_at(610), GuardState::Ok);
     }
 
     #[test]
     fn slot_reuse_resets_stale_counts() {
-        let g = guard(10_000);
-        g.record_at(InvalidKind::Forbidden, 5);
-        g.record_at(InvalidKind::Forbidden, 605);
-        assert_eq!(g.counts_at(605).forbidden, 1);
+        let guard = guard_with_limit(10_000);
+        guard.record_at(InvalidKind::Forbidden, 5);
+        guard.record_at(InvalidKind::Forbidden, 605);
+        assert_eq!(guard.counts_at(605).forbidden, 1);
     }
 }

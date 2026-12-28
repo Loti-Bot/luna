@@ -61,13 +61,13 @@ class Fleet(msgspec.Struct, forbid_unknown_fields=True, frozen=True):
         if not FLEET_NAME.match(self.name):
             msg = "name must be lowercase letters, digits and dashes, starting with a letter"
             raise DeployError(msg)
-        capacity = sum(m.count * m.capacity for m in self.nodes)
+        capacity = sum(machine.count * machine.capacity for machine in self.nodes)
         if capacity < self.clusters:
             msg = f"nodes hold {capacity} clusters but the fleet asks for {self.clusters}"
             raise DeployError(msg)
-        for m in (self.coordinator, *self.nodes):
-            if m.provider == "gcp" and m.project is None:
-                msg = f"gcp machine in {m.region} needs a project"
+        for machine in (self.coordinator, *self.nodes):
+            if machine.provider == "gcp" and machine.project is None:
+                msg = f"gcp machine in {machine.region} needs a project"
                 raise DeployError(msg)
         low, _, high = self.mesh_ports.partition("-")
         if not (low.isdigit() and (not high or high.isdigit())):

@@ -11,8 +11,7 @@ import luna
 
 __all__ = ("TEMPLATES", "ScaffoldError", "project_name", "scaffold")
 
-# Template file -> path in the new project. Dotfiles are stored without the dot so packaging
-# tools that skip hidden files still ship them.
+# Dotfiles are stored without the dot so packaging tools that skip hidden files still ship them.
 TEMPLATES: dict[str, str] = {
     "pyproject.toml.tmpl": "pyproject.toml",
     "bot.py.tmpl": "bot.py",
@@ -50,15 +49,18 @@ def scaffold(directory: Path, *, name: str | None = None, luna_path: Path | None
     """Creates the project and returns the files written. Refuses to touch a non-empty directory."""
     if directory.exists() and (not directory.is_dir() or any(directory.iterdir())):
         raise ScaffoldError(f"{directory} already exists and is not empty")
+
     name = name or project_name(directory)
     if not re.fullmatch(r"[a-z][a-z0-9-]*", name):
         raise ScaffoldError(f"{name!r} is not a valid project name (lowercase letters, digits, dashes)")
+
     values = {
         "name": name,
         "class_name": _class_name(name),
         "luna_version": luna.__version__,
         "sources": _sources(luna_path),
     }
+
     templates = files("luna.cli") / "templates"
     directory.mkdir(parents=True, exist_ok=True)
     written: list[Path] = []
@@ -67,4 +69,5 @@ def scaffold(directory: Path, *, name: str | None = None, luna_path: Path | None
         path = directory / target
         _ = path.write_text(text, encoding="utf-8", newline="\n")
         written.append(path)
+
     return written

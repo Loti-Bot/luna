@@ -1,6 +1,4 @@
-"""Multi-process, multi-host clusters with zero-downtime restarts, resharding and a direct
-cluster-to-cluster mesh. See :mod:`luna.cluster.supervisor`, :mod:`luna.cluster.node` and
-:mod:`luna.cluster.mesh`."""
+"""Multi-process, multi-host clusters with rolling restarts, resharding and a cluster-to-cluster mesh."""
 
 from __future__ import annotations
 

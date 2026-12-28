@@ -1,9 +1,4 @@
-"""One context type for prefix and slash invocations.
-
-``send`` does the right thing for either source: a channel message for prefix commands; the
-initial response, an edit of a deferred response, or a follow-up for interactions. It always
-returns the created :class:`~luna.models.Message`.
-"""
+"""One context type for prefix and slash invocations."""
 
 from __future__ import annotations
 
@@ -37,7 +32,7 @@ __all__ = ("BotLike", "CommandInfo", "Context")
 EPHEMERAL = 1 << 6
 _RESPONSE_MESSAGE = 4
 _RESPONSE_DEFERRED = 5
-_ALL_PERMISSIONS = Permissions(sum(p.value for p in Permissions))
+_ALL_PERMISSIONS = Permissions(sum(permission.value for permission in Permissions))
 
 
 class CommandInfo(Protocol):
@@ -161,17 +156,20 @@ class Context[BotT: BotLike]:
             return Permissions.direct_message()
         if self.member is not None and self.member.permissions is not None:
             return Permissions(self.member.permissions)
-        computed = self.cache.member_permissions(self.guild_id, self.author.id, self.channel_id)
-        return Permissions(computed & _ALL_PERMISSIONS.value) if computed is not None else Permissions(0)
+        return self._cached_permissions(self.guild_id, self.author.id)
 
     @property
     def bot_permissions(self) -> Permissions:
         if self.interaction is not None:
             return Permissions(self.interaction.app_permissions & _ALL_PERMISSIONS.value)
-        me = self.cache.current_user()
-        if self.guild_id is None or me is None:
+
+        bot_user = self.cache.current_user()
+        if self.guild_id is None or bot_user is None:
             return Permissions(0)
-        computed = self.cache.member_permissions(self.guild_id, me.id, self.channel_id)
+        return self._cached_permissions(self.guild_id, bot_user.id)
+
+    def _cached_permissions(self, guild_id: int, user_id: int) -> Permissions:
+        computed = self.cache.member_permissions(guild_id, user_id, self.channel_id)
         return Permissions(computed & _ALL_PERMISSIONS.value) if computed is not None else Permissions(0)
 
     def _payload(
@@ -240,6 +238,7 @@ class Context[BotT: BotLike]:
         all_embeds = [embed, *embeds] if embed is not None else list(embeds)
         payload = self._payload(content, all_embeds, components, allowed_mentions, ephemeral=ephemeral, tts=tts)
         rest = self._bot.rest
+
         if self.interaction is None:
             if reply and self.message is not None:
                 payload.message_reference = MessageReference(message_id=self.message.id, channel_id=self.channel_id)
@@ -248,12 +247,15 @@ class Context[BotT: BotLike]:
         interaction = self.interaction
         if self._responded:
             return await rest.create_followup(interaction.application_id, interaction.token, payload, files)
+
         if self._deferred:
             self._responded = True
             return await rest.edit_original_response(interaction.application_id, interaction.token, payload, files)
+
         response = InteractionResponse(type=_RESPONSE_MESSAGE, data=payload)
         created = await rest.create_interaction_response(interaction.id, interaction.token, response, files)
         self._responded = True
+
         if created is None:
             return await rest.edit_original_response(interaction.application_id, interaction.token, MessagePayload())
         return created
@@ -272,6 +274,7 @@ class Context[BotT: BotLike]:
             return
         if self._deferred or self._responded:
             return
+
         data = MessagePayload(flags=EPHEMERAL) if ephemeral else UNSET
         response = InteractionResponse(type=_RESPONSE_DEFERRED, data=data)
         _ = await self._bot.rest.create_interaction_response(self.interaction.id, self.interaction.token, response)

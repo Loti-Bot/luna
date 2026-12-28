@@ -43,23 +43,26 @@ class CommandTree:
                     msg = f"a prefix command named {name!r} already exists"
                     raise ValueError(msg)
                 self._prefix[key] = cmd
+
         if cmd.slash:
             if cmd.name in self._slash:
                 msg = f"a slash command named {cmd.name!r} already exists"
                 raise ValueError(msg)
             self._slash[cmd.name] = cmd
+
         if isinstance(cmd, ContextMenu):
             if (cmd.type, cmd.name) in self._menus:
                 msg = f"a menu named {cmd.name!r} already exists"
                 raise ValueError(msg)
             self._menus[cmd.type, cmd.name] = cmd
+
         self._commands.append(cmd)
 
     def remove(self, cmd: Command) -> None:
-        self._prefix = {k: v for k, v in self._prefix.items() if v is not cmd}
-        self._slash = {k: v for k, v in self._slash.items() if v is not cmd}
-        self._menus = {k: v for k, v in self._menus.items() if v is not cmd}
-        self._commands = [c for c in self._commands if c is not cmd]
+        self._prefix = {name: added for name, added in self._prefix.items() if added is not cmd}
+        self._slash = {name: added for name, added in self._slash.items() if added is not cmd}
+        self._menus = {key: added for key, added in self._menus.items() if added is not cmd}
+        self._commands = [added for added in self._commands if added is not cmd]
 
     def __iter__(self) -> Iterator[Command]:
         return iter(self._commands)
@@ -79,15 +82,17 @@ class CommandTree:
         cmd = self._prefix.get(self._key(word))
         if cmd is None:
             return None
+
         invoked = word
         while isinstance(cmd, Group):
-            nxt = view.peek_word()
-            child = cmd.children.get(self._key(nxt)) if nxt is not None else None
+            next_word = view.peek_word()
+            child = cmd.children.get(self._key(next_word)) if next_word is not None else None
             if child is None or not child.prefix:
                 break
             _ = view.get_word()
             cmd = child
-            invoked = f"{invoked} {nxt}"
+            invoked = f"{invoked} {next_word}"
+
         return cmd, invoked
 
     def resolve_menu(self, data: InteractionData) -> ContextMenu | None:
@@ -96,13 +101,15 @@ class CommandTree:
     def resolve_slash(self, data: InteractionData) -> tuple[Command, Sequence[InteractionOption]] | None:
         cmd = self._slash.get(data.name)
         options: Sequence[InteractionOption] = data.options
-        while cmd is not None and isinstance(cmd, Group):
+
+        while isinstance(cmd, Group):
             sub = next(
-                (o for o in options if o.type in {OptionType.SUB_COMMAND, OptionType.SUB_COMMAND_GROUP}),
+                (option for option in options if option.type in {OptionType.SUB_COMMAND, OptionType.SUB_COMMAND_GROUP}),
                 None,
             )
             if sub is None:
                 return None
             cmd = cmd.children.get(sub.name)
             options = sub.options
+
         return (cmd, options) if cmd is not None else None

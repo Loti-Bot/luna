@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 from types import SimpleNamespace
+from typing import cast
 
 from luna.cluster import worker
 from luna.cluster.protocol import Ready
@@ -13,23 +14,24 @@ class Shards:
     statuses: list[str]
 
     def shards(self) -> list[SimpleNamespace]:
-        return [SimpleNamespace(shard_id=i, status=s) for i, s in enumerate(self.statuses)]
+        return [SimpleNamespace(shard_id=shard_id, status=status) for shard_id, status in enumerate(self.statuses)]
 
 
 @dataclass
 class Channel:
-    sent: list[object] = field(default_factory=list)
+    sent: list[object] = field(default_factory=list[object])
 
     def send(self, message: object) -> None:
         self.sent.append(message)
 
 
 async def reported(statuses: list[str]) -> list[object]:
-    bot = SimpleNamespace(shards=Shards(statuses))
     channel = Channel()
-    task = asyncio.create_task(worker._report_ready(bot, channel))
+    bot = cast("worker.WorkerBot", cast("object", SimpleNamespace(shards=Shards(statuses))))
+    worker_channel = cast("worker.WorkerChannel", cast("object", channel))
+    task = asyncio.create_task(worker._report_ready(bot, worker_channel))  # pyright: ignore[reportPrivateUsage]
     await asyncio.sleep(0.1)
-    task.cancel()
+    _ = task.cancel()
     return channel.sent
 
 

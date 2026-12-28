@@ -50,14 +50,14 @@ async def _round_trip(
     files: list[File] | dict[str, File] | None = None,
     authenticated: bool = True,
 ) -> tuple[FakeDiscord, bytes | Exception]:
-    async with FakeDiscord(lambda _m, _p: reply) as fake:
+    async with FakeDiscord(lambda _method, _path: reply) as fake:
         transport = Transport(RestClient("Bot token", base_url=fake.base_url, max_retries=0), bearer=bearer)
         try:
             result: bytes | Exception = await transport.raw(
                 Route.of("POST", "/x"), json=json, files=files or (), authenticated=authenticated
             )
-        except Exception as e:  # noqa: BLE001 - the caller asserts on the error type
-            result = e
+        except Exception as error:  # noqa: BLE001 - the caller asserts on the error type
+            result = error
         return fake, result
 
 
@@ -106,7 +106,7 @@ def test_non_2xx_statuses_map_to_typed_errors() -> None:
             (418, {}, b"{}"),
             (304, {}, b""),
         ]
-        return [(await _round_trip(r))[1] for r in replies]
+        return [(await _round_trip(reply))[1] for reply in replies]
 
     bad, server, teapot, not_modified = asyncio.run(main())
     assert isinstance(bad, BadRequest)
@@ -130,7 +130,9 @@ def test_rate_limited_carries_retry_after() -> None:
 
 def test_failed_responses_are_counted_by_route_and_status() -> None:
     async def main() -> tuple[dict[tuple[str, int], int], dict[tuple[str, int], int]]:
-        async with FakeDiscord(lambda _m, _p: (403, {}, b'{"code": 50013, "message": "Missing Permissions"}')) as fake:
+        async with FakeDiscord(
+            lambda _method, _path: (403, {}, b'{"code": 50013, "message": "Missing Permissions"}')
+        ) as fake:
             transport = Transport(RestClient("Bot token", base_url=fake.base_url, max_retries=0))
             for guild_id in (1, 2):
                 with contextlib.suppress(Exception):
@@ -150,7 +152,7 @@ def test_rewrite_is_given_each_body_as_it_leaves() -> None:
             seen.append((route.template, body))
             return body.upper()
 
-        async with FakeDiscord(lambda _m, _p: (200, {}, b"ok")) as fake:
+        async with FakeDiscord(lambda _method, _path: (200, {}, b"ok")) as fake:
             transport = Transport(RestClient("Bot token", base_url=fake.base_url, max_retries=0))
             assert transport.rewrite is None
             transport.rewrite = loud

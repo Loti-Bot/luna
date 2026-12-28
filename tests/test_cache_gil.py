@@ -20,8 +20,8 @@ def big_guild(members: int) -> str:
             "channels": [{"id": "200", "type": 0, "name": "general"}],
             "roles": [{"id": "100", "name": "@everyone", "permissions": "3072"}],
             "members": [
-                {"user": {"id": str(10_000 + i), "username": f"user{i}"}, "roles": [], "joined_at": None}
-                for i in range(members)
+                {"user": {"id": str(10_000 + index), "username": f"user{index}"}, "roles": [], "joined_at": None}
+                for index in range(members)
             ],
         }
     )

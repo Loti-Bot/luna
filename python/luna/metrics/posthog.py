@@ -1,9 +1,4 @@
-"""PostHog product analytics via the batch capture API.
-
-Only ``event`` calls are sent; numeric series belong in Prometheus. Events are buffered and
-posted from a worker thread, so a slow PostHog never blocks the event loop. The buffer is
-bounded and drops the oldest events when PostHog is unreachable.
-"""
+"""PostHog product analytics via the batch capture API."""
 
 from __future__ import annotations
 
@@ -37,6 +32,8 @@ class _Batch(msgspec.Struct):
 
 
 class PostHogSink:
+    """Sends only ``event`` calls, in batches. A full buffer drops its oldest events."""
+
     __slots__: tuple[str, ...] = (
         "_api_key",
         "_buffer",
@@ -69,8 +66,8 @@ class PostHogSink:
         timeout: float = 10.0,
     ) -> None:
         if not host.startswith("https://"):
-            msg = "PostHog host must use https"
-            raise ValueError(msg)
+            raise ValueError("PostHog host must use https")
+
         self._api_key = api_key
         self.host = host.rstrip("/")
         self.default_distinct_id = default_distinct_id
@@ -101,16 +98,15 @@ class PostHogSink:
 
     def _post(self, body: bytes) -> None:
         url = urlsplit(self.host)
-        conn = http.client.HTTPSConnection(url.netloc, timeout=self.timeout)
+        connection = http.client.HTTPSConnection(url.netloc, timeout=self.timeout)
         try:
-            conn.request("POST", f"{url.path}/batch/", body=body, headers={"Content-Type": "application/json"})
-            response = conn.getresponse()
+            connection.request("POST", f"{url.path}/batch/", body=body, headers={"Content-Type": "application/json"})
+            response = connection.getresponse()
             _ = response.read()
             if response.status >= 400:  # noqa: PLR2004
-                msg = f"PostHog answered {response.status}"
-                raise OSError(msg)
+                raise OSError(f"PostHog answered {response.status}")
         finally:
-            conn.close()
+            connection.close()
 
     async def flush(self) -> None:
         while self._buffer:
@@ -118,8 +114,8 @@ class PostHogSink:
             body = msgspec.json.encode(_Batch(api_key=self._api_key, batch=batch))
             try:
                 await asyncio.to_thread(self._post, body)
-            except OSError as e:
-                _log.warning("PostHog flush failed, %d events dropped: %s", len(batch), e)
+            except OSError as error:
+                _log.warning("PostHog flush failed, %d events dropped: %s", len(batch), error)
                 return
 
     async def _run(self) -> None:

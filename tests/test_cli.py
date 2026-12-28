@@ -57,7 +57,6 @@ def _discord(*, flags: int = 0, remaining: int = 1000, commands: bytes = b"[]") 
     }
 
     def handler(method: str, path: str) -> Reply:
-        # Command lists are fetched with their localizations; the query does not change which list it is.
         route = path.removeprefix("/api/v10").partition("?")[0]
         if method == "GET" and route in fixed:
             return fixed[route]
@@ -168,7 +167,7 @@ def wrong() -> int:
 def test_new_scaffolds_a_project_that_loads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     target = tmp_path / "My Cool Bot"
     assert main(["new", str(target), "--luna-path", str(tmp_path / "luna")]) == 0
-    files = sorted(p.name for p in target.iterdir())
+    files = sorted(path.name for path in target.iterdir())
     assert files == [".env.example", ".gitignore", "bot.py", "pyproject.toml"]
     pyproject = (target / "pyproject.toml").read_text(encoding="utf-8")
     assert 'name = "my-cool-bot"' in pyproject
@@ -184,9 +183,9 @@ def test_new_scaffolds_a_project_that_loads(tmp_path: Path, monkeypatch: pytest.
         bot = await load_bot("bot")
         assert type(bot).__name__ == "MyCoolBot"
         await bot.setup_hook()  # adds the cog, as prepare() would
-        names = [p.name for p in build_payloads(bot.tree)[None]]
+        names = [payload.name for payload in build_payloads(bot.tree)[None]]
         assert names == ["ping"]
-        assert [c.name for c in bot.tree.walk() if c.prefix and c.slash] == ["ping"]  # hybrid
+        assert [command.name for command in bot.tree.walk() if command.prefix and command.slash] == ["ping"]  # hybrid
 
     try:
         asyncio.run(check())
@@ -198,7 +197,7 @@ def test_new_refuses_a_non_empty_directory(tmp_path: Path, capsys: pytest.Captur
     _ = (tmp_path / "keep.txt").write_text("mine", encoding="utf-8")
     assert main(["new", str(tmp_path)]) == 1
     assert "not empty" in capsys.readouterr().err
-    assert [p.name for p in tmp_path.iterdir()] == ["keep.txt"]
+    assert [path.name for path in tmp_path.iterdir()] == ["keep.txt"]
     with pytest.raises(ScaffoldError):
         _ = project_name(tmp_path / "123")
     with pytest.raises(ScaffoldError, match="valid project name"):
@@ -214,7 +213,7 @@ def test_privileged_intents_from_application_flags() -> None:
 
 
 def test_offline_checks_pass_here() -> None:
-    checks = {c.name: c for c in offline_checks()}
+    checks = {check.name: check for check in offline_checks()}
     assert checks["python"].status == "ok"
     assert checks["msgspec"].status == "ok"
     assert checks["native"].status in {"ok", "warn"}
@@ -228,9 +227,9 @@ def test_online_checks() -> None:
             checks = await online_checks(
                 TOKEN, requested=Intents.default() | Intents.GUILD_MEMBERS, base_url=fake.base_url
             )
-            assert [c.status for c in checks] == ["ok"] * 6
+            assert [result.status for result in checks] == ["ok"] * 6
             assert "lunabot" in checks[0].detail
-            assert [p for _, p, _ in fake.requests] == [
+            assert [path for _, path, _ in fake.requests] == [
                 "/api/v10/users/@me",
                 "/api/v10/applications/@me",
                 "/api/v10/gateway/bot",
@@ -239,22 +238,24 @@ def test_online_checks() -> None:
             missing = await online_checks(
                 TOKEN, requested=Intents.default() | Intents.MESSAGE_CONTENT, base_url=fake.base_url
             )
-            failed = [c for c in missing if c.status == "fail"]
-            assert [c.name for c in failed] == ["requested intents"]
+            failed = [result for result in missing if result.status == "fail"]
+            assert [result.name for result in failed] == ["requested intents"]
             assert "MESSAGE_CONTENT" in failed[0].detail
 
         async with FakeDiscord(_discord(remaining=1)) as fake:
-            starts = {c.name: c for c in await online_checks(TOKEN, base_url=fake.base_url)}
+            starts = {result.name: result for result in await online_checks(TOKEN, base_url=fake.base_url)}
             assert starts["session starts"].status == "warn"
             assert "requested intents" not in starts
 
         async with FakeDiscord(_discord(remaining=0)) as fake:
-            starts = {c.name: c for c in await online_checks(TOKEN, base_url=fake.base_url)}
+            starts = {result.name: result for result in await online_checks(TOKEN, base_url=fake.base_url)}
             assert starts["session starts"].status == "fail"
 
-        async with FakeDiscord(lambda _m, _p: (401, {}, b'{"message": "401: Unauthorized", "code": 0}')) as fake:
+        async with FakeDiscord(
+            lambda _method, _path: (401, {}, b'{"message": "401: Unauthorized", "code": 0}')
+        ) as fake:
             rejected = await online_checks(TOKEN, base_url=fake.base_url)
-            assert [(c.status, c.name) for c in rejected] == [("fail", "token")]
+            assert [(result.status, result.name) for result in rejected] == [("fail", "token")]
             assert len(fake.requests) == 1
 
     asyncio.run(check())
@@ -264,11 +265,11 @@ def test_doctor_cli_never_prints_the_token(monkeypatch: pytest.MonkeyPatch, caps
     monkeypatch.setenv("DISCORD_TOKEN", TOKEN)
     with _threaded(_discord()) as fake:
         assert main(["doctor", "--online", "--api-url", fake.base_url, "--intents", str(int(Intents.default()))]) == 0
-    out = capsys.readouterr()
-    assert "valid for lunabot" in out.out
+    captured = capsys.readouterr()
+    assert "valid for lunabot" in captured.out
     for secret in (TOKEN, TOKEN.split(".", maxsplit=1)[0], "secret"):
-        assert secret not in out.out
-        assert secret not in out.err
+        assert secret not in captured.out
+        assert secret not in captured.err
 
     monkeypatch.delenv("DISCORD_TOKEN")
     assert main(["doctor", "--online"]) == 1
@@ -278,7 +279,7 @@ def test_doctor_cli_never_prints_the_token(monkeypatch: pytest.MonkeyPatch, caps
 
 
 def _remote_commands() -> bytes:
-    # What Discord returns: the payload plus ids and versions the comparison ignores.
+    # Discord adds ids and versions, which the comparison ignores.
     def plain(name: str, description: str) -> dict[str, object]:
         payload = ApplicationCommandPayload(
             name=name, description=description, contexts=_ALL_CONTEXTS, integration_types=[0]
@@ -286,7 +287,7 @@ def _remote_commands() -> bytes:
         return msgspec.json.decode(msgspec.json.encode(payload), type=dict[str, object])
 
     ping, old = plain("ping", "Old text"), plain("old", "Gone")
-    return _json([{**c, "id": "99", "application_id": str(APP_ID), "version": "1"} for c in (ping, old)])
+    return _json([{**command, "id": "99", "application_id": str(APP_ID), "version": "1"} for command in (ping, old)])
 
 
 _SYNC_BOT = """
@@ -321,12 +322,12 @@ def test_plan_matches_what_sync_would_upload() -> None:
                 diffs = await plan(bot)
             finally:
                 await bot.close(keep_sessions=False)
-            assert [d.guild_id for d in diffs] == [None]
+            assert [diff.guild_id for diff in diffs] == [None]
             (only,) = diffs
             assert not only.in_sync
-            assert [c.name for c in only.changed] == ["ping"]
+            assert [command.name for command in only.changed] == ["ping"]
             assert only.changed[0].fields == ("description",)
-            assert [c.name for c in only.removed] == ["old"]
+            assert [command.name for command in only.removed] == ["old"]
             assert format_diff(diffs) == ["global: 1 local, 2 on Discord", "  - old", "  ~ ping: description"]
 
     asyncio.run(check())
@@ -343,24 +344,28 @@ def test_commands_cli_diff_and_sync(
 
         assert main(["commands", "diff", "--bot", spec]) == 0
         assert main(["commands", "diff", "--bot", spec, "--check"]) == 1
-        out = capsys.readouterr().out
-        assert "global: 2 local, 2 on Discord" in out
-        assert "  + hello" in out
-        assert "  - old" in out
-        assert "  ~ ping: description" in out
-        assert f"guild {GUILD_ID}: 1 local, 0 on Discord" in out
-        assert not [m for m, _, _ in fake.requests if m == "PUT"]
+        output = capsys.readouterr().out
+        assert "global: 2 local, 2 on Discord" in output
+        assert "  + hello" in output
+        assert "  - old" in output
+        assert "  ~ ping: description" in output
+        assert f"guild {GUILD_ID}: 1 local, 0 on Discord" in output
+        assert not [method for method, _, _ in fake.requests if method == "PUT"]
 
         fake.requests.clear()
         fake.bodies.clear()
         assert main(["commands", "sync", "--bot", spec, "--guild", str(GUILD_ID)]) == 0
-        puts = [(p, body) for (m, p, _), body in zip(fake.requests, fake.bodies, strict=True) if m == "PUT"]
-        assert [p for p, _ in puts] == [f"/api/v10/applications/{APP_ID}/guilds/{GUILD_ID}/commands"]
-        assert [c["name"] for c in msgspec.json.decode(puts[0][1], type=list[dict[str, object]])] == ["local"]
+        puts = [
+            (path, body) for (method, path, _), body in zip(fake.requests, fake.bodies, strict=True) if method == "PUT"
+        ]
+        assert [path for path, _ in puts] == [f"/api/v10/applications/{APP_ID}/guilds/{GUILD_ID}/commands"]
+        assert [command["name"] for command in msgspec.json.decode(puts[0][1], type=list[dict[str, object]])] == [
+            "local"
+        ]
 
         fake.requests.clear()
         assert main(["commands", "sync", "--bot", spec]) == 0
-        put_paths = sorted(p for m, p, _ in fake.requests if m == "PUT")
+        put_paths = sorted(path for method, path, _ in fake.requests if method == "PUT")
         # Bot.sync_commands visits every scope; the guild scope differs too, since the fake keeps no state.
         assert put_paths == [
             f"/api/v10/applications/{APP_ID}/commands",
@@ -386,6 +391,6 @@ def test_supervisor_and_node_forward_to_the_cluster_clis(capsys: pytest.CaptureF
 
 def test_no_subcommand_prints_help(capsys: pytest.CaptureFixture[str]) -> None:
     assert main([]) == 2
-    out = capsys.readouterr().out
+    output = capsys.readouterr().out
     for name in ("new", "doctor", "commands", "supervisor", "node"):
-        assert name in out
+        assert name in output

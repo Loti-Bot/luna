@@ -1,31 +1,4 @@
-"""Runs a bot as several worker processes, on one host or many, and replaces them without downtime.
-
-Rolling restart (new code, same shards): for each cluster a new worker boots with the new
-code, the old worker freezes its shards without ending the sessions and writes its cache to a
-handoff snapshot, and the new worker loads that snapshot and resumes the same sessions. Discord
-replays every event after the frozen sequence numbers, so nothing is lost or handled twice.
-If the new code fails to boot, the old worker is never frozen and keeps serving. The new worker
-always starts on the same host as the old one, since the snapshot is a local file.
-
-Resharding (different shard count): sessions cannot carry over, so a full new generation
-identifies with dispatch turned off and fills its cache while the old one keeps serving. Once
-every new shard is ready, delivery switches over: old workers stop dispatching, new ones start,
-and the old generation shuts down. Events arriving in the few milliseconds between those two
-switches are dropped by both generations; nothing is handled twice.
-
-Several hosts: run ``luna-node`` on each extra server (see :mod:`luna.cluster.node`) and give
-the supervisor ``listen=``. Clusters are placed on the least loaded node by capacity. Every
-worker gets the mesh address of every other cluster (:mod:`luna.cluster.mesh`), so clusters talk
-directly instead of through the supervisor. If a node drops off, its clusters are started again
-elsewhere after ``node_grace`` seconds; with Redis configured they resume the saved sessions.
-
-Failures: :meth:`Supervisor.watch` restarts a worker that exits on its own, after a delay that
-doubles with each consecutive crash (``restart_delay`` up to ``max_restart_delay``), and kills
-one stuck short of READY for ``ready_timeout``. A shard never runs in two workers at once: a
-replacement connects only once the worker it replaces has frozen its shards, exited, been
-killed, or sat on a lost node for ``node_grace`` seconds. :meth:`Supervisor.health` reports
-each worker's phase, ready shards and restart count.
-"""
+"""Runs a bot as several worker processes, on one host or many, and replaces them without downtime."""
 
 from __future__ import annotations
 
@@ -114,15 +87,12 @@ _log = logging.getLogger("luna.cluster")
 _IDENTIFY_GAP = 5.5
 _HEARTBEAT = 5.0
 _LINK_TIMEOUT = 20.0
-_SPAWN_TIMEOUT = 60.0
 _WATCH_EVERY = 2.0
-# Old workers get this long to confirm they stopped dispatching before new ones start.
-_ACK_TIMEOUT = 5.0
 LOCAL = "local"
 
 type WorkerPhase = Literal["spawned", "booted", "starting", "connecting", "ready", "frozen", "stopped", "exited"]
-"""Where a worker is in its life: ``starting`` once told to start, ``connecting`` while its
-shards identify or resume, ``ready`` once all of them are."""
+"""``starting`` once told to start, ``connecting`` while its shards identify or resume, ``ready``
+once all of them are."""
 
 
 class WorkerError(RuntimeError):
@@ -142,14 +112,12 @@ class ClusterSpec:
 
 @dataclass(slots=True, eq=False)
 class Worker(ABC):
-    """One worker process as the supervisor sees it, wherever it runs."""
-
     spec: ClusterSpec
     generation: int
     node: str
     inbox: asyncio.Queue[WorkerMessage | None] = field(default_factory=asyncio.Queue[WorkerMessage | None])
     mesh: str | None = None
-    """The worker's mesh address, from its ``Booted`` message."""
+    """``host:port`` of its mesh node, known once it has booted."""
     lost_at: float | None = None
     """When the node running it dropped off; ``None`` while it is reachable."""
     phase: WorkerPhase = "spawned"
@@ -190,8 +158,11 @@ class Worker(ABC):
             case Ready(shard_ids=shard_ids):
                 self.phase = "ready"
                 self.ready_shards = tuple(shard_ids)
-            case Frozen() | Stopped():
-                self.phase = "frozen" if isinstance(message, Frozen) else "stopped"
+            case Frozen():
+                self.phase = "frozen"
+                self.ready_shards = ()
+            case Stopped():
+                self.phase = "stopped"
                 self.ready_shards = ()
             case None:
                 self.phase = "exited"
@@ -211,8 +182,7 @@ class Worker(ABC):
             while True:
                 message = await self.inbox.get()
                 if message is None:
-                    msg = f"cluster {self.spec.cluster_id} exited while waiting for {kind.__name__}"
-                    raise WorkerError(msg)
+                    raise WorkerError(f"cluster {self.spec.cluster_id} exited while waiting for {kind.__name__}")
                 if isinstance(message, kind):
                     return message
 
@@ -234,39 +204,38 @@ class WorkerProcess(Worker):
     process: asyncio.subprocess.Process | None = None
     reader: asyncio.Task[None] | None = None
 
-    def _proc(self) -> asyncio.subprocess.Process:
+    def _started_process(self) -> asyncio.subprocess.Process:
         assert self.process is not None
         return self.process
 
     @property
     @override
     def pid(self) -> int | None:
-        return self._proc().pid
+        return self._started_process().pid
 
     @property
     @override
     def returncode(self) -> int | None:
-        return self._proc().returncode
+        return self._started_process().returncode
 
     @override
     def send(self, message: SupervisorMessage) -> None:
-        stdin = self._proc().stdin
+        stdin = self._started_process().stdin
         if stdin is None or stdin.is_closing():
-            msg = f"cluster {self.spec.cluster_id} is not accepting messages"
-            raise WorkerError(msg)
+            raise WorkerError(f"cluster {self.spec.cluster_id} is not accepting messages")
         stdin.write(encode(message))
 
     @override
     def kill(self) -> None:
         with contextlib.suppress(ProcessLookupError):
-            self._proc().kill()
+            self._started_process().kill()
 
     @override
     async def exited(self) -> None:
-        _ = await self._proc().wait()
+        _ = await self._started_process().wait()
 
     async def read_loop(self) -> None:
-        stdout = self._proc().stdout
+        stdout = self._started_process().stdout
         if stdout is None:
             return
         while line := await stdout.readline():
@@ -300,8 +269,7 @@ class RemoteWorker(Worker):
     @override
     def send(self, message: SupervisorMessage) -> None:
         if self.remote is None or self.code is not None:
-            msg = f"cluster {self.spec.cluster_id} is not accepting messages"
-            raise WorkerError(msg)
+            raise WorkerError(f"cluster {self.spec.cluster_id} is not accepting messages")
         # Snapshot paths are local to the node; it resolves the name inside its own handoff dir.
         match message:
             case Freeze(snapshot=str(path)) | Start(snapshot=str(path)):
@@ -310,8 +278,8 @@ class RemoteWorker(Worker):
                 pass
         try:
             self.remote.link.send(ToWorker(self.key, msgspec.Raw(encode(message).rstrip(b"\n"))))
-        except LinkError as e:
-            raise WorkerError(str(e)) from e
+        except LinkError as error:
+            raise WorkerError(str(error)) from error
 
     @override
     def kill(self) -> None:
@@ -334,8 +302,6 @@ class RemoteWorker(Worker):
 
 
 class Node(ABC):
-    """A place workers run: this host, or a remote host's ``luna-node``."""
-
     name: str
     capacity: int
 
@@ -352,8 +318,6 @@ class Node(ABC):
 
 
 class LocalNode(Node):
-    """Runs workers as child processes of the supervisor."""
-
     command: tuple[str, ...]
     env: dict[str, str]
     mesh: MeshSettings
@@ -403,31 +367,19 @@ class RemoteNode(Node):
         self.workers[key] = worker
         try:
             self.link.send(Spawn(key, dict(env)))
-            worker.remote_pid = await asyncio.wait_for(started, _SPAWN_TIMEOUT)
-        except (LinkError, TimeoutError, WorkerError) as e:
+            worker.remote_pid = await asyncio.wait_for(started, 60)
+        except (LinkError, TimeoutError, WorkerError) as error:
             _ = self.workers.pop(key, None)
-            msg = f"node {self.name} could not start cluster {spec.cluster_id}: {e}"
-            raise WorkerError(msg) from e
+            raise WorkerError(f"node {self.name} could not start cluster {spec.cluster_id}: {error}") from error
         finally:
             _ = self._spawns.pop(key, None)
         return worker
 
     async def serve(self) -> None:
-        """Handles the node's messages until its link drops or goes quiet."""
+        """Handles the node's messages until its link drops or goes quiet, then marks its workers lost."""
         heartbeat = asyncio.create_task(self._heartbeat())
         try:
-            while True:
-                try:
-                    message = await self.link.recv(_LINK_TIMEOUT)
-                except TimeoutError:
-                    _log.error("node %s stopped answering", self.name)
-                    return
-                except LinkError as e:
-                    _log.error("node %s: %s", self.name, e)
-                    return
-                if message is None:
-                    return
-                self._on(message)
+            await self._receive_messages()
         finally:
             _ = heartbeat.cancel()
             self._alive = False
@@ -438,7 +390,22 @@ class RemoteNode(Node):
             for worker in self.workers.values():
                 worker.finish(-1, lost=True)
 
-    def _output(self, key: str, line: msgspec.Raw) -> None:
+    async def _receive_messages(self) -> None:
+        while True:
+            try:
+                message = await self.link.recv(_LINK_TIMEOUT)
+            except TimeoutError:
+                _log.error("node %s stopped answering", self.name)
+                return
+            except LinkError as error:
+                _log.error("node %s: %s", self.name, error)
+                return
+
+            if message is None:
+                return
+            self._handle_message(message)
+
+    def _deliver_output(self, key: str, line: msgspec.Raw) -> None:
         worker = self.workers.get(key)
         if worker is None:
             return
@@ -451,15 +418,16 @@ class RemoteNode(Node):
         started = self._spawns.get(key)
         if started is None or started.done():
             return
+
         if isinstance(outcome, WorkerError):
             started.set_exception(outcome)
         else:
             started.set_result(outcome)
 
-    def _on(self, message: NodeMessage) -> None:
+    def _handle_message(self, message: NodeMessage) -> None:
         match message:
             case WorkerOutput(key=key, line=line):
-                self._output(key, line)
+                self._deliver_output(key, line)
             case Spawned(key=key, pid=pid):
                 self._spawn_result(key, pid)
             case SpawnFailed(key=key, error=error):
@@ -582,18 +550,16 @@ class Supervisor:
         restart_delay: float = 1.0,
         max_restart_delay: float = 60.0,
     ) -> None:
-        """``secret`` is required to accept remote nodes (:meth:`listen`) and keys the mesh.
-        ``local_capacity`` caps the clusters run on this host (``0`` only coordinates);
-        ``None`` means as many as needed. ``mesh`` sets where local workers' mesh nodes
-        listen; its ``secret`` is replaced by one derived from ``secret``.
+        """``secret`` is required to accept remote nodes (:meth:`listen`) and keys the mesh; the
+        ``secret`` in ``mesh`` is replaced by one derived from it. ``local_capacity`` caps the
+        clusters run on this host: ``0`` only coordinates, ``None`` means as many as needed.
 
         ``handoff_timeout`` bounds how long an old worker may take to freeze before it is
         killed; ``drain_timeout`` how long :meth:`stop` waits for workers to exit. A crashed
         worker restarts after ``restart_delay`` seconds, doubling per consecutive crash up to
         ``max_restart_delay``."""
         if secret is not None and len(secret) < MIN_SECRET:
-            msg = f"the cluster secret must be at least {MIN_SECRET} bytes"
-            raise ValueError(msg)
+            raise ValueError(f"the cluster secret must be at least {MIN_SECRET} bytes")
         self.command = tuple(command)
         self.clusters = clusters
         self.shard_count = shard_count
@@ -622,22 +588,22 @@ class Supervisor:
         self._commands = 0
         self._lock = asyncio.Lock()
         self._stopping = False
-        key = mesh_secret(secret) if secret is not None else secrets.token_bytes(32)
-        local_mesh = replace(mesh or MeshSettings(secret=key), secret=key)
+
+        mesh_key = mesh_secret(secret) if secret is not None else secrets.token_bytes(32)
+        local_mesh = replace(mesh or MeshSettings(secret=mesh_key), secret=mesh_key)
         if local_capacity != 0:
             capacity = local_capacity if local_capacity is not None else 1 << 30
             self.nodes[LOCAL] = LocalNode(self.command, self.env, local_mesh, capacity)
 
     def plan(self, shard_count: int | None = None, clusters: int | None = None) -> list[ClusterSpec]:
-        count = shard_count or self.shard_count
-        layout = plan_clusters(count, clusters or self.clusters, self.max_concurrency)
-        return [ClusterSpec(i, tuple(ids), count) for i, ids in enumerate(layout)]
+        shard_count = shard_count or self.shard_count
+        layout = plan_clusters(shard_count, clusters or self.clusters, self.max_concurrency)
+        return [ClusterSpec(cluster_id, tuple(shard_ids), shard_count) for cluster_id, shard_ids in enumerate(layout)]
 
     async def listen(self, host: str, port: int, *, ssl: _ssl.SSLContext | None = None) -> tuple[str, int]:
         """Accepts ``luna-node`` agents on ``host:port``. Returns the bound address."""
         if self._secret is None:
-            msg = "accepting remote nodes needs a cluster secret"
-            raise ValueError(msg)
+            raise ValueError("accepting remote nodes needs a cluster secret")
         self._server = await asyncio.start_server(self._accept_node, host, port, ssl=ssl, limit=LINK_LIMIT)
         bound: tuple[str, int] = self._server.sockets[0].getsockname()[:2]  # pyright: ignore[reportAny]
         _log.info("accepting nodes on %s:%d%s", bound[0], bound[1], " over TLS" if ssl else "")
@@ -648,18 +614,21 @@ class Supervisor:
         if task is not None:
             self._node_tasks.add(task)
             task.add_done_callback(self._node_tasks.discard)
+
         assert self._secret is not None
         try:
             link = await accept_link(reader, writer, self._secret)
             hello = await link.recv(10)
-        except (LinkError, TimeoutError, ConnectionError) as e:
-            _log.warning("rejected a node connection: %s", e)
+        except (LinkError, TimeoutError, ConnectionError) as error:
+            _log.warning("rejected a node connection: %s", error)
             writer.close()
             return
+
         if not isinstance(hello, NodeHello) or hello.capacity < 0:
             _log.warning("node at %s did not introduce itself", link.peer)
             await link.close()
             return
+
         current = self.nodes.get(hello.name)
         if current is not None and current.alive:
             _log.warning("refused a second node named %r from %s", hello.name, link.peer)
@@ -667,6 +636,7 @@ class Supervisor:
                 link.send(Refused(f"a node named {hello.name!r} is already connected"))
             await link.close()
             return
+
         node = RemoteNode(hello.name, hello.capacity, link)
         self.nodes[hello.name] = node
         self._capacity_changed.set()
@@ -676,12 +646,12 @@ class Supervisor:
         finally:
             if self.nodes.get(hello.name) is node:
                 del self.nodes[hello.name]
-            lost = sorted(w.spec.cluster_id for w in node.workers.values())
+            lost = sorted(worker.spec.cluster_id for worker in node.workers.values())
             if not self._stopping:
                 _log.error("node %s left; clusters %s will restart elsewhere", hello.name, lost or "none")
 
     def capacity(self) -> int:
-        return sum(n.capacity for n in self.nodes.values() if n.alive)
+        return sum(node.capacity for node in self.nodes.values() if node.alive)
 
     async def wait_for_capacity(self, clusters: int | None = None) -> None:
         """Waits until the connected nodes can hold ``clusters`` (default: all) workers."""
@@ -694,17 +664,18 @@ class Supervisor:
                     _ = await self._capacity_changed.wait()
 
     def _load(self) -> Counter[str]:
-        return Counter(w.node for w in itertools.chain(self.workers.values(), self._fresh.values()))
+        return Counter(worker.node for worker in itertools.chain(self.workers.values(), self._fresh.values()))
 
     def _place(self, prefer: str | None = None) -> Node:
         if prefer is not None and (node := self.nodes.get(prefer)) is not None and node.alive:
             return node
-        alive = [n for n in self.nodes.values() if n.alive and n.capacity > 0]
+
+        alive = [node for node in self.nodes.values() if node.alive and node.capacity > 0]
         if not alive:
-            msg = "no node is available to run a cluster"
-            raise WorkerError(msg)
+            raise WorkerError("no node is available to run a cluster")
+
         load = self._load()
-        return min(alive, key=lambda n: (load[n.name] / n.capacity, -n.capacity, n.name))
+        return min(alive, key=lambda node: (load[node.name] / node.capacity, -node.capacity, node.name))
 
     def _env(self, spec: ClusterSpec, generation: int, node: Node, peers: int | None) -> dict[str, str]:
         return {
@@ -713,11 +684,9 @@ class Supervisor:
             "LUNA_SHARD_IDS": ",".join(map(str, spec.shard_ids)),
             "LUNA_SHARD_COUNT": str(spec.shard_count),
             # The global REST limit is per token, so it is split across every host. A rolling
-            # restart replaces one cluster at a time, so at most one extra worker runs beside
-            # the rest; a reshard passes its own count. Budgeting for twice as many halved
-            # every cluster's share for good and queued requests behind it...
+            # restart runs at most one extra worker beside the rest; a reshard passes its own count.
             "LUNA_CLUSTER_COUNT": str(peers or self.clusters + 1),
-            # ...while the invalid-request ban is per IP, so it is split across this host only.
+            # The invalid-request ban is per IP, so it is split across this host only.
             "LUNA_HOST_CLUSTER_COUNT": str(2 * max(1, min(node.capacity, self.clusters))),
             "LUNA_GENERATION": str(generation),
         }
@@ -726,8 +695,8 @@ class Supervisor:
         self, spec: ClusterSpec, generation: int, peers: int | None = None, prefer: str | None = None
     ) -> Worker:
         if self._stopping:
-            msg = "the supervisor is stopping"
-            raise WorkerError(msg)
+            raise WorkerError("the supervisor is stopping")
+
         node = self._place(prefer)
         worker = await node.spawn(spec, generation, self._env(spec, generation, node, peers))
         self._live = [*self._alive(), worker]
@@ -735,13 +704,13 @@ class Supervisor:
             # stop() began while this worker was being started, so it was not told to stop.
             with contextlib.suppress(WorkerError):
                 worker.send(Shutdown())
-            msg = "the supervisor is stopping"
-            raise WorkerError(msg)
+            raise WorkerError("the supervisor is stopping")
+
         _log.info("cluster %d gen %d started on %s as pid %s", spec.cluster_id, generation, node.name, worker.pid)
         return worker
 
     def _alive(self) -> list[Worker]:
-        return [w for w in self._live if w.returncode is None]
+        return [worker for worker in self._live if worker.returncode is None]
 
     async def _boot(
         self, spec: ClusterSpec, generation: int, peers: int | None = None, prefer: str | None = None
@@ -759,13 +728,14 @@ class Supervisor:
         resharding generation cannot route to the one it replaces."""
         if not workers:
             return
+
         shard_count = next(iter(workers.values())).spec.shard_count
         table = Peers(
             shard_count,
             [
-                Peer(cid, w.mesh, list(w.spec.shard_ids))
-                for cid, w in sorted(workers.items())
-                if w.mesh is not None and w.returncode is None
+                Peer(cluster_id, worker.mesh, list(worker.spec.shard_ids))
+                for cluster_id, worker in sorted(workers.items())
+                if worker.mesh is not None and worker.returncode is None
             ],
         )
         for worker in workers.values():
@@ -779,27 +749,31 @@ class Supervisor:
         await self.wait_for_capacity()
         async with self._lock:
             self._generation += 1
-            up = 0
+            started_count = 0
             for spec in self.plan():
-                worker = await self._spawn(spec, self._generation)
-                self.workers[spec.cluster_id] = worker
-                try:
-                    _ = await worker.expect(Booted, self.boot_timeout)
-                    self._publish_peers(self.workers)
-                    worker.send_start(Start())
-                    _ = await worker.expect(Started, self.boot_timeout)
-                    _ = await worker.expect(Ready, self.ready_timeout)
-                except (WorkerError, TimeoutError) as e:
-                    worker.kill()
-                    if self._stopping:
-                        raise
-                    _log.error("cluster %d failed to start (%s); it will be restarted", spec.cluster_id, _why(e))
-                else:
-                    up += 1
+                if await self._start_cluster(spec):
+                    started_count += 1
                 await asyncio.sleep(_IDENTIFY_GAP)
-            if up == 0:
-                msg = "no cluster started"
-                raise WorkerError(msg)
+
+            if started_count == 0:
+                raise WorkerError("no cluster started")
+
+    async def _start_cluster(self, spec: ClusterSpec) -> bool:
+        worker = await self._spawn(spec, self._generation)
+        self.workers[spec.cluster_id] = worker
+        try:
+            _ = await worker.expect(Booted, self.boot_timeout)
+            self._publish_peers(self.workers)
+            worker.send_start(Start())
+            _ = await worker.expect(Started, self.boot_timeout)
+            _ = await worker.expect(Ready, self.ready_timeout)
+        except (WorkerError, TimeoutError) as error:
+            worker.kill()
+            if self._stopping:
+                raise
+            _log.error("cluster %d failed to start (%s); it will be restarted", spec.cluster_id, _why(error))
+            return False
+        return True
 
     async def rolling_restart(self) -> bool:
         """Replaces every worker with one running the current code, one cluster at a time.
@@ -816,11 +790,14 @@ class Supervisor:
             return True
 
     async def _replace(self, cluster_id: int, old: Worker) -> bool:
+        # A shard must never run in two workers at once: the new worker boots without connecting,
+        # and is told to start only once the old one has frozen its shards or is gone.
         try:
             new = await self._boot(old.spec, self._generation, prefer=old.node)
-        except (WorkerError, TimeoutError) as e:
-            _log.error("cluster %d: new code failed to boot (%s); keeping the old worker", cluster_id, _why(e))
+        except (WorkerError, TimeoutError) as error:
+            _log.error("cluster %d: new code failed to boot (%s); keeping the old worker", cluster_id, _why(error))
             return False
+
         start: Start | None = None
         snapshot = self.handoff_dir / f"cluster-{cluster_id}-gen-{self._generation}.snap"
         if new.node == old.node and old.returncode is None:
@@ -833,6 +810,7 @@ class Supervisor:
             with contextlib.suppress(OSError):
                 await asyncio.to_thread(snapshot.unlink, missing_ok=True)
             start = Start()
+
         self.workers[cluster_id] = new
         try:
             new.send_start(start)
@@ -840,13 +818,14 @@ class Supervisor:
             _ = await new.expect(Started, self.boot_timeout)
             await old.wait(30)
             _ = await new.expect(Ready, self.ready_timeout)
-        except (WorkerError, TimeoutError) as e:
+        except (WorkerError, TimeoutError) as error:
             _log.error(
-                "cluster %d: new worker failed after taking over (%s); it will be restarted", cluster_id, _why(e)
+                "cluster %d: new worker failed after taking over (%s); it will be restarted", cluster_id, _why(error)
             )
             new.kill()
             await old.wait(30)
             return False
+
         _log.info("cluster %d now on generation %d", cluster_id, self._generation)
         return True
 
@@ -856,8 +835,10 @@ class Supervisor:
         try:
             old.send(Freeze(snapshot=str(snapshot)))
             frozen = await old.expect(Frozen, self.handoff_timeout)
-        except (WorkerError, TimeoutError) as e:
-            _log.error("cluster %d: old worker failed to hand over (%s); the new one starts fresh", cluster_id, _why(e))
+        except (WorkerError, TimeoutError) as error:
+            _log.error(
+                "cluster %d: old worker failed to hand over (%s); the new one starts fresh", cluster_id, _why(error)
+            )
             old.kill()
             return None
         return Start(sessions=frozen.sessions, snapshot=str(snapshot))
@@ -876,69 +857,82 @@ class Supervisor:
             self._generation += 1
             self._fresh = {}
             specs = self.plan(shard_count, clusters)
-            peers = max(len(self.workers), self.clusters) + len(specs)
             try:
-                for spec in specs:
-                    worker = await self._boot(spec, self._generation, peers)
-                    self._fresh[spec.cluster_id] = worker
-                    self._publish_peers(self._fresh)
-                    worker.send_start(Start(dispatch=False))
-                    _ = await worker.expect(Started, self.boot_timeout)
-                    _ = await worker.expect(Ready, self.ready_timeout)
-                    await asyncio.sleep(_IDENTIFY_GAP)
-            except (WorkerError, TimeoutError) as e:
-                _log.error("reshard aborted (%s); the current generation keeps serving", _why(e))
+                await self._start_fresh(specs)
+            except (WorkerError, TimeoutError) as error:
+                _log.error("reshard aborted (%s); the current generation keeps serving", _why(error))
                 await self._discard_fresh()
                 return False
-            if dead := sorted(cid for cid, w in self._fresh.items() if w.returncode is not None):
+
+            dead = sorted(cluster_id for cluster_id, worker in self._fresh.items() if worker.returncode is not None)
+            if dead:
                 _log.error("reshard aborted: new clusters %s exited; the current generation keeps serving", dead)
                 await self._discard_fresh()
                 return False
-            fresh, self._fresh = self._fresh, {}
-            # Old workers confirm they stopped before new ones start, so no event is handled
-            # by both generations. Workers too old to confirm are not waited for.
-            await self._set_dispatch(self.workers.values(), enabled=False)
-            await self._set_dispatch(fresh.values(), enabled=True)
-            for old in self.workers.values():
-                with contextlib.suppress(WorkerError):
-                    old.send(Shutdown())
-            for old in self.workers.values():
-                with contextlib.suppress(WorkerError, TimeoutError):
-                    _ = await old.expect(Stopped, 60)
-                await old.wait(30)
+
+            fresh = self._fresh
+            self._fresh = {}
+            await self._switch_over(fresh)
+
             self.workers = fresh
             self._restarts.clear()
             self.shard_count = shard_count
             self.clusters = len(fresh)
             return True
 
+    async def _start_fresh(self, specs: Sequence[ClusterSpec]) -> None:
+        peers = max(len(self.workers), self.clusters) + len(specs)
+        for spec in specs:
+            worker = await self._boot(spec, self._generation, peers)
+            self._fresh[spec.cluster_id] = worker
+            self._publish_peers(self._fresh)
+            worker.send_start(Start(dispatch=False))
+            _ = await worker.expect(Started, self.boot_timeout)
+            _ = await worker.expect(Ready, self.ready_timeout)
+            await asyncio.sleep(_IDENTIFY_GAP)
+
+    async def _switch_over(self, fresh: Mapping[int, Worker]) -> None:
+        """Moves event delivery to ``fresh``, then shuts the current generation down."""
+        # Old workers confirm they stopped before new ones start, so no event is handled
+        # by both generations. Workers too old to confirm are not waited for.
+        await self._set_dispatch(self.workers.values(), enabled=False)
+        await self._set_dispatch(fresh.values(), enabled=True)
+
+        for old in self.workers.values():
+            with contextlib.suppress(WorkerError):
+                old.send(Shutdown())
+        for old in self.workers.values():
+            with contextlib.suppress(WorkerError, TimeoutError):
+                _ = await old.expect(Stopped, 60)
+            await old.wait(30)
+
     async def _discard_fresh(self) -> None:
         for worker in self._fresh.values():
             with contextlib.suppress(WorkerError):
                 worker.send(Shutdown())
-        _ = await asyncio.gather(*(w.wait(30) for w in self._fresh.values()))
+        _ = await asyncio.gather(*(worker.wait(30) for worker in self._fresh.values()))
         self._fresh = {}
 
     @staticmethod
     async def _set_dispatch(workers: Iterable[Worker], *, enabled: bool) -> None:
-        waiting: list[Worker] = []
+        confirming: list[Worker] = []
         for worker in workers:
-            ack = DISPATCH_ACK in worker.features
+            can_confirm = DISPATCH_ACK in worker.features
             try:
-                worker.send(SetDispatch(enabled=enabled, ack=ack))
+                worker.send(SetDispatch(enabled=enabled, ack=can_confirm))
             except WorkerError:
                 continue
-            if ack:
-                waiting.append(worker)
+            if can_confirm:
+                confirming.append(worker)
 
-        async def confirmed(worker: Worker) -> None:
+        async def await_confirmation(worker: Worker) -> None:
             try:
-                while (await worker.expect(DispatchSet, _ACK_TIMEOUT)).enabled != enabled:
+                while (await worker.expect(DispatchSet, 5)).enabled != enabled:
                     pass
-            except (WorkerError, TimeoutError) as e:
-                _log.warning("cluster %d did not confirm dispatch=%s: %s", worker.spec.cluster_id, enabled, _why(e))
+            except (WorkerError, TimeoutError) as error:
+                _log.warning("cluster %d did not confirm dispatch=%s: %s", worker.spec.cluster_id, enabled, _why(error))
 
-        _ = await asyncio.gather(*(confirmed(w) for w in waiting))
+        _ = await asyncio.gather(*(await_confirmation(worker) for worker in confirming))
 
     async def forward(
         self, name: str, args: Sequence[str] = (), *, cluster: int | None = None, within: float = 60.0
@@ -949,7 +943,9 @@ class Supervisor:
         async with self._lock:
             self._commands += 1
             command = Command(self._commands, name, list(args))
-            workers = sorted(item for item in self.workers.items() if cluster in {None, item[0]})
+            workers = sorted(
+                (cluster_id, worker) for cluster_id, worker in self.workers.items() if cluster in {None, cluster_id}
+            )
             replies = await asyncio.gather(*(self._ask(worker, command, within) for _, worker in workers))
             return {cluster_id: reply for (cluster_id, _), reply in zip(workers, replies, strict=True)}
 
@@ -961,8 +957,8 @@ class Supervisor:
                 # A reply to an earlier command that timed out can still be queued; skip it.
                 while (reply := await worker.expect(Reply, within)).id != command.id:
                     pass
-        except WorkerError as e:
-            return Reply(command.id, ok=False, text=str(e))
+        except WorkerError as error:
+            return Reply(command.id, ok=False, text=str(error))
         except TimeoutError:
             return Reply(command.id, ok=False, text=f"no reply within {within:g}s")
         return reply
@@ -976,10 +972,12 @@ class Supervisor:
         for worker in self._alive():
             with contextlib.suppress(WorkerError):
                 worker.send(Shutdown())
+
         async with self._lock:
-            _ = await asyncio.gather(*(w.wait(self.drain_timeout) for w in self._alive()))
+            _ = await asyncio.gather(*(worker.wait(self.drain_timeout) for worker in self._alive()))
             self.workers.clear()
             self._live.clear()
+
         if self._server is not None:
             self._server.close()
         for node in list(self.nodes.values()):
@@ -989,57 +987,68 @@ class Supervisor:
             _ = task.cancel()
 
     def health(self) -> Health:
-        """Where every node and worker stands, for status pages and readiness probes."""
-        workers = [self._worker_health(cid, w, track=True) for cid, w in sorted(self.workers.items())]
+        workers = [
+            self._worker_health(cluster_id, worker, track=True) for cluster_id, worker in sorted(self.workers.items())
+        ]
+        resharding = [
+            self._worker_health(cluster_id, worker, track=False) for cluster_id, worker in sorted(self._fresh.items())
+        ]
         load = self._load()
+
         return Health(
-            ready=bool(workers) and not self._stopping and all(w.phase == "ready" for w in workers),
+            ready=bool(workers) and not self._stopping and all(worker.phase == "ready" for worker in workers),
             busy=self._lock.locked(),
             stopping=self._stopping,
             shard_count=self.shard_count,
-            nodes=tuple(NodeHealth(name, n.capacity, n.alive, load[name]) for name, n in sorted(self.nodes.items())),
+            nodes=tuple(
+                NodeHealth(name, node.capacity, node.alive, load[name]) for name, node in sorted(self.nodes.items())
+            ),
             workers=tuple(workers),
-            resharding=tuple(self._worker_health(cid, w, track=False) for cid, w in sorted(self._fresh.items())),
+            resharding=tuple(resharding),
         )
 
-    def _worker_health(self, cluster_id: int, w: Worker, *, track: bool) -> WorkerHealth:
+    def _worker_health(self, cluster_id: int, worker: Worker, *, track: bool) -> WorkerHealth:
         """``track`` is for serving workers, whose crashes count toward restarts."""
-        down = w.returncode is not None
+        down = worker.returncode is not None
         restarts = _Restarts()
         if track:
-            restarts = self._note_exit(cluster_id, w) if down else self._restarts.get(cluster_id, restarts)
+            restarts = self._note_exit(cluster_id, worker) if down else self._restarts.get(cluster_id, restarts)
+
         return WorkerHealth(
             cluster_id=cluster_id,
-            generation=w.generation,
-            node=w.node,
-            pid=w.pid,
-            phase="lost" if w.lost_at is not None else w.phase,
-            shard_ids=w.spec.shard_ids,
-            ready_shards=w.ready_shards,
-            mesh=w.mesh,
+            generation=worker.generation,
+            node=worker.node,
+            pid=worker.pid,
+            phase="lost" if worker.lost_at is not None else worker.phase,
+            shard_ids=worker.spec.shard_ids,
+            ready_shards=worker.ready_shards,
+            mesh=worker.mesh,
             restarts=restarts.count,
-            last_exit=w.returncode if down else restarts.last_exit,
-            restart_in=max(0.0, restarts.due - time.monotonic()) if down and restarts.seen is w else None,
+            last_exit=worker.returncode if down else restarts.last_exit,
+            restart_in=max(0.0, restarts.due - time.monotonic()) if down and restarts.seen is worker else None,
         )
 
     def status(self) -> list[str]:
         health = self.health()
-        flags = [name for name, on in (("stopping", health.stopping), ("busy", health.busy)) if on]
+        flags = [name for name, is_set in (("stopping", health.stopping), ("busy", health.busy)) if is_set]
         lines = [", ".join(["ready" if health.ready else "not ready", *flags])]
         lines.extend(
-            f"node {n.name}: capacity {n.capacity}, {'up' if n.alive else 'down'}, {n.clusters} clusters"
-            for n in health.nodes
+            f"node {node.name}: capacity {node.capacity}, {'up' if node.alive else 'down'}, {node.clusters} clusters"
+            for node in health.nodes
         )
-        for w in health.workers:
+
+        for worker in health.workers:
             line = (
-                f"cluster {w.cluster_id} gen {w.generation} on {w.node} pid {w.pid} mesh {w.mesh}"
-                f" shards {list(w.shard_ids)} {w.phase} ({len(w.ready_shards)}/{len(w.shard_ids)} ready)"
+                f"cluster {worker.cluster_id} gen {worker.generation} on {worker.node} pid {worker.pid}"
+                f" mesh {worker.mesh} shards {list(worker.shard_ids)} {worker.phase}"
+                f" ({len(worker.ready_shards)}/{len(worker.shard_ids)} ready)"
             )
-            if w.restarts:
-                line += f", restarted {w.restarts}x, last exit {w.last_exit}"
-            if w.restart_in is not None:
-                line += f", restarting in {w.restart_in:.1f}s"
+            if worker.restarts:
+                line += f", restarted {worker.restarts}x, last exit {worker.last_exit}"
+            if worker.restart_in is not None:
+                line += f", restarting in {worker.restart_in:.1f}s"
             lines.append(line)
+
         return lines
 
     def _delay(self, failures: int) -> float:
@@ -1048,15 +1057,18 @@ class Supervisor:
     def _note_exit(self, cluster_id: int, worker: Worker) -> _Restarts:
         """Counts ``worker``'s exit once and schedules its restart."""
         restarts = self._restarts.setdefault(cluster_id, _Restarts())
-        if restarts.seen is not worker:
-            exited = worker.exited_at or time.monotonic()
-            stable = exited - worker.spawned_at >= self.max_restart_delay
-            restarts.seen = worker
-            restarts.last_exit = worker.returncode
-            restarts.failures = 1 if stable else restarts.failures + 1
-            restarts.due = exited + self._delay(restarts.failures)
-            if worker.lost_at is not None:
-                restarts.due = max(restarts.due, worker.lost_at + self.node_grace)
+        if restarts.seen is worker:
+            return restarts
+
+        exited_at = worker.exited_at or time.monotonic()
+        was_stable = exited_at - worker.spawned_at >= self.max_restart_delay
+        restarts.seen = worker
+        restarts.last_exit = worker.returncode
+        restarts.failures = 1 if was_stable else restarts.failures + 1
+        restarts.due = exited_at + self._delay(restarts.failures)
+        if worker.lost_at is not None:
+            restarts.due = max(restarts.due, worker.lost_at + self.node_grace)
+
         return restarts
 
     async def watch(self) -> None:
@@ -1090,25 +1102,27 @@ class Supervisor:
             # stop(), a reshard or a rolling restart may have replaced it while this waited.
             if self._stopping or self.workers.get(cluster_id) is not dead:
                 return
+
             restarts = self._restarts[cluster_id]
             restarts.count += 1
             _log.error("cluster %d exited with %s; restarting", cluster_id, dead.returncode)
             prefer = dead.node if dead.lost_at is None else None
             try:
                 new = await self._boot(dead.spec, dead.generation, prefer=prefer)
-            except (WorkerError, TimeoutError) as e:
+            except (WorkerError, TimeoutError) as error:
                 restarts.failures += 1
                 delay = self._delay(restarts.failures)
                 restarts.due = time.monotonic() + delay
-                _log.error("cluster %d failed to restart (%s); trying again in %.1fs", cluster_id, _why(e), delay)
+                _log.error("cluster %d failed to restart (%s); trying again in %.1fs", cluster_id, _why(error), delay)
                 return
+
             self.workers[cluster_id] = new
             self._publish_peers(self.workers)
             try:
                 new.send_start(Start())
                 _ = await new.expect(Started, self.boot_timeout)
-            except (WorkerError, TimeoutError) as e:
-                _log.error("cluster %d failed to restart: %s", cluster_id, _why(e))
+            except (WorkerError, TimeoutError) as error:
+                _log.error("cluster %d failed to restart: %s", cluster_id, _why(error))
                 new.kill()
                 return
             await asyncio.sleep(_IDENTIFY_GAP)

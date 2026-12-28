@@ -13,22 +13,29 @@ use luna_core::mesh::{Inbound, Mesh, MeshConfig, MeshError as CoreError, Replier
 
 use crate::errors::{MeshError, MeshRemoteError};
 
-fn err(e: CoreError) -> PyErr {
-    match e {
+fn to_py_err(error: CoreError) -> PyErr {
+    match error {
         CoreError::Timeout => PyTimeoutError::new_err("mesh request timed out"),
         CoreError::Remote { cluster, message } => {
             MeshRemoteError::new_err((format!("cluster {cluster}: {message}"), cluster, message))
         }
-        CoreError::Config(m) => PyValueError::new_err(m),
+        CoreError::Config(message) => PyValueError::new_err(message),
         other => MeshError::new_err(other.to_string()),
     }
 }
 
 fn duration(seconds: f64) -> PyResult<Duration> {
-    if seconds.is_finite() && seconds > 0.0 {
-        Ok(Duration::from_secs_f64(seconds))
-    } else {
-        Err(PyValueError::new_err("timeout must be a positive number of seconds"))
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return Err(PyValueError::new_err("timeout must be a positive number of seconds"));
+    }
+
+    Ok(Duration::from_secs_f64(seconds))
+}
+
+fn reply_or_exception(py: Python<'_>, reply: Result<Bytes, CoreError>) -> Py<PyAny> {
+    match reply {
+        Ok(body) => PyBytes::new(py, &body).into_any().unbind(),
+        Err(error) => to_py_err(error).into_value(py).into_any(),
     }
 }
 
@@ -46,13 +53,14 @@ pub struct MeshMessage {
 }
 
 impl From<Inbound> for MeshMessage {
-    fn from(mut m: Inbound) -> Self {
-        let replier = m.take_replier();
+    fn from(mut inbound: Inbound) -> Self {
+        let replier = inbound.take_replier();
+
         Self {
-            source: m.source,
+            source: inbound.source,
             is_request: replier.is_some(),
-            topic: m.topic,
-            body: m.body,
+            topic: inbound.topic,
+            body: inbound.body,
             replier: Mutex::new(replier),
         }
     }
@@ -62,8 +70,8 @@ impl MeshMessage {
     fn answer<'py>(&self, py: Python<'py>, result: Result<Bytes, String>) -> PyResult<Bound<'py, PyAny>> {
         let replier = self.replier.lock().take();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            if let Some(r) = replier {
-                r.send(result).await;
+            if let Some(replier) = replier {
+                replier.send(result).await;
             }
             Ok(())
         })
@@ -129,7 +137,7 @@ impl MeshNode {
             (None, None, None) => None,
             _ => return Err(PyValueError::new_err("TLS needs tls_cert, tls_key and tls_ca together")),
         };
-        let cfg = MeshConfig {
+        let config = MeshConfig {
             bind_host: host,
             ports,
             tls,
@@ -139,7 +147,7 @@ impl MeshNode {
             ..MeshConfig::new(cluster_id, secret)
         };
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let inner = Mesh::bind(cfg).await.map_err(err)?;
+            let inner = Mesh::bind(config).await.map_err(to_py_err)?;
             Ok(MeshNode { inner: Arc::new(inner) })
         })
     }
@@ -152,8 +160,8 @@ impl MeshNode {
     /// `(host, port)` the listener is bound to.
     #[getter]
     fn address(&self) -> (String, u16) {
-        let a = self.inner.local_addr();
-        (a.ip().to_string(), a.port())
+        let address = self.inner.local_addr();
+        (address.ip().to_string(), address.port())
     }
 
     /// Replaces the peer table: cluster id to `"host:port"`.
@@ -168,10 +176,9 @@ impl MeshNode {
     fn send<'py>(&self, py: Python<'py>, cluster: u32, topic: String, body: &[u8]) -> PyResult<Bound<'py, PyAny>> {
         let inner = Arc::clone(&self.inner);
         let body = body.to_vec();
-        pyo3_async_runtimes::tokio::future_into_py(
-            py,
-            async move { inner.send(cluster, &topic, &body).await.map_err(err) },
-        )
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            inner.send(cluster, &topic, &body).await.map_err(to_py_err)
+        })
     }
 
     #[pyo3(signature = (cluster, topic, body, timeout = 10.0))]
@@ -187,7 +194,7 @@ impl MeshNode {
         let body = body.to_vec();
         let timeout = duration(timeout)?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let reply = inner.request(cluster, &topic, &body, timeout).await.map_err(err)?;
+            let reply = inner.request(cluster, &topic, &body, timeout).await.map_err(to_py_err)?;
             Ok(Python::attach(|py| PyBytes::new(py, &reply).unbind()))
         })
     }
@@ -208,19 +215,10 @@ impl MeshNode {
         let timeout = duration(timeout)?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let results = inner.request_many(&clusters, &topic, &body, timeout).await;
-            let out = Python::attach(|py| {
-                results
-                    .into_iter()
-                    .map(|(id, r)| {
-                        let value = match r {
-                            Ok(b) => PyBytes::new(py, &b).into_any().unbind(),
-                            Err(e) => err(e).into_value(py).into_any(),
-                        };
-                        (id, value)
-                    })
-                    .collect::<Vec<(u32, Py<PyAny>)>>()
-            });
-            Ok(out)
+
+            Ok(Python::attach(|py| {
+                results.into_iter().map(|(cluster, reply)| (cluster, reply_or_exception(py, reply))).collect::<Vec<_>>()
+            }))
         })
     }
 
@@ -229,7 +227,8 @@ impl MeshNode {
     fn next_messages<'py>(&self, py: Python<'py>, max_messages: usize) -> PyResult<Bound<'py, PyAny>> {
         let inner = Arc::clone(&self.inner);
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            Ok(inner.recv_batch(max_messages.max(1)).await.into_iter().map(MeshMessage::from).collect::<Vec<_>>())
+            let messages = inner.recv_batch(max_messages.max(1)).await;
+            Ok(messages.into_iter().map(MeshMessage::from).collect::<Vec<_>>())
         })
     }
 

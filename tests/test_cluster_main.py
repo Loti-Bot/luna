@@ -1,8 +1,4 @@
-"""The ``luna-supervisor`` entry point, run as an operator would: real workers, commands on stdin.
-
-test_cluster_mesh.py drives :class:`~luna.cluster.Supervisor` directly; this file covers the
-command line around it.
-"""
+"""The ``luna-supervisor`` command line, run with real workers and commands on stdin."""
 
 from __future__ import annotations
 
@@ -15,7 +11,7 @@ WORKER = Path(__file__).with_name("cluster_worker.py")
 
 
 def supervisor(*args: str, stdin: str = "") -> subprocess.CompletedProcess[str]:
-    env = {k: v for k, v in os.environ.items() if k not in {"DISCORD_TOKEN", "LUNA_CLUSTER_SECRET"}}
+    env = {name: value for name, value in os.environ.items() if name not in {"DISCORD_TOKEN", "LUNA_CLUSTER_SECRET"}}
     env["PYTHONPATH"] = str(WORKER.parent.parent)
     return subprocess.run(  # noqa: S603 - fixed arguments
         [sys.executable, "-m", "luna.cluster", *args],

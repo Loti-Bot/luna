@@ -127,8 +127,8 @@ async def _seed(db: Db) -> None:
     for user, name, xp in [(1, "Ann", 30), (2, "ben", 10), (3, "Cat", 20)]:
         _ = await db.members.create(Member(guild_id=1, user_id=user, name=name, xp=xp))
     _ = await db.members.create(Member(guild_id=2, user_id=1, name="Ann", xp=5, nick="a"))
-    for n, reason in [(1, "spam"), (2, "caps")]:
-        _ = await db[Strike].create(Strike(guild_id=1, user_id=1, n=n, reason=reason))
+    for strike_number, reason in [(1, "spam"), (2, "caps")]:
+        _ = await db[Strike].create(Strike(guild_id=1, user_id=1, n=strike_number, reason=reason))
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
@@ -136,17 +136,17 @@ def test_queries_read_like_python(backend: Backend, tmp_path: Path) -> None:
     async def check(db: Db) -> None:
         await _seed(db)
         top = await db.members.where(Member.guild_id == 1).order_by(desc(Member.xp)).limit(2)
-        assert [m.name for m in top] == ["Ann", "Cat"]
-        assert [m.user_id for m in await db.members.where(Member.guild_id == 1).offset(1)] == [2, 3]
+        assert [member.name for member in top] == ["Ann", "Cat"]
+        assert [member.user_id for member in await db.members.where(Member.guild_id == 1).offset(1)] == [2, 3]
 
         mixed = await db.members.where(Member.guild_id == 1, (Member.xp > 25) | (Member.name == "ben"))
-        assert [m.user_id for m in mixed] == [1, 2]
-        assert [m.user_id for m in await db.members.where(guild_id=1, name="Cat")] == [3]
+        assert [member.user_id for member in mixed] == [1, 2]
+        assert [member.user_id for member in await db.members.where(guild_id=1, name="Cat")] == [3]
         picked = await db.members.where(Member.guild_id == 1, is_in(Member.user_id, [1, 3]))
-        assert [m.user_id for m in picked] == [1, 3]
+        assert [member.user_id for member in picked] == [1, 3]
         found = await db.members.where(Member.guild_id == 1, contains(Member.name, "A", ignore_case=True)).all()
-        assert [m.user_id for m in found] == [1, 3]
-        assert [m.user_id for m in await db.members.where(Member.name.startswith("C"))] == [3]
+        assert [member.user_id for member in found] == [1, 3]
+        assert [member.user_id for member in await db.members.where(Member.name.startswith("C"))] == [3]
         assert await db.members.where(not_(is_none(Member.nick))).count() == 1
         assert await db.members.where(Member.nick != "a").count() == 0, "None never matches, as in SQL"
         assert await db.members.where(Member.guild_id == 9).exists() is False
@@ -166,14 +166,14 @@ def test_queries_read_like_python(backend: Backend, tmp_path: Path) -> None:
 def test_writes(backend: Backend, tmp_path: Path) -> None:
     async def check(db: Db) -> None:
         await _seed(db)
-        with pytest.raises(UniqueViolation) as dup:
+        with pytest.raises(UniqueViolation) as duplicate:
             _ = await db.guilds.create(Guild(id=1))
-        assert dup.value.model == "Guild"
+        assert duplicate.value.model == "Guild"
 
         bumped = await db.members.update((1, 2), xp=Member.xp + 5, nick="b")
         assert (bumped.xp, bumped.nick) == (15, "b")
         assert await db.members.where(Member.guild_id == 1, Member.xp < 25).update(xp=Member.xp * 2) == 2
-        assert [m.xp for m in await db.members.where(guild_id=1)] == [30, 30, 40]
+        assert [member.xp for member in await db.members.where(guild_id=1)] == [30, 30, 40]
         with pytest.raises(RecordNotFound):
             _ = await db.members.update((1, 9), xp=1)
         with pytest.raises(QueryError, match="same field"):
@@ -189,7 +189,7 @@ def test_writes(backend: Backend, tmp_path: Path) -> None:
         assert await db.guilds.delete(3) is True
         assert await db.guilds.delete(3) is False
         assert await db.members.where(Member.guild_id == 2).delete() == 1
-        assert await db.members.create_many([Member(guild_id=4, user_id=u, name="x") for u in (1, 2)]) == 2
+        assert await db.members.create_many([Member(guild_id=4, user_id=user_id, name="x") for user_id in (1, 2)]) == 2
 
     _run(backend, tmp_path, check)
 
@@ -206,8 +206,8 @@ def test_include_loads_relations(backend: Backend, tmp_path: Path) -> None:
         assert one.settings is not None
         assert one.settings.welcome == "hi"
         assert two.settings is None
-        assert [m.name for m in one.members] == ["Ann", "Cat"]
-        assert [s.reason for s in one.members[0].strikes] == ["spam", "caps"]
+        assert [member.name for member in one.members] == ["Ann", "Cat"]
+        assert [strike.reason for strike in one.members[0].strikes] == ["spam", "caps"]
         assert two.members == [], "filtered out by xp >= 10"
 
         ann = await db.members.where(guild_id=1, user_id=1).include(Member.guild, Member.strikes).first()
@@ -243,9 +243,9 @@ def test_text_and_time_behave_the_same_on_every_backend(backend: Backend, tmp_pa
             _ = await db.members.create(Member(guild_id=1, user_id=user, name=name, joined=joined))
 
         ordered = await db.members.order_by(Member.name)
-        assert [m.name for m in ordered] == sorted(names), "code point order, whatever the server locale"
+        assert [member.name for member in ordered] == sorted(names), "code point order, whatever the server locale"
         found = await db.members.where(contains(Member.name, "ÉMI", ignore_case=True))
-        assert [m.name for m in found] == ["Émile", "émile"], "case is ignored beyond ASCII"
+        assert [member.name for member in found] == ["Émile", "émile"], "case is ignored beyond ASCII"
 
         member = await db.members.get_or_raise((1, 1))
         # Scylla timestamps hold milliseconds; the others hold what Python does.
@@ -273,9 +273,9 @@ def test_auto_ids_unique_keys_and_transactions(tmp_path: Path) -> None:
             first = await notes.create(Note(guild_id=1, slug="rules"))
             assert first.id == 1
             assert (await notes.get(guild_id=1, slug="rules")) == first
-            with pytest.raises(UniqueViolation) as dup:
+            with pytest.raises(UniqueViolation) as duplicate:
                 _ = await notes.create(Note(guild_id=1, slug="rules"))
-            assert dup.value.fields == ("guild_id", "slug")
+            assert duplicate.value.fields == ("guild_id", "slug")
 
             async with db.transaction() as tx:
                 _ = await tx[Note].create(Note(guild_id=1, slug="faq"))
@@ -287,7 +287,7 @@ def test_auto_ids_unique_keys_and_transactions(tmp_path: Path) -> None:
 
             with pytest.raises(RuntimeError, match="boom"):
                 await fail()
-            assert [n.slug for n in await notes.order_by(Note.slug)] == ["faq", "rules"]
+            assert [note.slug for note in await notes.order_by(Note.slug)] == ["faq", "rules"]
 
     asyncio.run(main())
 

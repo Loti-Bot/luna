@@ -76,36 +76,36 @@ def test_waits_when_session_starts_would_run_out() -> None:
 
 def test_scaler_reshards_then_respects_cooldown() -> None:
     async def main() -> None:
-        sup = FakeSupervisor(4, 1)
+        supervisor = FakeSupervisor(4, 1)
         recommended = 8
 
         async def fetch() -> GatewayBot:
             return gateway(recommended)
 
-        scaler = AutoScaler(sup, fetch, AutoScalePolicy(shards_per_cluster=4, cooldown=3600))
+        scaler = AutoScaler(supervisor, fetch, AutoScalePolicy(shards_per_cluster=4, cooldown=3600))
         assert await scaler.check() == ScaleDecision(8, 2, "scaling up: Discord recommends 8 shards, running 4")
-        assert (sup.shard_count, sup.clusters) == (8, 2)
+        assert (supervisor.shard_count, supervisor.clusters) == (8, 2)
 
         recommended = 12
         assert await scaler.check() is None  # cooling down
         assert await scaler.check(force=True) is not None
-        assert sup.calls == [(8, 2), (12, 3)]
+        assert supervisor.calls == [(8, 2), (12, 3)]
 
     asyncio.run(main())
 
 
 def test_failed_reshard_does_not_start_cooldown() -> None:
     async def main() -> None:
-        sup = FakeSupervisor(4, 1, succeed=False)
+        supervisor = FakeSupervisor(4, 1, succeed=False)
 
         async def fetch() -> GatewayBot:
             return gateway(8)
 
-        scaler = AutoScaler(sup, fetch, AutoScalePolicy(cooldown=3600))
+        scaler = AutoScaler(supervisor, fetch, AutoScalePolicy(cooldown=3600))
         assert await scaler.check() is None
-        sup.succeed = True
+        supervisor.succeed = True
         assert await scaler.check() is not None
-        assert sup.calls == [(8, 1), (8, 1)]
+        assert supervisor.calls == [(8, 1), (8, 1)]
 
     asyncio.run(main())
 
@@ -132,24 +132,24 @@ def test_small_drops_do_not_shrink() -> None:
 def flapping_scaler(
     start: int, recommendations: list[int], policy: AutoScalePolicy
 ) -> tuple[FakeSupervisor, AutoScaler]:
-    sup = FakeSupervisor(start, 1)
+    supervisor = FakeSupervisor(start, 1)
     feed = iter(recommendations)
 
     async def fetch() -> GatewayBot:
         return gateway(next(feed))
 
-    return sup, AutoScaler(sup, fetch, policy)
+    return supervisor, AutoScaler(supervisor, fetch, policy)
 
 
 def test_flapping_recommendation_does_not_thrash() -> None:
     async def main() -> None:
         # Discord's number wobbles by a shard every check, as it does near a 1,000 guild line.
         wobble = [10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10]
-        sup, scaler = flapping_scaler(10, wobble, AutoScalePolicy(headroom=0.2, scale_down=True, cooldown=0))
+        supervisor, scaler = flapping_scaler(10, wobble, AutoScalePolicy(headroom=0.2, scale_down=True, cooldown=0))
         for _ in wobble:
             _ = await scaler.check()
         # One reshard up to 11 * 1.2 = 14, then the wobble stays inside the headroom.
-        assert sup.calls == [(14, 1)]
+        assert supervisor.calls == [(14, 1)]
 
     asyncio.run(main())
 
@@ -158,24 +158,24 @@ def test_shrinking_needs_consecutive_agreement() -> None:
     async def main() -> None:
         policy = AutoScalePolicy(scale_down=True, cooldown=0, confirm_down=3)
         # A dip that recovers before three checks agree never shrinks.
-        sup, scaler = flapping_scaler(16, [16, 8, 8, 16, 8, 8, 16], policy)
+        supervisor, scaler = flapping_scaler(16, [16, 8, 8, 16, 8, 8, 16], policy)
         for _ in range(7):
             _ = await scaler.check()
-        assert sup.calls == []
+        assert supervisor.calls == []
 
         # A drop that holds shrinks once, on the third check in a row that calls for it.
-        sup, scaler = flapping_scaler(16, [16, 8, 8, 8, 8, 8], policy)
+        supervisor, scaler = flapping_scaler(16, [16, 8, 8, 8, 8, 8], policy)
         results = [await scaler.check() for _ in range(5)]
-        assert [r is not None for r in results] == [False, False, False, True, False]
-        assert sup.calls == [(8, 1)]
+        assert [decision is not None for decision in results] == [False, False, False, True, False]
+        assert supervisor.calls == [(8, 1)]
 
     asyncio.run(main())
 
 
 def test_forced_check_skips_confirmation() -> None:
     async def main() -> None:
-        sup, scaler = flapping_scaler(16, [8], AutoScalePolicy(scale_down=True, confirm_down=3))
+        supervisor, scaler = flapping_scaler(16, [8], AutoScalePolicy(scale_down=True, confirm_down=3))
         assert await scaler.check(force=True) is not None
-        assert sup.calls == [(8, 1)]
+        assert supervisor.calls == [(8, 1)]
 
     asyncio.run(main())

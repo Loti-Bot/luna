@@ -1,11 +1,7 @@
 """Messages between the supervisor and its workers, one JSON object per line.
 
-They travel over the worker's stdin and a private duplicate of its stdout, never a socket,
-so no other local user or process can drive a worker or read its session ids.
-
-Newer messages and fields are optional on both sides, so a supervisor and workers from
-different releases keep working during a rolling restart: a worker lists what it supports in
-``Booted.features`` and the supervisor only relies on those.
+They travel over the worker's pipes, never a socket, so no other local user or process can drive
+a worker or read its session ids. New messages and fields must be optional on both sides.
 """
 
 from __future__ import annotations
@@ -46,13 +42,14 @@ DISPATCH_ACK = "dispatch-ack"
 
 
 class Booted(msgspec.Struct, tag="booted", tag_field="type"):
-    """The worker imported its code and ran ``setup_hook``; it has not connected yet."""
+    """The worker ran ``setup_hook``; it has not connected yet."""
 
     pid: int
     mesh: str | None = None
     """``host:port`` where other clusters reach this worker's mesh node, if it runs one."""
     features: list[str] = msgspec.field(default_factory=list[str])
-    """Optional protocol features this worker understands, such as :data:`DISPATCH_ACK`."""
+    """What this worker supports beyond the base protocol. The supervisor relies on nothing else,
+    so different releases work together during a rolling restart."""
 
 
 class Started(msgspec.Struct, tag="started", tag_field="type"):
@@ -155,11 +152,10 @@ def decode_supervisor(line: bytes) -> SupervisorMessage:
 
 
 async def spawn_worker(command: Sequence[str], env: Mapping[str, str]) -> asyncio.subprocess.Process:
-    """Starts a worker with the protocol pipes, in its own process group.
+    """Starts a worker in its own process group, out of reach of a terminal's Ctrl+C.
 
-    A terminal's Ctrl+C goes to the whole foreground group. Workers stay out of it so the
-    supervisor (or node) alone decides how they stop: it drains them with ``Shutdown``, and if
-    it dies outright they see stdin close and shut down by themselves.
+    The supervisor (or node) alone decides how workers stop: it drains them with ``Shutdown``,
+    and if it dies outright they see stdin close and shut down by themselves.
     """
     if sys.platform == "win32":
         return await asyncio.create_subprocess_exec(

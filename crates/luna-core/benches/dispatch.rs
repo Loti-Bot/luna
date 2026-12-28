@@ -1,6 +1,4 @@
-//! The per-dispatch work a shard does after reading a frame: decode the envelope, update the
-//! cache, run the event filter, count, and copy the body out for the consumer. Mirrors
-//! `gateway::shard::handle` minus the socket, so the numbers are what each event costs a shard.
+//! What each event costs a shard. Mirrors `gateway::shard::handle` minus the socket.
 
 #![recursion_limit = "256"]
 
@@ -44,12 +42,14 @@ impl Pipeline {
         let filter = EventFilter::default();
         filter.set_self_id(BOT_ID);
         filter.set_message_rule(rule);
+
         Self { cache, filter, counts: EventCounts::default() }
     }
 
     fn handle(&self, bytes: &[u8]) -> Option<ShardEvent> {
         let frame: Frame<'_> = serde_json::from_slice(bytes).ok()?;
         let (Some(seq), Some(name), Some(data)) = (frame.s, frame.t, frame.d) else { return None };
+
         self.cache.apply(&name, data);
         let forwarded = self.filter.forwards(&name, data);
         self.counts.record(&name, forwarded);
@@ -57,38 +57,41 @@ impl Pipeline {
     }
 }
 
-fn stream(c: &mut Criterion, group: &str, frames: &[String], pipeline: &Pipeline) {
-    let mut g = c.benchmark_group("dispatch");
-    g.throughput(Throughput::Elements(frames.len() as u64));
-    g.bench_function(group, |b| {
-        b.iter(|| {
-            for f in frames {
-                black_box(pipeline.handle(f.as_bytes()));
+fn stream(criterion: &mut Criterion, name: &str, frames: &[String], pipeline: &Pipeline) {
+    let mut group = criterion.benchmark_group("dispatch");
+    group.throughput(Throughput::Elements(frames.len() as u64));
+    group.bench_function(name, |bencher| {
+        bencher.iter(|| {
+            for frame in frames {
+                black_box(pipeline.handle(frame.as_bytes()));
             }
         });
     });
-    g.finish();
+    group.finish();
 }
 
-fn dispatch(c: &mut Criterion) {
+fn dispatch(criterion: &mut Criterion) {
     let guild = Guild::new(4, 200, 10, 8);
     let prefix = Some(MessageRule { prefixes: Some(vec!["!".into()]), mention: true });
 
-    let chat_frames: Vec<String> = (0..1000).map(|i| frame("MESSAGE_CREATE", i, &guild.message(i, chat(i)))).collect();
-    stream(c, "message_chat_no_rule_1000", &chat_frames, &Pipeline::new(&guild, None));
-    stream(c, "message_chat_prefix_rule_1000", &chat_frames, &Pipeline::new(&guild, prefix.clone()));
+    let chat_frames: Vec<String> =
+        (0..1000).map(|index| frame("MESSAGE_CREATE", index, &guild.message(index, chat(index)))).collect();
+    stream(criterion, "message_chat_no_rule_1000", &chat_frames, &Pipeline::new(&guild, None));
+    stream(criterion, "message_chat_prefix_rule_1000", &chat_frames, &Pipeline::new(&guild, prefix.clone()));
 
-    let presence_frames: Vec<String> = (0..1000).map(|i| frame("PRESENCE_UPDATE", i, &guild.presence(i))).collect();
-    stream(c, "presence_flood_1000", &presence_frames, &Pipeline::new(&guild, prefix.clone()));
+    let presence_frames: Vec<String> =
+        (0..1000).map(|index| frame("PRESENCE_UPDATE", index, &guild.presence(index))).collect();
+    stream(criterion, "presence_flood_1000", &presence_frames, &Pipeline::new(&guild, prefix.clone()));
 
-    let typing_frames: Vec<String> = (0..1000).map(|i| frame("TYPING_START", i, &guild.typing(i))).collect();
-    stream(c, "typing_1000", &typing_frames, &Pipeline::new(&guild, prefix.clone()));
+    let typing_frames: Vec<String> =
+        (0..1000).map(|index| frame("TYPING_START", index, &guild.typing(index))).collect();
+    stream(criterion, "typing_1000", &typing_frames, &Pipeline::new(&guild, prefix.clone()));
 
     // A bot that only listens for messages: everything else is counted and dropped.
-    let named = Pipeline::new(&guild, prefix);
+    let subscribed_pipeline = Pipeline::new(&guild, prefix);
     let subscribed = ["MESSAGE_CREATE", "INTERACTION_CREATE", "GUILD_CREATE", "READY"];
-    named.filter.set_names(Some(subscribed.into_iter().map(Into::into).collect::<HashSet<_>>()));
-    stream(c, "typing_unsubscribed_1000", &typing_frames, &named);
+    subscribed_pipeline.filter.set_names(Some(subscribed.into_iter().map(Into::into).collect::<HashSet<_>>()));
+    stream(criterion, "typing_unsubscribed_1000", &typing_frames, &subscribed_pipeline);
 }
 
 criterion_group!(benches, dispatch);

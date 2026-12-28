@@ -1,9 +1,4 @@
 //! Forwards `tracing` events from the Rust core to Python's `logging`.
-//!
-//! Events never touch the GIL on the thread that emits them: they are formatted into a bounded
-//! queue and a Python thread (see `luna.log`) drains it. Which events are recorded at all is
-//! decided per callsite from a level table that Python pushes with `log_configure`, so a level
-//! the Python loggers do not want costs the same as no subscriber at all.
 
 use std::collections::VecDeque;
 use std::fmt::{self, Write as _};
@@ -18,14 +13,13 @@ use tracing::level_filters::LevelFilter;
 use tracing::subscriber::{Interest, Subscriber};
 use tracing::{Event, Level, Metadata, span};
 
-/// Enough for a reconnect storm across many shards; past this, events are counted and dropped
-/// rather than letting a stalled Python side grow memory without bound.
+/// Enough for a reconnect storm across many shards; past this, events are dropped so a stalled Python side cannot
+/// grow memory without bound.
 const QUEUE_CAPACITY: usize = 10_000;
-const DRAIN_BATCH: usize = 1_000;
 /// Above every Python level, so a logger missing from the table forwards nothing.
 const DISABLED: u8 = u8::MAX;
 
-/// Python's numeric level for a tracing level. TRACE has no stdlib name; `luna.log` registers 5.
+/// TRACE has no stdlib level; `luna.log` registers 5.
 const fn python_level(level: Level) -> u8 {
     match level {
         Level::TRACE => 5,
@@ -60,7 +54,7 @@ pub fn threshold(table: &[(String, u8)], logger: &str) -> u8 {
     table
         .iter()
         .filter(|(name, _)| {
-            logger.strip_prefix(name.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+            logger.strip_prefix(name.as_str()).is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('.'))
         })
         .max_by_key(|(name, _)| name.len())
         .map_or(DISABLED, |(_, level)| *level)
@@ -85,6 +79,7 @@ pub struct LogStats {
     pending: usize,
 }
 
+/// Emitting threads never touch the GIL: they queue events here and a Python thread (see `luna.log`) drains them.
 struct Forwarder {
     levels: RwLock<Vec<(String, u8)>>,
     queue: Mutex<VecDeque<LogEvent>>,
@@ -97,8 +92,8 @@ struct Forwarder {
 static FORWARDER: OnceLock<&'static Forwarder> = OnceLock::new();
 
 impl Forwarder {
-    fn wants(&self, meta: &Metadata<'_>) -> bool {
-        python_level(*meta.level()) >= threshold(&self.levels.read(), &logger_name(meta.target()))
+    fn wants(&self, metadata: &Metadata<'_>) -> bool {
+        python_level(*metadata.level()) >= threshold(&self.levels.read(), &logger_name(metadata.target()))
     }
 
     fn push(&self, event: LogEvent) {
@@ -139,13 +134,13 @@ impl Visit for Fields {
 }
 
 impl Subscriber for &'static Forwarder {
-    fn register_callsite(&self, meta: &'static Metadata<'static>) -> Interest {
-        // Re-evaluated by `rebuild_interest_cache` whenever Python pushes new levels.
-        if self.wants(meta) { Interest::always() } else { Interest::never() }
+    fn register_callsite(&self, metadata: &'static Metadata<'static>) -> Interest {
+        // Decided once per callsite, so an unwanted level costs nothing; `log_configure` forces a re-evaluation.
+        if self.wants(metadata) { Interest::always() } else { Interest::never() }
     }
 
-    fn enabled(&self, meta: &Metadata<'_>) -> bool {
-        self.wants(meta)
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        self.wants(metadata)
     }
 
     fn max_level_hint(&self) -> Option<LevelFilter> {
@@ -170,22 +165,24 @@ impl Subscriber for &'static Forwarder {
     fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
 
     fn event(&self, event: &Event<'_>) {
-        let meta = event.metadata();
+        let metadata = event.metadata();
         let mut visitor = Fields { message: String::new(), fields: Vec::new() };
         event.record(&mut visitor);
+
         let mut message = visitor.message;
         for (name, value) in &visitor.fields {
             let _ = write!(message, " {name}={value}");
         }
+
         self.push(LogEvent {
-            logger: logger_name(meta.target()),
-            level: python_level(*meta.level()),
+            logger: logger_name(metadata.target()),
+            level: python_level(*metadata.level()),
             message,
             fields: visitor.fields,
-            file: meta.file().map(str::to_owned),
-            line: meta.line(),
+            file: metadata.file().map(str::to_owned),
+            line: metadata.line(),
             thread: std::thread::current().name().map(str::to_owned),
-            created: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64()),
+            created: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |elapsed| elapsed.as_secs_f64()),
         });
     }
 
@@ -194,8 +191,8 @@ impl Subscriber for &'static Forwarder {
     fn exit(&self, _: &span::Id) {}
 }
 
-/// Installs the forwarder as the process-wide default. Until Python calls `log_configure` every
-/// callsite is disabled. Returns false if another subscriber was installed first.
+/// Every callsite stays disabled until Python calls `log_configure`. Returns false if another subscriber was
+/// installed first.
 pub fn install() -> bool {
     let forwarder: &'static Forwarder = FORWARDER.get_or_init(|| {
         Box::leak(Box::new(Forwarder {
@@ -221,8 +218,8 @@ fn forwarder() -> PyResult<&'static Forwarder> {
 /// not recorded from then on.
 #[pyfunction]
 fn log_configure(levels: Vec<(String, u8)>) -> PyResult<()> {
-    let f = forwarder()?;
-    *f.levels.write() = levels;
+    let forwarder = forwarder()?;
+    *forwarder.levels.write() = levels;
     // Must run after the write lock is released: it calls back into `register_callsite`.
     tracing::callsite::rebuild_interest_cache();
     Ok(())
@@ -231,12 +228,13 @@ fn log_configure(levels: Vec<(String, u8)>) -> PyResult<()> {
 /// Blocks without the GIL until an event is queued or `timeout` seconds pass.
 #[pyfunction]
 fn log_wait(py: Python<'_>, timeout: f64) -> PyResult<bool> {
-    let f = forwarder()?;
+    let forwarder = forwarder()?;
     let timeout = Duration::try_from_secs_f64(timeout.max(0.0)).unwrap_or(Duration::MAX);
+
     Ok(py.detach(|| {
-        let mut queue = f.queue.lock();
+        let mut queue = forwarder.queue.lock();
         if queue.is_empty() {
-            let _ = f.ready.wait_for(&mut queue, timeout);
+            let _ = forwarder.ready.wait_for(&mut queue, timeout);
         }
         !queue.is_empty()
     }))
@@ -245,32 +243,33 @@ fn log_wait(py: Python<'_>, timeout: f64) -> PyResult<bool> {
 /// Takes up to 1000 queued events, oldest first.
 #[pyfunction]
 fn log_drain() -> PyResult<Vec<LogEvent>> {
-    let f = forwarder()?;
-    let mut queue = f.queue.lock();
-    let n = queue.len().min(DRAIN_BATCH);
-    Ok(queue.drain(..n).collect())
+    let forwarder = forwarder()?;
+    let mut queue = forwarder.queue.lock();
+    let batch_size = queue.len().min(1_000);
+
+    Ok(queue.drain(..batch_size).collect())
 }
 
 #[pyfunction]
 fn log_stats() -> PyResult<LogStats> {
-    let f = forwarder()?;
+    let forwarder = forwarder()?;
     Ok(LogStats {
-        queued: f.queued.load(Ordering::Relaxed),
-        dropped: f.dropped.load(Ordering::Relaxed),
-        pending: f.queue.lock().len(),
+        queued: forwarder.queued.load(Ordering::Relaxed),
+        dropped: forwarder.dropped.load(Ordering::Relaxed),
+        pending: forwarder.queue.lock().len(),
     })
 }
 
-pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    // A second subscriber can only come from another crate in this same library, which Luna does
-    // not ship; failing import over it would be worse than leaving the forwarder idle.
+pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    // Losing to another subscriber leaves the forwarder idle, which is better than failing the import.
     let _ = install();
-    m.add_class::<LogEvent>()?;
-    m.add_class::<LogStats>()?;
-    m.add_function(wrap_pyfunction!(log_configure, m)?)?;
-    m.add_function(wrap_pyfunction!(log_wait, m)?)?;
-    m.add_function(wrap_pyfunction!(log_drain, m)?)?;
-    m.add_function(wrap_pyfunction!(log_stats, m)?)?;
+
+    module.add_class::<LogEvent>()?;
+    module.add_class::<LogStats>()?;
+    module.add_function(wrap_pyfunction!(log_configure, module)?)?;
+    module.add_function(wrap_pyfunction!(log_wait, module)?)?;
+    module.add_function(wrap_pyfunction!(log_drain, module)?)?;
+    module.add_function(wrap_pyfunction!(log_stats, module)?)?;
     Ok(())
 }
 

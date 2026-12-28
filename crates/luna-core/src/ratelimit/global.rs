@@ -1,20 +1,5 @@
-//! The bot-wide limit of 50 requests per second, plus blocks imposed by global 429s.
-//!
-//! Large bots can be granted a higher global limit by Discord; it is configurable for that
-//! reason. When several processes share one token, the limit is per process unless the
-//! budget is split between them by the caller, and [`GlobalLimiter::set_per_second`] lets the
-//! caller move that split while requests are in flight.
-//!
-//! The window slides: a request waits only until the request `per_second` grants before it is
-//! a second old. A fixed window would both stall needlessly (51 requests spread over 0.9 s
-//! straddling no boundary wait for the window to end) and allow twice the limit across a
-//! boundary (50 at 0.99 s and 50 more at 1.01 s), which is how bots earn a global 429.
-//!
-//! Requests wait in two FIFO lanes. [`Lane::Urgent`] is for someone waiting on the answer, such
-//! as a command's reply; it goes first, except that after [`URGENT_RUN`] urgent grants in a row
-//! a waiting [`Lane::Normal`] request gets one, so a busy command can't stall everything else.
-//! Only the head of each lane sleeps, and each freed slot wakes the heads, where letting every
-//! waiter sleep on its own would wake them all at once to race for a single slot.
+//! The bot-wide limit of 50 requests per second, plus blocks imposed by global 429s. Discord grants
+//! large bots more, so the rate is configurable.
 
 use std::collections::VecDeque;
 use std::pin::pin;
@@ -31,6 +16,8 @@ pub const URGENT_RUN: u32 = 3;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Lane {
+    /// For someone waiting on the answer, such as a command's reply. Goes first, except that a
+    /// waiting [`Lane::Normal`] request gets a slot after every [`URGENT_RUN`] urgent grants.
     Urgent,
     #[default]
     Normal,
@@ -50,7 +37,7 @@ impl Lane {
 pub struct LaneStats {
     pub requests: u64,
     pub queued: usize,
-    /// Time requests of this lane spent waiting for the limiter, summed.
+    /// Summed over all requests of this lane.
     pub waited: Duration,
 }
 
@@ -63,7 +50,8 @@ pub struct GlobalStats {
 
 #[derive(Debug)]
 struct Window {
-    /// When each request still inside the last second was let through, oldest first.
+    /// Grants of the last second, oldest first. The window slides because a fixed one allows twice
+    /// the limit across a boundary, which earns a global 429.
     granted: VecDeque<Instant>,
     blocked_until: Option<Instant>,
     per_second: usize,
@@ -71,54 +59,73 @@ struct Window {
     urgent_run: u32,
 }
 
+enum Wait {
+    /// The other lane's waiting request goes first.
+    OtherLane,
+    Until(Instant),
+}
+
 impl Window {
-    /// Grants a slot, or says when to look again.
-    fn take(&mut self, now: Instant) -> Result<(), Instant> {
-        if let Some(until) = self.blocked_until {
-            if now < until {
-                return Err(until);
-            }
-            self.blocked_until = None;
+    fn grant(&mut self, lane: Lane, now: Instant) -> Result<(), Wait> {
+        if self.yields(lane) {
+            return Err(Wait::OtherLane);
         }
-        while self.granted.front().is_some_and(|&at| now.duration_since(at) >= SECOND) {
+
+        self.take(now).map_err(Wait::Until)?;
+        self.urgent_run = match lane {
+            Lane::Urgent => self.urgent_run.saturating_add(1),
+            Lane::Normal => 0,
+        };
+
+        Ok(())
+    }
+
+    /// Takes a slot, or says when to look again.
+    fn take(&mut self, now: Instant) -> Result<(), Instant> {
+        if let Some(blocked_until) = self.blocked_until
+            && now < blocked_until
+        {
+            return Err(blocked_until);
+        }
+        self.blocked_until = None;
+
+        while self.granted.front().is_some_and(|&granted_at| now.duration_since(granted_at) >= SECOND) {
             self.granted.pop_front();
         }
-        // After the rate drops there can be more grants in the window than the new rate allows;
-        // the next slot opens when enough of them have aged out.
+
+        // After the rate drops, more grants can be in the window than the new rate allows. The next
+        // slot opens when enough of them have aged out.
         if self.granted.len() >= self.per_second {
             return Err(self.granted[self.granted.len() - self.per_second] + SECOND);
         }
+
         self.granted.push_back(now);
         Ok(())
     }
 
     /// Whether `lane` has to let the other lane's waiting request go first.
     fn yields(&self, lane: Lane) -> bool {
-        let waiting = |l: Lane| self.lanes[l.index()].queued > 0;
+        let waiting = |lane: Lane| self.lanes[lane.index()].queued > 0;
+
         match lane {
             Lane::Urgent => waiting(Lane::Normal) && self.urgent_run >= URGENT_RUN,
             Lane::Normal => waiting(Lane::Urgent) && self.urgent_run < URGENT_RUN,
         }
     }
-
-    fn granted_to(&mut self, lane: Lane) {
-        self.urgent_run = match lane {
-            Lane::Urgent => self.urgent_run.saturating_add(1),
-            Lane::Normal => 0,
-        };
-    }
 }
 
+/// Limits one process. Processes sharing a token have to split its budget between them.
 #[derive(Debug)]
 pub struct GlobalLimiter {
     window: Mutex<Window>,
+    /// Waiters line up on their lane's lock in FIFO order. Only its holder sleeps, so a freed slot
+    /// does not wake every waiter to race for it.
     lanes: [AsyncMutex<()>; 2],
     /// Wakes lane heads when a grant, a departure or a new rate may let them through.
     changed: Notify,
 }
 
-/// Counts a request as queued for as long as it lives, including when the caller drops
-/// the `acquire` future while it waits.
+/// A guard, so a caller that drops the `acquire` future while it waits leaves the queue too.
 struct Queued<'a> {
     limiter: &'a GlobalLimiter,
     lane: Lane,
@@ -135,6 +142,7 @@ impl GlobalLimiter {
     #[must_use]
     pub fn new(per_second: u32) -> Self {
         let per_second = Self::clamp(per_second);
+
         Self {
             window: Mutex::new(Window {
                 granted: VecDeque::with_capacity(per_second.min(1024)),
@@ -154,43 +162,43 @@ impl GlobalLimiter {
 
     pub async fn acquire(&self, lane: Lane) {
         let start = Instant::now();
+
         {
-            let mut w = self.window.lock();
-            w.lanes[lane.index()].requests += 1;
-            if w.lanes[lane.index()].queued == 0 && !w.yields(lane) && w.take(start).is_ok() {
-                w.granted_to(lane);
+            let mut window = self.window.lock();
+            window.lanes[lane.index()].requests += 1;
+
+            if window.lanes[lane.index()].queued == 0 && window.grant(lane, start).is_ok() {
                 return;
             }
-            w.lanes[lane.index()].queued += 1;
+
+            window.lanes[lane.index()].queued += 1;
         }
+
         let _queued = Queued { limiter: self, lane };
         let _turn = self.lanes[lane.index()].lock().await;
+
         loop {
             // Registered before looking, so a change between the look and the wait still wakes us.
-            let mut notified = pin!(self.changed.notified());
-            notified.as_mut().enable();
+            let mut changed = pin!(self.changed.notified());
+            changed.as_mut().enable();
+
             let now = Instant::now();
-            let retry = {
-                let mut w = self.window.lock();
-                if w.yields(lane) {
-                    None
-                } else {
-                    match w.take(now) {
-                        Ok(()) => {
-                            w.granted_to(lane);
-                            w.lanes[lane.index()].waited += now.duration_since(start);
-                            return;
-                        }
-                        Err(at) => Some(at),
-                    }
+            let granted = {
+                let mut window = self.window.lock();
+                let granted = window.grant(lane, now);
+                if granted.is_ok() {
+                    window.lanes[lane.index()].waited += now.duration_since(start);
                 }
+                granted
             };
-            match retry {
-                None => notified.await,
-                Some(at) => {
+
+            match granted {
+                Ok(()) => return,
+                Err(Wait::OtherLane) => changed.await,
+                Err(Wait::Until(slot_at)) => {
                     tokio::select! {
-                        () = tokio::time::sleep_until(at) => {}
-                        () = notified => {}
+                        () = tokio::time::sleep_until(slot_at) => {}
+                        () = changed => {}
                     }
                 }
             }
@@ -205,20 +213,22 @@ impl GlobalLimiter {
 
     #[must_use]
     pub fn stats(&self) -> GlobalStats {
-        let w = self.window.lock();
+        let window = self.window.lock();
+
         GlobalStats {
-            per_second: u32::try_from(w.per_second).unwrap_or(u32::MAX),
-            urgent: w.lanes[Lane::Urgent.index()],
-            normal: w.lanes[Lane::Normal.index()],
+            per_second: u32::try_from(window.per_second).unwrap_or(u32::MAX),
+            urgent: window.lanes[Lane::Urgent.index()],
+            normal: window.lanes[Lane::Normal.index()],
         }
     }
 
     /// Called after a 429 with `X-RateLimit-Global` or `"global": true`.
     pub fn block(&self, retry_after: Duration) {
-        let mut w = self.window.lock();
-        let until = Instant::now() + retry_after;
-        if w.blocked_until.is_none_or(|u| u < until) {
-            w.blocked_until = Some(until);
+        let mut window = self.window.lock();
+        let blocked_until = Instant::now() + retry_after;
+
+        if window.blocked_until.is_none_or(|current| current < blocked_until) {
+            window.blocked_until = Some(blocked_until);
         }
     }
 }
@@ -243,22 +253,23 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn never_exceeds_the_limit_in_any_second() {
         let limiter = GlobalLimiter::new(5);
-        let mut at = Vec::new();
-        for i in 0..23 {
-            if i % 4 == 0 {
+        let mut granted_at = Vec::new();
+        for request_index in 0..23 {
+            if request_index % 4 == 0 {
                 tokio::time::advance(Duration::from_millis(130)).await;
             }
             limiter.acquire(Lane::Normal).await;
-            at.push(Instant::now());
+            granted_at.push(Instant::now());
         }
-        assert_within_limit(&at, 5);
+        assert_within_limit(&granted_at, 5);
     }
 
-    fn assert_within_limit(at: &[Instant], limit: usize) {
-        let mut at = at.to_vec();
-        at.sort();
-        for (i, t) in at.iter().enumerate() {
-            let in_window = at[i..].iter().take_while(|u| u.duration_since(*t) < SECOND).count();
+    fn assert_within_limit(granted_at: &[Instant], limit: usize) {
+        let mut granted_at = granted_at.to_vec();
+        granted_at.sort();
+
+        for (index, start) in granted_at.iter().enumerate() {
+            let in_window = granted_at[index..].iter().take_while(|at| at.duration_since(*start) < SECOND).count();
             assert!(in_window <= limit, "{in_window} requests within a second");
         }
     }
@@ -266,25 +277,26 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn concurrent_requests_never_exceed_the_limit() {
         let limiter = Arc::new(GlobalLimiter::new(5));
-        let at = Arc::new(Mutex::new(Vec::new()));
+        let granted_at = Arc::new(Mutex::new(Vec::new()));
         let tasks: Vec<_> = (0..40)
-            .map(|i| {
-                let (limiter, at) = (Arc::clone(&limiter), Arc::clone(&at));
-                let lane = if i % 3 == 0 { Lane::Urgent } else { Lane::Normal };
+            .map(|request_index| {
+                let (limiter, granted_at) = (Arc::clone(&limiter), Arc::clone(&granted_at));
+                let lane = if request_index % 3 == 0 { Lane::Urgent } else { Lane::Normal };
                 tokio::spawn(async move {
                     limiter.acquire(lane).await;
-                    at.lock().push(Instant::now());
+                    granted_at.lock().push(Instant::now());
                 })
             })
             .collect();
-        for t in tasks {
-            t.await.unwrap();
+        for task in tasks {
+            task.await.unwrap();
         }
-        let mut at = at.lock().clone();
-        at.sort();
-        assert_within_limit(&at, 5);
+
+        let mut granted_at = granted_at.lock().clone();
+        granted_at.sort();
+        assert_within_limit(&granted_at, 5);
         assert_eq!(
-            at.last().unwrap().duration_since(at[0]),
+            granted_at.last().unwrap().duration_since(granted_at[0]),
             Duration::from_secs(7),
             "40 requests at 5/s take 7 s after the first"
         );
@@ -297,16 +309,16 @@ mod tests {
         limiter.acquire(Lane::Normal).await;
         let order = Arc::new(Mutex::new(Vec::new()));
         let mut tasks = Vec::new();
-        for i in 0..6 {
+        for request_index in 0..6 {
             let (limiter, order) = (Arc::clone(&limiter), Arc::clone(&order));
             tasks.push(tokio::spawn(async move {
                 limiter.acquire(Lane::Normal).await;
-                order.lock().push(i);
+                order.lock().push(request_index);
             }));
             tokio::task::yield_now().await;
         }
-        for t in tasks {
-            t.await.unwrap();
+        for task in tasks {
+            task.await.unwrap();
         }
         assert_eq!(*order.lock(), (0..6).collect::<Vec<_>>());
     }
@@ -321,17 +333,17 @@ mod tests {
         let lanes = std::iter::repeat_n(Lane::Normal, normal).chain(std::iter::repeat_n(Lane::Urgent, urgent));
         let mut counts = [0; 2];
         for lane in lanes {
-            let n = counts[lane.index()];
+            let lane_position = counts[lane.index()];
             counts[lane.index()] += 1;
             let (limiter, order) = (Arc::clone(&limiter), Arc::clone(&order));
             tasks.push(tokio::spawn(async move {
                 limiter.acquire(lane).await;
-                order.lock().push((lane, n));
+                order.lock().push((lane, lane_position));
             }));
             tokio::task::yield_now().await;
         }
-        for t in tasks {
-            t.await.unwrap();
+        for task in tasks {
+            task.await.unwrap();
         }
         order.lock().clone()
     }
@@ -340,16 +352,17 @@ mod tests {
     async fn urgent_requests_overtake_the_normal_queue() {
         let order = served(5, 2).await;
         assert_eq!(&order[..2], &[(Lane::Urgent, 0), (Lane::Urgent, 1)]);
-        let normal: Vec<_> = order.iter().filter(|(l, _)| *l == Lane::Normal).map(|(_, n)| *n).collect();
+        let normal: Vec<_> =
+            order.iter().filter(|(lane, _)| *lane == Lane::Normal).map(|(_, position)| *position).collect();
         assert_eq!(normal, (0..5).collect::<Vec<_>>(), "each lane stays in arrival order");
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_busy_urgent_lane_still_lets_normal_requests_through() {
         let order = served(2, 8).await;
-        let first_normal = order.iter().position(|(l, _)| *l == Lane::Normal).unwrap();
+        let first_normal = order.iter().position(|(lane, _)| *lane == Lane::Normal).unwrap();
         assert_eq!(first_normal, URGENT_RUN as usize, "a normal request after {URGENT_RUN} urgent ones");
-        let second_normal = order.iter().rposition(|(l, _)| *l == Lane::Normal).unwrap();
+        let second_normal = order.iter().rposition(|(lane, _)| *lane == Lane::Normal).unwrap();
         assert_eq!(second_normal, 2 * URGENT_RUN as usize + 1);
     }
 
@@ -385,17 +398,17 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_lowered_rate_counts_requests_already_sent() {
         let limiter = GlobalLimiter::new(10);
-        let mut at = Vec::new();
+        let mut granted_at = Vec::new();
         for _ in 0..6 {
             limiter.acquire(Lane::Normal).await;
-            at.push(Instant::now());
+            granted_at.push(Instant::now());
         }
         limiter.set_per_second(3);
         for _ in 0..6 {
             limiter.acquire(Lane::Normal).await;
-            at.push(Instant::now());
+            granted_at.push(Instant::now());
         }
-        assert_within_limit(&at[6..], 3);
-        assert!(at[6].duration_since(at[0]) >= SECOND, "waited for the six earlier grants to age out");
+        assert_within_limit(&granted_at[6..], 3);
+        assert!(granted_at[6].duration_since(granted_at[0]) >= SECOND, "waited for the six earlier grants to age out");
     }
 }

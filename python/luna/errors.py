@@ -102,13 +102,16 @@ class HTTPException(LunaError):
         self.status = status
         self.route = route
         self.request_id = request_id
+
         try:
             parsed = msgspec.json.decode(body, type=_ErrorBody)
         except msgspec.DecodeError:
             parsed = _ErrorBody(message=body[:200].decode(errors="replace"))
+
         self.code = parsed.code
         self.text = parsed.message
         self.errors = msgspec.json.encode(parsed.errors).decode() if parsed.errors is not None else None
+
         message = f"{status} (code {self.code}): {self.text}"
         if route is not None:
             message = f"{route}: {message}"
@@ -151,6 +154,7 @@ class RateLimited(HTTPException):
     ) -> None:
         super().__init__(status, body, route=route, request_id=request_id)
         self.retry_after = retry_after
+
         try:
             self.is_global = msgspec.json.decode(body, type=_RateLimitBody).global_
         except msgspec.DecodeError:
@@ -176,6 +180,7 @@ class SearchIndexing(LunaError):
             parsed = msgspec.json.decode(body, type=_IndexingBody)
         except msgspec.DecodeError:
             parsed = _IndexingBody()
+
         self.retry_after = parsed.retry_after
         self.documents_indexed = parsed.documents_indexed
         super().__init__(f"the guild is still being indexed; retry in {self.retry_after:g}s")
@@ -196,8 +201,9 @@ def http_error(
 ) -> HTTPException:
     if status == _TOO_MANY_REQUESTS:
         return RateLimited(status, body, retry_after or 0.0, route=route, request_id=request_id)
-    cls = _BY_STATUS.get(status) or (DiscordServerError if status >= _SERVER_ERROR else HTTPException)
-    return cls(status, body, route=route, request_id=request_id)
+
+    error_type = _BY_STATUS.get(status) or (DiscordServerError if status >= _SERVER_ERROR else HTTPException)
+    return error_type(status, body, route=route, request_id=request_id)
 
 
 class DatabaseError(LunaError):
@@ -263,10 +269,10 @@ def database_error(native: _NativeDatabaseError) -> DatabaseError:
     """Turns the native ``(kind, message, model, fields)`` error into its typed class."""
     args = cast("tuple[object, ...]", native.args)
     match args:
-        case (str(kind), str(message), str() | None as model, fields):
-            if kind == "unique":
-                names = tuple(str(f) for f in cast("Iterable[object]", fields))
-                return UniqueViolation(message, model, names)
+        case ("unique", str(message), str() | None as model, fields):
+            field_names = tuple(str(field) for field in cast("Iterable[object]", fields))
+            return UniqueViolation(message, model, field_names)
+        case (str(kind), str(message), str() | None as model, _):
             return _DATABASE_ERRORS.get(kind, DatabaseError)(message, model)
         case _:
             return DatabaseError(str(native))

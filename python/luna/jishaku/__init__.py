@@ -1,14 +1,4 @@
-"""Jishaku for Luna: an owner-only ``jsk`` command group for debugging a running bot.
-
-Turn it on in any of three ways::
-
-    Bot(token, prefix="!", jishaku=True)
-    Bot(token, prefix="!", jishaku=JishakuConfig(disabled=frozenset({Feature.SHELL})))
-    await bot.load_extension("luna.jishaku")  # reads LUNA_JISHAKU_* environment variables
-
-and off again with ``await bot.disable_jishaku()`` or ``unload_extension``. Feature groups
-switch on and off at runtime with ``jsk enable <feature>`` and ``jsk disable <feature>``.
-"""
+"""Jishaku for Luna: an owner-only ``jsk`` command group for debugging a running bot."""
 
 from __future__ import annotations
 

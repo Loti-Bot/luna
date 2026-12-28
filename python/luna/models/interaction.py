@@ -79,8 +79,10 @@ class SubmittedComponent(Model, kw_only=True):
         found: list[SubmittedComponent] = [self] if self.custom_id is not None else []
         if self.component is not None:
             found.extend(self.component.inputs())
+
         for child in self.components:
             found.extend(child.inputs())
+
         return found
 
 
@@ -147,16 +149,21 @@ class Interaction(Model, kw_only=True):
     def __post_init__(self) -> None:
         if self.member is not None and self.member.guild_id is None:
             self.member.guild_id = self.guild_id
+
         resolved = self.data.resolved if self.data is not None else None
-        if resolved is not None and self.guild_id is not None:
-            for user_id, member in resolved.members.items():
-                member.guild_id = self.guild_id
-                if member.user is None:
-                    member.user = resolved.users.get(user_id)
-            for role in resolved.roles.values():
-                role.guild_id = self.guild_id
-            for message in resolved.messages.values():
-                message.guild_id = message.guild_id or self.guild_id
+        if resolved is None or self.guild_id is None:
+            return
+
+        for user_id, member in resolved.members.items():
+            member.guild_id = self.guild_id
+            if member.user is None:
+                member.user = resolved.users.get(user_id)
+
+        for role in resolved.roles.values():
+            role.guild_id = self.guild_id
+
+        for message in resolved.messages.values():
+            message.guild_id = message.guild_id or self.guild_id
 
     @property
     def author(self) -> User | None:
@@ -223,6 +230,7 @@ class Interaction(Model, kw_only=True):
         """
         if len(components) > _MAX_MODAL_COMPONENTS:
             raise ValueError(f"a modal holds at most {_MAX_MODAL_COMPONENTS} components")
+
         data = ModalPayload(custom_id=custom_id, title=title[:45], components=list(components))
         response = InteractionResponse(type=_RESPONSE_MODAL, data=data)
         _ = await client().create_interaction_response(self.id, self.token, response)
@@ -231,12 +239,13 @@ class Interaction(Model, kw_only=True):
         """A submitted modal's inputs by ``custom_id``: the text typed, or the values picked in a select."""
         if self.data is None:
             return {}
-        found: dict[str, str | list[str]] = {}
-        for top in self.data.components:
-            for field in top.inputs():
-                if field.custom_id is not None:
-                    found[field.custom_id] = submitted_value(field)
-        return found
+
+        return {
+            field.custom_id: submitted_value(field)
+            for component in self.data.components
+            for field in component.inputs()
+            if field.custom_id is not None
+        }
 
     async def defer(self, *, ephemeral: bool = False) -> None:
         """Acknowledges the interaction so the response can take up to 15 minutes. Finish with

@@ -10,6 +10,8 @@ description = "A typed Discord library for large bots, with a Rust core."
 readme = "README.md"
 requires-python = ">=3.13"
 license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["discord", "discord-api", "bot", "asyncio", "rust"]
 dependencies = [
     "msgspec>=0.19",
 ]
@@ -19,6 +21,11 @@ classifiers = [
     "Typing :: Typed",
     "Framework :: AsyncIO",
 ]
+
+[project.urls]
+Repository = "https://github.com/Loti-Bot/luna"
+Issues = "https://github.com/Loti-Bot/luna/issues"
+Changelog = "https://github.com/Loti-Bot/luna/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 otel = ["opentelemetry-api>=1.27"]

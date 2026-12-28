@@ -1,16 +1,11 @@
-//! Compact cached representations of Discord resources.
-//!
-//! Snowflakes are `u64` (optional ones are [`Id`], so `None` costs no extra space), timestamps
-//! are unix milliseconds, image hashes are packed into 16 bytes, and short strings such as names
-//! are stored inline up to 24 bytes instead of in a separate allocation. Fields a bot rarely
-//! reads from cache (embeds, attachments, presences) are not stored at all.
+//! Compact cached resources. Timestamps are unix milliseconds; embeds, attachments and presences are not stored.
 
 use std::num::NonZeroU64;
 
 pub use compact_str::CompactString;
 use serde::{Deserialize, Serialize};
 
-/// An optional snowflake. Discord never issues id 0, so `Option<Id>` is 8 bytes, not 16.
+/// Discord never issues id 0, so `Option<Id>` is 8 bytes, not 16.
 pub type Id = NonZeroU64;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -21,48 +16,51 @@ pub enum ImageHash {
 
 impl ImageHash {
     #[must_use]
-    pub fn parse(s: &str) -> Self {
-        let (animated, hex) = s.strip_prefix("a_").map_or((false, s), |h| (true, h));
-        let mut bytes = [0u8; 16];
-        if hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
-            for (i, chunk) in hex.as_bytes().chunks(2).enumerate() {
-                bytes[i] = (nibble(chunk[0]) << 4) | nibble(chunk[1]);
-            }
-            Self::Packed { bytes, animated }
-        } else {
-            Self::Raw(s.into())
+    pub fn parse(hash: &str) -> Self {
+        let (animated, hex) = hash.strip_prefix("a_").map_or((false, hash), |hex| (true, hex));
+        if hex.len() != 32 || !hex.bytes().all(|digit| digit.is_ascii_digit() || (b'a'..=b'f').contains(&digit)) {
+            return Self::Raw(hash.into());
         }
+
+        let mut bytes = [0u8; 16];
+        for (byte, digits) in bytes.iter_mut().zip(hex.as_bytes().chunks(2)) {
+            *byte = (nibble(digits[0]) << 4) | nibble(digits[1]);
+        }
+
+        Self::Packed { bytes, animated }
     }
 
     #[must_use]
     pub fn to_hash_string(&self) -> String {
-        match self {
-            Self::Raw(s) => s.to_string(),
-            Self::Packed { bytes, animated } => {
-                use std::fmt::Write as _;
-                let mut out = String::with_capacity(34);
-                if *animated {
-                    out.push_str("a_");
-                }
-                for b in bytes {
-                    let _ = write!(out, "{b:02x}");
-                }
-                out
-            }
+        use std::fmt::Write as _;
+
+        let (bytes, animated) = match self {
+            Self::Raw(hash) => return hash.to_string(),
+            Self::Packed { bytes, animated } => (bytes, *animated),
+        };
+
+        let mut hash = String::with_capacity(34);
+        if animated {
+            hash.push_str("a_");
         }
+        for byte in bytes {
+            let _ = write!(hash, "{byte:02x}");
+        }
+
+        hash
     }
 
     #[must_use]
     pub fn animated(&self) -> bool {
         match self {
             Self::Packed { animated, .. } => *animated,
-            Self::Raw(s) => s.starts_with("a_"),
+            Self::Raw(hash) => hash.starts_with("a_"),
         }
     }
 }
 
-fn nibble(b: u8) -> u8 {
-    if b.is_ascii_digit() { b - b'0' } else { b - b'a' + 10 }
+fn nibble(digit: u8) -> u8 {
+    if digit.is_ascii_digit() { digit - b'0' } else { digit - b'a' + 10 }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,46 +193,65 @@ pub fn snowflake_timestamp(id: u64) -> i64 {
 
 /// Parses Discord's ISO 8601 timestamps (`2021-01-01T00:00:00.000000+00:00`) to unix ms.
 #[must_use]
-pub fn parse_timestamp(s: &str) -> Option<i64> {
-    let b = s.as_bytes();
-    if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b' ') || b[13] != b':' || b[16] != b':' {
+pub fn parse_timestamp(text: &str) -> Option<i64> {
+    let bytes = text.as_bytes();
+    if bytes.len() < 19
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b' ')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
         return None;
     }
-    let num = |r: std::ops::Range<usize>| -> Option<i64> { s.get(r)?.parse().ok() };
-    let (year, month, day) = (num(0..4)?, num(5..7)?, num(8..10)?);
-    let (hour, minute, second) = (num(11..13)?, num(14..16)?, num(17..19)?);
+
+    let number = |range: std::ops::Range<usize>| -> Option<i64> { text.get(range)?.parse().ok() };
+    let (year, month, day) = (number(0..4)?, number(5..7)?, number(8..10)?);
+    let (hour, minute, second) = (number(11..13)?, number(14..16)?, number(17..19)?);
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
         return None;
     }
-    let mut rest = &s[19..];
+
+    let mut rest = &text[19..];
     let mut millis = 0;
-    if let Some(frac) = rest.strip_prefix('.') {
-        let digits = frac.bytes().take_while(u8::is_ascii_digit).count();
-        let ms: String = frac[..digits].chars().chain("000".chars()).take(3).collect();
-        millis = ms.parse().ok()?;
-        rest = &frac[digits..];
+    if let Some(fraction) = rest.strip_prefix('.') {
+        let digit_count = fraction.bytes().take_while(u8::is_ascii_digit).count();
+        let padded: String = fraction[..digit_count].chars().chain("000".chars()).take(3).collect();
+        millis = padded.parse().ok()?;
+        rest = &fraction[digit_count..];
     }
-    let offset_minutes = match rest {
-        "" | "Z" | "z" => 0,
-        tz if tz.len() == 6 && (tz.starts_with('+') || tz.starts_with('-')) && tz.as_bytes()[3] == b':' => {
-            let sign = if tz.starts_with('-') { -1 } else { 1 };
-            sign * (tz[1..3].parse::<i64>().ok()? * 60 + tz[4..6].parse::<i64>().ok()?)
-        }
-        _ => return None,
-    };
+
+    let offset_minutes = parse_offset_minutes(rest)?;
     let days = days_from_civil(year, month, day);
     Some((((days * 24 + hour) * 60 + minute - offset_minutes) * 60 + second) * 1000 + millis)
 }
 
+fn parse_offset_minutes(offset: &str) -> Option<i64> {
+    if matches!(offset, "" | "Z" | "z") {
+        return Some(0);
+    }
+    if offset.len() != 6 || !offset.starts_with(['+', '-']) || offset.as_bytes()[3] != b':' {
+        return None;
+    }
+
+    let sign = if offset.starts_with('-') { -1 } else { 1 };
+    let hours: i64 = offset[1..3].parse().ok()?;
+    let minutes: i64 = offset[4..6].parse().ok()?;
+    Some(sign * (hours * 60 + minutes))
+}
+
 /// Howard Hinnant's algorithm: days since 1970-01-01 for a proleptic Gregorian date.
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    // Years start in March so the leap day comes last.
+    let year = if month <= 2 { year - 1 } else { year };
+    let month_from_march = (month + 9) % 12;
+
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let day_of_year = (153 * month_from_march + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+
+    era * 146_097 + day_of_era - 719_468
 }
 
 #[cfg(test)]
@@ -243,10 +260,10 @@ mod tests {
 
     #[test]
     fn image_hash_round_trip() {
-        let h = "a_1269e74af4df7417b13759eae50c83dc";
-        let parsed = ImageHash::parse(h);
+        let hash = "a_1269e74af4df7417b13759eae50c83dc";
+        let parsed = ImageHash::parse(hash);
         assert!(matches!(parsed, ImageHash::Packed { animated: true, .. }));
-        assert_eq!(parsed.to_hash_string(), h);
+        assert_eq!(parsed.to_hash_string(), hash);
         assert_eq!(ImageHash::parse("weird").to_hash_string(), "weird");
     }
 

@@ -1,12 +1,7 @@
 """The control link between a supervisor and the ``luna-node`` agents on other hosts.
 
-One TCP connection per node, opened by the node. Both sides first prove they hold
-``LUNA_CLUSTER_SECRET`` with a mutual HMAC-SHA256 challenge over fresh nonces, then exchange
-JSON lines. Worker protocol lines are embedded as raw JSON, so the node relays them without
-re-encoding. The handshake authenticates; pass an ``ssl`` context on both ends to encrypt.
-
-The link carries little: spawn and kill orders, the relayed worker protocol and heartbeats.
-Cluster-to-cluster traffic never goes through it; workers talk over the mesh.
+The node dials. Both sides prove they hold ``LUNA_CLUSTER_SECRET`` with a mutual HMAC-SHA256
+challenge over fresh nonces, then exchange JSON lines. Only an ``ssl`` context encrypts them.
 """
 
 from __future__ import annotations
@@ -44,11 +39,11 @@ __all__ = (
 )
 
 _MAGIC = b"LUNALINK\x01"
-_NONCE = 32
-_MAC = 32
+_NONCE_BYTES = 32
+_MAC_BYTES = 32
 _HANDSHAKE_TIMEOUT = 10.0
 LINK_LIMIT = 64 * 1024 * 1024
-"""Longest line either side accepts."""
+"""Longest line either side accepts, in bytes."""
 MIN_SECRET = 16
 
 
@@ -60,9 +55,6 @@ def mesh_secret(cluster_secret: bytes) -> bytes:
     """The key workers authenticate mesh links with, derived so the control-link key itself
     never reaches a worker's environment."""
     return hmac.new(cluster_secret, b"luna-mesh-key", hashlib.sha256).digest()
-
-
-# Node -> supervisor
 
 
 class NodeHello(msgspec.Struct, tag="hello", tag_field="type"):
@@ -84,6 +76,7 @@ class SpawnFailed(msgspec.Struct, tag="spawn_failed", tag_field="type"):
 class WorkerOutput(msgspec.Struct, tag="output", tag_field="type"):
     key: str
     line: msgspec.Raw
+    """A worker's protocol line, relayed without decoding it."""
 
 
 class WorkerExited(msgspec.Struct, tag="exited", tag_field="type"):
@@ -93,9 +86,6 @@ class WorkerExited(msgspec.Struct, tag="exited", tag_field="type"):
 
 class Pong(msgspec.Struct, tag="pong", tag_field="type"):
     pass
-
-
-# Supervisor -> node
 
 
 class Spawn(msgspec.Struct, tag="spawn", tag_field="type"):
@@ -131,8 +121,8 @@ _from_supervisor: msgspec.json.Decoder[SupervisorOrder] = msgspec.json.Decoder(S
 _encoder = msgspec.json.Encoder()
 
 
-def _mac(secret: bytes, label: bytes, nonce_d: bytes, nonce_l: bytes) -> bytes:
-    return hmac.new(secret, label + nonce_d + nonce_l, hashlib.sha256).digest()
+def _mac(secret: bytes, label: bytes, dialer_nonce: bytes, listener_nonce: bytes) -> bytes:
+    return hmac.new(secret, label + dialer_nonce + listener_nonce, hashlib.sha256).digest()
 
 
 def _describe(address: object) -> str:
@@ -178,8 +168,7 @@ class Link[In, Out]:
 
     def send(self, message: Out) -> None:
         if self._writer.is_closing():
-            msg = f"link to {self.peer} is closed"
-            raise LinkError(msg)
+            raise LinkError(f"link to {self.peer} is closed")
         self._writer.write(_encoder.encode(message) + b"\n")
 
     async def drain(self) -> None:
@@ -193,15 +182,16 @@ class Link[In, Out]:
                 line = await self._reader.readline()
         except (ConnectionError, _ssl.SSLError):
             return None
-        except ValueError as e:  # the line exceeded LINK_LIMIT
-            raise LinkError(str(e)) from e
+        except ValueError as error:  # the line exceeded LINK_LIMIT
+            raise LinkError(str(error)) from error
+
         if not line:
             return None
+
         try:
             return self._decoder.decode(line)
-        except msgspec.DecodeError as e:
-            msg = f"malformed message from {self.peer}: {e}"
-            raise LinkError(msg) from e
+        except msgspec.DecodeError as error:
+            raise LinkError(f"malformed message from {self.peer}: {error}") from error
 
     async def close(self) -> None:
         if not self._writer.is_closing():
@@ -210,64 +200,66 @@ class Link[In, Out]:
             await asyncio.wait_for(self._writer.wait_closed(), 5)
 
 
-async def _read_exact(reader: asyncio.StreamReader, n: int) -> bytes:
+async def _read_exact(reader: asyncio.StreamReader, byte_count: int) -> bytes:
     try:
-        return await reader.readexactly(n)
-    except asyncio.IncompleteReadError as e:
-        msg = "peer closed the link during the handshake"
-        raise LinkError(msg) from e
+        return await reader.readexactly(byte_count)
+    except asyncio.IncompleteReadError as error:
+        raise LinkError("peer closed the link during the handshake") from error
 
 
 async def _prove_dialer(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, secret: bytes, where: str) -> None:
-    nonce_d = secrets.token_bytes(_NONCE)
-    writer.write(_MAGIC + nonce_d)
+    dialer_nonce = secrets.token_bytes(_NONCE_BYTES)
+    writer.write(_MAGIC + dialer_nonce)
     await writer.drain()
-    head = await _read_exact(reader, len(_MAGIC) + _NONCE + _MAC)
+
+    head = await _read_exact(reader, len(_MAGIC) + _NONCE_BYTES + _MAC_BYTES)
     if head[: len(_MAGIC)] != _MAGIC:
-        msg = f"{where} is not a Luna supervisor"
-        raise LinkError(msg)
-    nonce_l = head[len(_MAGIC) : len(_MAGIC) + _NONCE]
-    if not hmac.compare_digest(head[len(_MAGIC) + _NONCE :], _mac(secret, b"luna-link/listener", nonce_d, nonce_l)):
-        msg = f"{where} does not hold the cluster secret"
-        raise LinkError(msg)
-    writer.write(_mac(secret, b"luna-link/dialer", nonce_d, nonce_l))
+        raise LinkError(f"{where} is not a Luna supervisor")
+
+    listener_nonce = head[len(_MAGIC) : len(_MAGIC) + _NONCE_BYTES]
+    proof = head[len(_MAGIC) + _NONCE_BYTES :]
+    if not hmac.compare_digest(proof, _mac(secret, b"luna-link/listener", dialer_nonce, listener_nonce)):
+        raise LinkError(f"{where} does not hold the cluster secret")
+
+    writer.write(_mac(secret, b"luna-link/dialer", dialer_nonce, listener_nonce))
     await writer.drain()
 
 
 async def open_link(
     host: str, port: int, secret: bytes, *, ssl: _ssl.SSLContext | None = None, server_hostname: str | None = None
 ) -> Link[SupervisorOrder, NodeMessage]:
-    """Connects to a supervisor as a node."""
     reader, writer = await asyncio.wait_for(
         asyncio.open_connection(
             host, port, ssl=ssl, server_hostname=server_hostname if ssl else None, limit=LINK_LIMIT
         ),
         _HANDSHAKE_TIMEOUT,
     )
+
     try:
         async with asyncio.timeout(_HANDSHAKE_TIMEOUT):
             await _prove_dialer(reader, writer, secret, f"{host}:{port}")
     except BaseException:
         writer.close()
         raise
+
     return Link(reader, writer, _from_supervisor)
 
 
 async def accept_link(
     reader: asyncio.StreamReader, writer: asyncio.StreamWriter, secret: bytes
 ) -> Link[NodeMessage, SupervisorOrder]:
-    """Authenticates a node that connected to the supervisor."""
     async with asyncio.timeout(_HANDSHAKE_TIMEOUT):
-        head = await _read_exact(reader, len(_MAGIC) + _NONCE)
+        head = await _read_exact(reader, len(_MAGIC) + _NONCE_BYTES)
         if head[: len(_MAGIC)] != _MAGIC:
-            msg = "peer is not a Luna node"
-            raise LinkError(msg)
-        nonce_d = head[len(_MAGIC) :]
-        nonce_l = secrets.token_bytes(_NONCE)
-        writer.write(_MAGIC + nonce_l + _mac(secret, b"luna-link/listener", nonce_d, nonce_l))
+            raise LinkError("peer is not a Luna node")
+
+        dialer_nonce = head[len(_MAGIC) :]
+        listener_nonce = secrets.token_bytes(_NONCE_BYTES)
+        writer.write(_MAGIC + listener_nonce + _mac(secret, b"luna-link/listener", dialer_nonce, listener_nonce))
         await writer.drain()
-        proof = await _read_exact(reader, _MAC)
-        if not hmac.compare_digest(proof, _mac(secret, b"luna-link/dialer", nonce_d, nonce_l)):
-            msg = "node does not hold the cluster secret"
-            raise LinkError(msg)
+
+        proof = await _read_exact(reader, _MAC_BYTES)
+        if not hmac.compare_digest(proof, _mac(secret, b"luna-link/dialer", dialer_nonce, listener_nonce)):
+            raise LinkError("node does not hold the cluster secret")
+
     return Link(reader, writer, _from_node)

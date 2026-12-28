@@ -1,9 +1,4 @@
-"""Struct bases and helpers shared by every model module.
-
-Incoming payloads are decoded in lax mode so snowflakes, which Discord sends as strings,
-arrive as ``int``. Structs are created with ``gc=False``: they hold no reference cycles,
-and skipping GC tracking makes millions of short-lived event objects cheaper.
-"""
+"""Struct bases and helpers shared by every model module."""
 
 from __future__ import annotations
 
@@ -53,8 +48,9 @@ def guild_of(guild_id: int | None, kind: str) -> int:
     return guild_id
 
 
+# gc=False: models hold no reference cycles, and untracked objects make millions of short-lived events cheaper.
 class Model(msgspec.Struct, kw_only=True, omit_defaults=True, gc=False):
-    """Base for payloads received from Discord."""
+    """Base for payloads received from Discord, decoded in lax mode so string snowflakes arrive as ``int``."""
 
 
 class Payload(msgspec.Struct, kw_only=True, omit_defaults=True, gc=False):
@@ -84,10 +80,17 @@ def data_uri(data: bytes, content_type: str | None = None) -> str:
     The type is detected from the file signature unless ``content_type`` is given.
     """
     if content_type is None:
-        if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-            content_type = "image/webp"
-        else:
-            content_type = next((mime for magic, mime in _SIGNATURES if data.startswith(magic)), None)
-        if content_type is None:
-            raise ValueError("unrecognised file type; pass content_type explicitly")
+        content_type = _detect_content_type(data)
+
     return f"data:{content_type};base64,{base64.b64encode(data).decode()}"
+
+
+def _detect_content_type(data: bytes) -> str:
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+
+    for signature, content_type in _SIGNATURES:
+        if data.startswith(signature):
+            return content_type
+
+    raise ValueError("unrecognised file type; pass content_type explicitly")

@@ -2,32 +2,8 @@
 # Run as a script: its own directory is sys.path[0], which is how deploy_lib is found.
 """Creates a Luna fleet across AWS, DigitalOcean and Google Cloud, and tears it down again.
 
-    export DISCORD_TOKEN=...
-    python examples/mesh/deploy.py up examples/mesh/fleet.toml --dry-run   # print every command first
-    python examples/mesh/deploy.py up examples/mesh/fleet.toml
-    python examples/mesh/deploy.py status examples/mesh/fleet.toml
-    python examples/mesh/deploy.py down examples/mesh/fleet.toml
-
-One small coordinator runs ``luna-supervisor``; every other server runs ``luna-node`` with
-``examples/mesh/bot.py``. Clusters land on nodes by capacity and talk to each other directly over
-the mesh, across clouds, with TLS and the shared cluster secret.
-
-It drives the providers' own CLIs (``aws``, ``doctl``, ``gcloud``), already logged in, so no SDK
-is needed and every command is printed before it runs. Only the CLIs of providers named in the
-fleet file are needed, plus ``openssl`` for the fleet's certificate authority.
-
-What it creates, per provider: a firewall (security group on AWS) opening the control port and
-the mesh port range to the internet, and the servers. Both ports only talk to peers holding the
-cluster secret, over TLS. Unless the fleet file names another ``database``, the coordinator also
-runs Postgres for every cluster to share: port 5432 opens where the coordinator is, and accepts
-only TLS logins with the password generated into the workspace. Everything is tagged ``luna-<fleet>`` and recorded in
-``.luna-fleet/<fleet>/state.json`` so ``down`` removes exactly what ``up`` made, even after a
-partial failure.
-
-Secrets: the Discord token, cluster secret and CA key travel in each server's user data, which
-anyone with read access to the cloud account (and processes on the server) can read. Each server
-signs its own certificate at boot and shreds its copy of the CA key, but for production keep the
-token and secret in a secrets manager and issue certificates out of band.
+README.md covers usage and what it creates. Unless the fleet file names another ``database``, the
+coordinator also runs Postgres for every cluster to share.
 """
 
 from __future__ import annotations
@@ -50,7 +26,7 @@ from deploy_lib.providers import TOOLS, Provider, Runner, providers
 @dataclass
 class Deploy:
     fleet: Fleet
-    ws: Workspace
+    workspace: Workspace
     runner: Runner
     token: str
     secret: str
@@ -58,7 +34,7 @@ class Deploy:
     db_password: str
 
     @property
-    def impl(self) -> dict[ProviderName, Provider]:
+    def clouds(self) -> dict[ProviderName, Provider]:
         return providers(self.runner)
 
     @property
@@ -67,15 +43,17 @@ class Deploy:
 
     def firewalls(self) -> None:
         coordinator = self.fleet.coordinator
-        db_scope = self.impl[coordinator.provider].firewall_key(coordinator) if self.hosts_database else None
-        for m in [coordinator, *self.fleet.nodes]:
-            p = self.impl[m.provider]
-            key = p.firewall_key(m)
-            if key not in self.ws.state.firewalls:
-                # Postgres is open only where the coordinator is, and takes TLS + password only.
-                key, value = p.firewall(self.fleet, m, [POSTGRES_PORT] if key == db_scope else [])
-                self.ws.state.firewalls[key] = value
-                self.ws.save()
+        db_scope = self.clouds[coordinator.provider].firewall_key(coordinator) if self.hosts_database else None
+        for machine in [coordinator, *self.fleet.nodes]:
+            provider = self.clouds[machine.provider]
+            key = provider.firewall_key(machine)
+            if key in self.workspace.state.firewalls:
+                continue
+
+            # Postgres is open only where the coordinator is, and takes TLS + password only.
+            key, value = provider.firewall(self.fleet, machine, [POSTGRES_PORT] if key == db_scope else [])
+            self.workspace.state.firewalls[key] = value
+            self.workspace.save()
 
     def create(self, machine: Machine, name: str, role: Role, coordinator: str) -> Server:
         node = role == "node"
@@ -91,23 +69,25 @@ class Deploy:
             database=database_url(self.fleet, coordinator, self.db_password) if node else "",
             db_password=self.db_password if not node and self.hosts_database else None,
         )
-        path = self.ws.private(f"{name}.user-data.sh", script)
-        provider = self.impl[machine.provider]
+
+        path = self.workspace.private(f"{name}.user-data.sh", script)
+        provider = self.clouds[machine.provider]
         try:
-            firewall = self.ws.state.firewalls[provider.firewall_key(machine)]
+            firewall = self.workspace.state.firewalls[provider.firewall_key(machine)]
             server_id, ip = provider.create(self.fleet, machine, name, path, firewall)
         finally:
             # It holds the token and secret; dry runs keep it to inspect.
             if not self.runner.dry_run:
                 path.unlink(missing_ok=True)
+
         server = Server(name, role, machine.provider, machine.region, server_id, ip, machine.project)
-        self.ws.add(server)
+        self.workspace.add(server)
         print(f"  {role} {name} is up at {ip}")
         return server
 
     def coordinator(self) -> Server:
         name = f"{self.fleet.tag}-coordinator"
-        existing = next((s for s in self.ws.state.servers if s.name == name), None)
+        existing = next((server for server in self.workspace.state.servers if server.name == name), None)
         if existing is not None:
             return existing
         print(f"creating the coordinator on {self.fleet.coordinator.provider}")
@@ -115,17 +95,18 @@ class Deploy:
 
     def nodes(self, coordinator: str) -> list[BaseException]:
         """Creates every node not created yet, in parallel. Returns the failures."""
-        existing = {s.name for s in self.ws.state.servers}
+        existing = {server.name for server in self.workspace.state.servers}
         jobs = [
-            (m, name)
-            for m in self.fleet.nodes
-            for i in range(m.count)
-            if (name := f"{self.fleet.tag}-{m.provider}-{m.region}-{i}".lower().replace("_", "-")) not in existing
+            (machine, name)
+            for machine in self.fleet.nodes
+            for index in range(machine.count)
+            if (name := f"{self.fleet.tag}-{machine.provider}-{machine.region}-{index}".lower().replace("_", "-"))
+            not in existing
         ]
         print(f"creating {len(jobs)} nodes")
         with ThreadPoolExecutor(max_workers=8) as pool:
-            futures = [pool.submit(self.create, m, name, "node", coordinator) for m, name in jobs]
-        return [e for f in futures if (e := f.exception()) is not None]
+            futures = [pool.submit(self.create, machine, name, "node", coordinator) for machine, name in jobs]
+        return [error for future in futures if (error := future.exception()) is not None]
 
 
 def up(config: Path, runner: Runner) -> None:
@@ -134,25 +115,37 @@ def up(config: Path, runner: Runner) -> None:
     if not token and not runner.dry_run:
         msg = "set DISCORD_TOKEN"
         raise DeployError(msg)
-    runner.require(["openssl", *sorted({TOOLS[m.provider] for m in [fleet.coordinator, *fleet.nodes]})])
-    ws = Workspace.open(config, fleet)
-    ca = certificate_authority(ws, fleet, runner)
-    deploy = Deploy(fleet, ws, runner, token, workspace_secret(ws, "secret"), ca, workspace_secret(ws, "db-password"))
+    runner.require(["openssl", *sorted({TOOLS[machine.provider] for machine in [fleet.coordinator, *fleet.nodes]})])
+
+    workspace = Workspace.open(config, fleet)
+    ca = certificate_authority(workspace, fleet, runner)
+    deploy = Deploy(
+        fleet,
+        workspace,
+        runner,
+        token,
+        workspace_secret(workspace, "secret"),
+        ca,
+        workspace_secret(workspace, "db-password"),
+    )
+
     deploy.firewalls()
     coordinator = deploy.coordinator()
     errors = deploy.nodes(coordinator.ip)
-    for e in errors:
-        print(f"  failed: {e}", file=sys.stderr)
+    for error in errors:
+        print(f"  failed: {error}", file=sys.stderr)
+
     print()
     print(f"coordinator: {coordinator.ip}:{fleet.control_port}")
     if deploy.hosts_database:
-        password = ws.root / "db-password"
+        password = workspace.root / "db-password"
         print(f"database: Postgres on {coordinator.ip}:{POSTGRES_PORT}, user luna, password in {password}")
     else:
         print("database: the URL from the fleet file")
     print("servers install Luna and start on their own; follow along with `journalctl -u luna -f`")
     print("or /var/log/luna-setup.log on each. Operator commands on the coordinator:")
     print("  echo status | sudo tee /run/luna/control   # output lands in `journalctl -u luna`")
+
     if errors:
         msg = f"{len(errors)} servers failed; fix the cause and run `up` again to create only those"
         raise DeployError(msg)
@@ -160,46 +153,57 @@ def up(config: Path, runner: Runner) -> None:
 
 def status(config: Path) -> None:
     fleet = load(config)
-    ws = Workspace.open(config, fleet)
-    if not ws.state.servers:
+    workspace = Workspace.open(config, fleet)
+    if not workspace.state.servers:
         print("no servers recorded")
         return
-    for s in sorted(ws.state.servers, key=lambda s: (s.role != "coordinator", s.name)):
-        print(f"{s.role:<12} {s.name:<48} {s.provider + '/' + s.region:<28} {s.ip}")
-    coordinator = next((s for s in ws.state.servers if s.role == "coordinator"), None)
-    if coordinator is not None:
-        try:
-            with socket.create_connection((coordinator.ip, fleet.control_port), timeout=3):
-                print(f"\nthe coordinator accepts nodes on {coordinator.ip}:{fleet.control_port}")
-        except OSError as e:
-            print(f"\nthe coordinator is not listening yet ({e}); setup can take several minutes")
+    for server in sorted(workspace.state.servers, key=lambda server: (server.role != "coordinator", server.name)):
+        print(f"{server.role:<12} {server.name:<48} {server.provider + '/' + server.region:<28} {server.ip}")
+
+    coordinator = next((server for server in workspace.state.servers if server.role == "coordinator"), None)
+    if coordinator is None:
+        return
+    try:
+        with socket.create_connection((coordinator.ip, fleet.control_port), timeout=3):
+            print(f"\nthe coordinator accepts nodes on {coordinator.ip}:{fleet.control_port}")
+    except OSError as error:
+        print(f"\nthe coordinator is not listening yet ({error}); setup can take several minutes")
+
+
+def _provider_of(firewall_key: str) -> ProviderName:
+    if firewall_key == "digitalocean":
+        return "digitalocean"
+    if firewall_key.startswith("aws:"):
+        return "aws"
+    return "gcp"
 
 
 def down(config: Path, runner: Runner) -> None:
     fleet = load(config)
-    ws = Workspace.open(config, fleet)
-    runner.require(sorted({TOOLS[s.provider] for s in ws.state.servers}))
-    impl = providers(runner)
+    workspace = Workspace.open(config, fleet)
+    runner.require(sorted({TOOLS[server.provider] for server in workspace.state.servers}))
+    clouds = providers(runner)
 
     def destroy(server: Server) -> Server:
-        impl[server.provider].destroy(server)
+        clouds[server.provider].destroy(server)
         print(f"  removed {server.name}")
         return server
 
     with ThreadPoolExecutor(max_workers=8) as pool:
-        futures = [pool.submit(destroy, s) for s in ws.state.servers]
-    gone = {id(f.result()) for f in futures if f.exception() is None}
-    failed = [f.exception() for f in futures if f.exception() is not None]
-    ws.state.servers = [s for s in ws.state.servers if id(s) not in gone]
-    ws.save()
+        futures = [pool.submit(destroy, server) for server in workspace.state.servers]
+
+    gone = {id(future.result()) for future in futures if future.exception() is None}
+    failed = [future.exception() for future in futures if future.exception() is not None]
+    workspace.state.servers = [server for server in workspace.state.servers if id(server) not in gone]
+    workspace.save()
     if failed:
         msg = f"{len(failed)} servers could not be removed: {failed}; run `down` again"
         raise DeployError(msg)
-    for key, value in list(ws.state.firewalls.items()):
-        provider: ProviderName = "digitalocean" if key == "digitalocean" else "aws" if key.startswith("aws:") else "gcp"
-        impl[provider].delete_firewall(fleet, key, value)
-        del ws.state.firewalls[key]
-        ws.save()
+
+    for key, value in list(workspace.state.firewalls.items()):
+        clouds[_provider_of(key)].delete_firewall(fleet, key, value)
+        del workspace.state.firewalls[key]
+        workspace.save()
     print("fleet removed; .luna-fleet keeps the secret and CA for the next `up`")
 
 
@@ -220,8 +224,8 @@ def main() -> None:
                 status(config)
             case _:
                 down(config, runner)
-    except (DeployError, msgspec.ValidationError) as e:
-        raise SystemExit(f"error: {e}") from None
+    except (DeployError, msgspec.ValidationError) as error:
+        raise SystemExit(f"error: {error}") from None
 
 
 if __name__ == "__main__":

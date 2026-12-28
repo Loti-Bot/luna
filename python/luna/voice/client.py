@@ -44,7 +44,6 @@ class VoiceClient:
     guild_id: int
     channel_id: int
     call: VoiceDriver
-    """The Rust voice driver behind this connection."""
     _manager: _Owner
 
     def __init__(self, manager: _Owner, guild_id: int, channel_id: int, call: VoiceDriver) -> None:
@@ -58,8 +57,7 @@ class VoiceClient:
         return self._manager.get(self.guild_id) is self
 
     async def play(self, source: AudioSource) -> Track:
-        """Starts playing ``source``, replacing the current track. Await ``track.ended()`` to
-        know when it is over."""
+        """Starts playing ``source``, replacing the current track."""
         if isinstance(source, bytes):
             return await self.call.play(data=source)
         return await self.call.play(path=source)
@@ -79,7 +77,6 @@ class VoiceClient:
         await self.call.set_mute(mute)
 
     async def move(self, channel_id: int) -> None:
-        """Moves to another voice channel in the same guild."""
         _ = await self._manager.join(self.guild_id, channel_id)
 
     async def leave(self) -> None:

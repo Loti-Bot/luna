@@ -45,15 +45,17 @@ impl MessageRule {
     pub fn accepts(&self, data: &RawValue, self_id: u64) -> bool {
         // An undecodable message is forwarded so Python reports it.
         let Ok(message) = serde_json::from_str::<MessageHead<'_>>(data.get()) else { return true };
-        if message.author.is_some_and(|a| a.bot) || message.webhook_id.is_some() {
+        if message.author.is_some_and(|author| author.bot) || message.webhook_id.is_some() {
             return false;
         }
+
         let content = message.content.as_deref().unwrap_or("");
         if content.is_empty() {
             return false;
         }
+
         let Some(prefixes) = &self.prefixes else { return true };
-        prefixes.iter().any(|p| !p.is_empty() && content.starts_with(&**p))
+        prefixes.iter().any(|prefix| !prefix.is_empty() && content.starts_with(&**prefix))
             || (self.mention && mentions(content, self_id))
     }
 }
@@ -64,6 +66,7 @@ fn mentions(content: &str, self_id: u64) -> bool {
     if self_id == 0 {
         return true;
     }
+
     let rest = rest.strip_prefix('!').unwrap_or(rest);
     let Some((id, tail)) = rest.split_once('>') else { return false };
     tail.starts_with(' ') && id.parse::<u64>() == Ok(self_id)
@@ -115,9 +118,10 @@ impl EventFilter {
 
     #[must_use]
     pub fn forwards(&self, name: &str, data: &RawValue) -> bool {
-        if !self.dispatch_enabled() || !self.names.read().as_ref().is_none_or(|n| n.contains(name)) {
+        if !self.dispatch_enabled() || !self.names.read().as_ref().is_none_or(|names| names.contains(name)) {
             return false;
         }
+
         name != MESSAGE_CREATE
             || self.messages.read().as_ref().is_none_or(|rule| rule.accepts(data, self.self_id.load(Ordering::Relaxed)))
     }
@@ -127,8 +131,8 @@ impl EventFilter {
 mod tests {
     use super::*;
 
-    fn raw(s: &str) -> Box<RawValue> {
-        RawValue::from_string(s.to_owned()).unwrap()
+    fn raw(json: &str) -> Box<RawValue> {
+        RawValue::from_string(json.to_owned()).unwrap()
     }
 
     fn message(content: &str, bot: bool) -> Box<RawValue> {
@@ -137,17 +141,17 @@ mod tests {
     }
 
     fn rule(prefixes: &[&str], mention: bool) -> MessageRule {
-        MessageRule { prefixes: Some(prefixes.iter().map(|p| (*p).into()).collect()), mention }
+        MessageRule { prefixes: Some(prefixes.iter().map(|prefix| (*prefix).into()).collect()), mention }
     }
 
     #[test]
     fn prefixes_decide() {
-        let r = rule(&["!", "luna "], false);
-        assert!(r.accepts(&message("!ping", false), 9));
-        assert!(r.accepts(&message("luna ping", false), 9));
-        assert!(!r.accepts(&message("hello", false), 9));
-        assert!(!r.accepts(&message("!ping", true), 9));
-        assert!(!r.accepts(&message("", false), 9));
+        let prefix_rule = rule(&["!", "luna "], false);
+        assert!(prefix_rule.accepts(&message("!ping", false), 9));
+        assert!(prefix_rule.accepts(&message("luna ping", false), 9));
+        assert!(!prefix_rule.accepts(&message("hello", false), 9));
+        assert!(!prefix_rule.accepts(&message("!ping", true), 9));
+        assert!(!prefix_rule.accepts(&message("", false), 9));
     }
 
     #[test]
@@ -157,34 +161,34 @@ mod tests {
 
     #[test]
     fn escaped_content_is_compared_unescaped() {
-        let r = rule(&["\u{e9}"], false);
-        assert!(r.accepts(&raw(r#"{"content":"éping","author":{"id":"3"}}"#), 9));
+        let prefix_rule = rule(&["\u{e9}"], false);
+        assert!(prefix_rule.accepts(&raw(r#"{"content":"éping","author":{"id":"3"}}"#), 9));
     }
 
     #[test]
     fn webhooks_are_dropped() {
-        let r = rule(&["!"], false);
-        assert!(!r.accepts(&raw(r#"{"content":"!ping","webhook_id":"5","author":{"id":"3"}}"#), 9));
-        assert!(r.accepts(&raw(r#"{"content":"!ping","webhook_id":null,"author":{"id":"3"}}"#), 9));
+        let prefix_rule = rule(&["!"], false);
+        assert!(!prefix_rule.accepts(&raw(r#"{"content":"!ping","webhook_id":"5","author":{"id":"3"}}"#), 9));
+        assert!(prefix_rule.accepts(&raw(r#"{"content":"!ping","webhook_id":null,"author":{"id":"3"}}"#), 9));
     }
 
     #[test]
     fn mentions_of_the_bot() {
-        let r = rule(&[], true);
-        assert!(r.accepts(&message("<@9> ping", false), 9));
-        assert!(r.accepts(&message("<@!9> ping", false), 9));
-        assert!(!r.accepts(&message("<@8> ping", false), 9));
-        assert!(!r.accepts(&message("<@9>ping", false), 9));
-        assert!(r.accepts(&message("<@8> ping", false), 0));
+        let prefix_rule = rule(&[], true);
+        assert!(prefix_rule.accepts(&message("<@9> ping", false), 9));
+        assert!(prefix_rule.accepts(&message("<@!9> ping", false), 9));
+        assert!(!prefix_rule.accepts(&message("<@8> ping", false), 9));
+        assert!(!prefix_rule.accepts(&message("<@9>ping", false), 9));
+        assert!(prefix_rule.accepts(&message("<@8> ping", false), 0));
         assert!(!rule(&[], false).accepts(&message("<@9> ping", false), 9));
     }
 
     #[test]
     fn resolved_prefixes_drop_only_unusable_messages() {
-        let r = MessageRule { prefixes: None, mention: false };
-        assert!(r.accepts(&message("anything", false), 9));
-        assert!(!r.accepts(&message("anything", true), 9));
-        assert!(!r.accepts(&message("", false), 9));
+        let prefix_rule = MessageRule { prefixes: None, mention: false };
+        assert!(prefix_rule.accepts(&message("anything", false), 9));
+        assert!(!prefix_rule.accepts(&message("anything", true), 9));
+        assert!(!prefix_rule.accepts(&message("", false), 9));
     }
 
     #[test]
@@ -194,16 +198,16 @@ mod tests {
 
     #[test]
     fn filter_applies_rule_to_messages_only() {
-        let f = EventFilter::default();
+        let filter = EventFilter::default();
         let hello = message("hello", false);
-        assert!(f.forwards("MESSAGE_CREATE", &hello));
-        f.set_message_rule(Some(rule(&["!"], false)));
-        assert!(!f.forwards("MESSAGE_CREATE", &hello));
-        assert!(f.forwards("MESSAGE_UPDATE", &hello));
-        f.set_names(Some(HashSet::from(["MESSAGE_CREATE".into()])));
-        assert!(!f.forwards("MESSAGE_UPDATE", &hello));
-        assert!(f.forwards("MESSAGE_CREATE", &message("!ping", false)));
-        f.set_dispatch(false);
-        assert!(!f.forwards("MESSAGE_CREATE", &message("!ping", false)));
+        assert!(filter.forwards("MESSAGE_CREATE", &hello));
+        filter.set_message_rule(Some(rule(&["!"], false)));
+        assert!(!filter.forwards("MESSAGE_CREATE", &hello));
+        assert!(filter.forwards("MESSAGE_UPDATE", &hello));
+        filter.set_names(Some(HashSet::from(["MESSAGE_CREATE".into()])));
+        assert!(!filter.forwards("MESSAGE_UPDATE", &hello));
+        assert!(filter.forwards("MESSAGE_CREATE", &message("!ping", false)));
+        filter.set_dispatch(false);
+        assert!(!filter.forwards("MESSAGE_CREATE", &message("!ping", false)));
     }
 }

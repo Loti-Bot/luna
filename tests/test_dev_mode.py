@@ -65,8 +65,7 @@ def ext_dir(tmp_path: Path) -> Iterator[Path]:
 
 
 def write(path: Path, source: str) -> None:
-    # A fixed future mtime per write makes every edit visible even on filesystems with
-    # coarse timestamps, without sleeping in the test.
+    # A new future mtime per write makes every edit visible even with coarse filesystem timestamps.
     _ = path.write_text(source, encoding="utf-8")
     stamp = path.stat().st_mtime_ns + next(_names) * 1_000_000_000 + 1_000_000_000
     os.utime(path, ns=(stamp, stamp))
@@ -118,7 +117,6 @@ def test_syntax_error_keeps_previous_version(ext_dir: Path, caplog: pytest.LogCa
         assert name in bot.extensions
         assert await ping(bot) == ["v1"]
 
-        # The next good save recovers without a restart.
         write(path, EXTENSION.format(reply="v3", extra=""))
         assert await dev.check() == [name]
         assert await ping(bot) == ["v3"]
@@ -205,7 +203,7 @@ def test_dev_guild_sync_only_after_command_changes(ext_dir: Path) -> None:
             # The first poll brings the guild in line; nothing is registered, and Discord has nothing.
             _ = await dev.check()
             listed = "/api/v10/applications/7/guilds/42/commands?with_localizations=true"
-            assert [(m, p) for m, p, _ in discord.requests] == [("GET", listed)]
+            assert [(method, path) for method, path, _ in discord.requests] == [("GET", listed)]
 
             write(path, EXTENSION.format(reply="v2", extra=""))
             assert await dev.check() == [name]
@@ -213,14 +211,14 @@ def test_dev_guild_sync_only_after_command_changes(ext_dir: Path) -> None:
 
             write(path, EXTENSION.format(reply="v3", extra=SLASH))
             assert await dev.check() == [name]
-            methods = [(m, p) for m, p, _ in discord.requests[1:]]
+            methods = [(method, path) for method, path, _ in discord.requests[1:]]
             assert methods == [
                 ("GET", "/api/v10/applications/7/guilds/42/commands?with_localizations=true"),
                 ("PUT", "/api/v10/applications/7/guilds/42/commands"),
             ]
             uploaded = msgspec.json.decode(discord.bodies[-1], type=list[dict[str, object]])
-            assert [c["name"] for c in uploaded] == ["hello"]
-            assert all("/applications/7/commands" not in p for _, p, _ in discord.requests)
+            assert [command["name"] for command in uploaded] == ["hello"]
+            assert all("/applications/7/commands" not in path for _, path, _ in discord.requests)
 
     asyncio.run(main())
 

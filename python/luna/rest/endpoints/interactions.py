@@ -1,9 +1,4 @@
-"""Interaction responses and follow-ups.
-
-The interaction token in the path is the credential, so no ``Authorization`` header is sent.
-The template parameter names matter: the Rust core exempts ``/interactions/...`` and
-``/webhooks/{application_id}/{interaction_token}...`` from the global rate limit.
-"""
+"""Interaction responses and follow-ups. The token in the path is the credential, so no bot token is sent."""
 
 from __future__ import annotations
 
@@ -29,6 +24,8 @@ _callback = decoder(_CallbackResponse)
 _message = decoder(Message)
 
 
+# Parameter names matter: the Rust core exempts ``/interactions/...`` and
+# ``/webhooks/{application_id}/{interaction_token}...`` templates from the global rate limit.
 class InteractionEndpoints(Transport):
     __slots__: tuple[str, ...] = ()
 

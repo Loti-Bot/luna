@@ -26,7 +26,7 @@ class Runner:
         self._lock = threading.Lock()
 
     def require(self, tools: Sequence[str]) -> None:
-        missing = [t for t in tools if shutil.which(t) is None]
+        missing = [tool for tool in tools if shutil.which(tool) is None]
         if missing and not self.dry_run:
             msg = f"install and log in to: {', '.join(missing)}"
             raise DeployError(msg)
@@ -93,14 +93,14 @@ class Aws:
         return f"aws:{machine.region}"
 
     def firewall(self, fleet: Fleet, machine: Machine, extra: Sequence[int]) -> tuple[str, str]:
-        r = machine.region
-        out = self.runner.run(
+        region = machine.region
+        output = self.runner.run(
             [
                 "aws",
                 "ec2",
                 "create-security-group",
                 "--region",
-                r,
+                region,
                 "--group-name",
                 fleet.tag,
                 "--description",
@@ -109,13 +109,14 @@ class Aws:
                 "json",
             ]
         )
-        group = "sg-dry-run" if self.runner.dry_run else msgspec.json.decode(out, type=_AwsGroup).group_id
+        group = "sg-dry-run" if self.runner.dry_run else msgspec.json.decode(output, type=_AwsGroup).group_id
+
         low, high = _ports(fleet)
         everyone = "IpRanges=[{CidrIp=0.0.0.0/0}]"
         rules = [
             f"IpProtocol=tcp,FromPort={fleet.control_port},ToPort={fleet.control_port},{everyone}",
             f"IpProtocol=tcp,FromPort={low},ToPort={high},{everyone}",
-            *(f"IpProtocol=tcp,FromPort={p},ToPort={p},{everyone}" for p in extra),
+            *(f"IpProtocol=tcp,FromPort={port},ToPort={port},{everyone}" for port in extra),
         ]
         if fleet.ssh_cidr:
             rules.append(f"IpProtocol=tcp,FromPort=22,ToPort=22,IpRanges=[{{CidrIp={fleet.ssh_cidr}}}]")
@@ -125,7 +126,7 @@ class Aws:
                 "ec2",
                 "authorize-security-group-ingress",
                 "--region",
-                r,
+                region,
                 "--group-id",
                 group,
                 "--ip-permissions",
@@ -137,18 +138,30 @@ class Aws:
         return self.firewall_key(machine), group
 
     def create(self, fleet: Fleet, machine: Machine, name: str, user_data: Path, firewall: str) -> tuple[str, str]:
-        r = machine.region
+        region = machine.region
         tags = f"ResourceType=instance,Tags=[{{Key=Name,Value={name}}},{{Key=luna-fleet,Value={fleet.name}}}]"
-        args = ["aws", "ec2", "run-instances", "--region", r, "--image-id", AWS_UBUNTU, "--instance-type", machine.size]
+        args = [
+            "aws",
+            "ec2",
+            "run-instances",
+            "--region",
+            region,
+            "--image-id",
+            AWS_UBUNTU,
+            "--instance-type",
+            machine.size,
+        ]
         args += ["--count", "1", "--security-group-ids", firewall, "--user-data", f"file://{user_data}"]
         args += ["--tag-specifications", tags, "--output", "json"]
         if machine.ssh_key:
             args += ["--key-name", machine.ssh_key]
-        out = self.runner.run(args)
+
+        output = self.runner.run(args)
         if self.runner.dry_run:
             return "i-dry-run", _dry_ip(name)
-        instance = msgspec.json.decode(out, type=_AwsRun).instances[0].instance_id
-        _ = self.runner.run(["aws", "ec2", "wait", "instance-running", "--region", r, "--instance-ids", instance])
+
+        instance = msgspec.json.decode(output, type=_AwsRun).instances[0].instance_id
+        _ = self.runner.run(["aws", "ec2", "wait", "instance-running", "--region", region, "--instance-ids", instance])
         query = "Reservations[0].Instances[0].PublicIpAddress"
         ip = self.runner.run(
             [
@@ -156,7 +169,7 @@ class Aws:
                 "ec2",
                 "describe-instances",
                 "--region",
-                r,
+                region,
                 "--instance-ids",
                 instance,
                 "--query",
@@ -171,9 +184,11 @@ class Aws:
         return instance, ip
 
     def destroy(self, server: Server) -> None:
-        r = server.region
-        _ = self.runner.run(["aws", "ec2", "terminate-instances", "--region", r, "--instance-ids", server.id])
-        _ = self.runner.run(["aws", "ec2", "wait", "instance-terminated", "--region", r, "--instance-ids", server.id])
+        region = server.region
+        _ = self.runner.run(["aws", "ec2", "terminate-instances", "--region", region, "--instance-ids", server.id])
+        _ = self.runner.run(
+            ["aws", "ec2", "wait", "instance-terminated", "--region", region, "--instance-ids", server.id]
+        )
 
     def delete_firewall(self, fleet: Fleet, key: str, value: str) -> None:
         del fleet
@@ -215,7 +230,7 @@ class DigitalOcean:
         inbound = [
             f"protocol:tcp,ports:{fleet.control_port},{anywhere}",
             f"protocol:tcp,ports:{fleet.mesh_ports},{anywhere}",
-            *(f"protocol:tcp,ports:{p},{anywhere}" for p in extra),
+            *(f"protocol:tcp,ports:{port},{anywhere}" for port in extra),
         ]
         if fleet.ssh_cidr:
             inbound.append(f"protocol:tcp,ports:22,address:{fleet.ssh_cidr}")
@@ -225,7 +240,7 @@ class DigitalOcean:
             f"protocol:udp,ports:all,{anywhere}",
             f"protocol:icmp,{anywhere}",
         ]
-        out = self.runner.run(
+        output = self.runner.run(
             [
                 "doctl",
                 "compute",
@@ -243,7 +258,7 @@ class DigitalOcean:
                 "json",
             ]
         )
-        firewall = "fw-dry-run" if self.runner.dry_run else msgspec.json.decode(out, type=list[_DoFirewall])[0].id
+        firewall = "fw-dry-run" if self.runner.dry_run else msgspec.json.decode(output, type=list[_DoFirewall])[0].id
         return self.firewall_key(machine), firewall
 
     def create(self, fleet: Fleet, machine: Machine, name: str, user_data: Path, firewall: str) -> tuple[str, str]:
@@ -253,11 +268,12 @@ class DigitalOcean:
         args += ["--wait", "--output", "json"]
         if machine.ssh_key:
             args += ["--ssh-keys", machine.ssh_key]
-        out = self.runner.run(args)
+        output = self.runner.run(args)
         if self.runner.dry_run:
             return "0", _dry_ip(name)
-        droplet = msgspec.json.decode(out, type=list[_DoDroplet])[0]
-        ip = next((n.ip_address for n in droplet.networks.v4 if n.type == "public"), None)
+
+        droplet = msgspec.json.decode(output, type=list[_DoDroplet])[0]
+        ip = next((network.ip_address for network in droplet.networks.v4 if network.type == "public"), None)
         if ip is None:
             msg = f"{name} has no public IPv4 address"
             raise DeployError(msg)
@@ -291,11 +307,11 @@ class Gcp:
         self.runner = runner
 
     @staticmethod
-    def _project(m: Machine | Server) -> str:
-        if m.project is None:
+    def _project(resource: Machine | Server) -> str:
+        if resource.project is None:
             msg = "gcp needs a project"
             raise DeployError(msg)
-        return m.project
+        return resource.project
 
     def firewall_key(self, machine: Machine) -> str:
         return f"gcp:{self._project(machine)}"
@@ -313,7 +329,7 @@ class Gcp:
                 "--project",
                 project,
                 "--allow",
-                ",".join(f"tcp:{p}" for p in (fleet.control_port, fleet.mesh_ports, *extra)),
+                ",".join(f"tcp:{port}" for port in (fleet.control_port, fleet.mesh_ports, *extra)),
                 "--target-tags",
                 fleet.tag,
                 "--source-ranges",
@@ -349,10 +365,10 @@ class Gcp:
         args += ["--zone", machine.region, "--machine-type", machine.size, "--image-family", "ubuntu-2404-lts-amd64"]
         args += ["--image-project", "ubuntu-os-cloud", "--tags", fleet.tag, "--labels", f"luna-fleet={fleet.name}"]
         args += ["--metadata-from-file", f"user-data={user_data}", "--format", "json"]
-        out = self.runner.run(args)
+        output = self.runner.run(args)
         if self.runner.dry_run:
             return name, _dry_ip(name)
-        instance = msgspec.json.decode(out, type=list[_GcpInstance])[0]
+        instance = msgspec.json.decode(output, type=list[_GcpInstance])[0]
         return name, instance.network_interfaces[0].access_configs[0].nat_ip
 
     def destroy(self, server: Server) -> None:

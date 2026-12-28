@@ -1,13 +1,10 @@
 //! Cache and session snapshots that survive restarts.
 //!
-//! Layout: `LUNASNAP` magic, `u16` format version, `u16` flags, `u64` payload length,
-//! `u32` CRC-32 of the payload, the postcard-encoded [`SnapshotData`], and, when the `SIGNED`
-//! flag is set, an HMAC-SHA256 tag over everything before it.
+//! Layout: `LUNASNAP`, `u16` version, `u16` flags, `u64` payload length, `u32` CRC-32 of the payload, the
+//! postcard-encoded [`SnapshotData`] and, when signed, an HMAC-SHA256 tag over everything before it.
 //!
-//! Decoding never executes code and is bounded by `max_bytes`, but the CRC only detects
-//! corruption. Without a [`SnapshotKey`], anyone who can write the snapshot file or Redis key
-//! chooses what the cache starts with. With one, unsigned and tampered snapshots are rejected
-//! before their payload is parsed.
+//! The CRC only detects corruption: without a [`SnapshotKey`], anyone who can write the snapshot
+//! file or Redis key chooses what the cache starts with.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -27,7 +24,7 @@ const FLAG_SIGNED: u16 = 1;
 const TAG_LEN: usize = 32;
 const MIN_KEY_LEN: usize = 32;
 
-/// Secret used to sign snapshots. Every process that reads a snapshot needs the same key.
+/// Every process that reads a signed snapshot needs the same key.
 #[derive(Clone)]
 pub struct SnapshotKey(Box<[u8]>);
 
@@ -45,10 +42,11 @@ impl SnapshotKey {
 }
 
 impl std::fmt::Debug for SnapshotKey {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("SnapshotKey(<redacted>)")
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("SnapshotKey(<redacted>)")
     }
 }
+
 pub const DEFAULT_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -62,19 +60,19 @@ pub struct SnapshotData {
 impl SnapshotData {
     #[must_use]
     pub fn new(shard_count: u32, sessions: Vec<SessionState>, cache: CacheDump) -> Self {
-        let created_unix_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
-        Self { created_unix_ms, shard_count, sessions, cache }
+        Self { created_unix_ms: unix_now_ms(), shard_count, sessions, cache }
     }
 
     #[must_use]
     pub fn age_ms(&self) -> i64 {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
-        now.saturating_sub(self.created_unix_ms)
+        unix_now_ms().saturating_sub(self.created_unix_ms)
     }
+}
+
+fn unix_now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -100,21 +98,24 @@ pub enum SnapshotError {
 }
 
 pub fn encode(data: &SnapshotData, key: Option<&SnapshotKey>) -> Result<Vec<u8>, SnapshotError> {
-    let payload = postcard::to_stdvec(data).map_err(|e| SnapshotError::Encode(e.to_string()))?;
+    let payload = postcard::to_stdvec(data).map_err(|error| SnapshotError::Encode(error.to_string()))?;
     let flags = if key.is_some() { FLAG_SIGNED } else { 0 };
-    let mut out = Vec::with_capacity(HEADER_LEN + payload.len() + TAG_LEN);
-    out.extend_from_slice(MAGIC);
-    out.extend_from_slice(&VERSION.to_le_bytes());
-    out.extend_from_slice(&flags.to_le_bytes());
-    out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
-    out.extend_from_slice(&crc32fast::hash(&payload).to_le_bytes());
-    out.extend_from_slice(&payload);
+
+    let mut snapshot = Vec::with_capacity(HEADER_LEN + payload.len() + TAG_LEN);
+    snapshot.extend_from_slice(MAGIC);
+    snapshot.extend_from_slice(&VERSION.to_le_bytes());
+    snapshot.extend_from_slice(&flags.to_le_bytes());
+    snapshot.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+    snapshot.extend_from_slice(&crc32fast::hash(&payload).to_le_bytes());
+    snapshot.extend_from_slice(&payload);
+
     if let Some(key) = key {
         let mut mac = key.mac();
-        mac.update(&out);
-        out.extend_from_slice(&mac.finalize().into_bytes());
+        mac.update(&snapshot);
+        snapshot.extend_from_slice(&mac.finalize().into_bytes());
     }
-    Ok(out)
+
+    Ok(snapshot)
 }
 
 /// With `key`, only snapshots signed with that key are accepted. Without one, signed and
@@ -123,13 +124,17 @@ pub fn decode(bytes: &[u8], max_bytes: u64, key: Option<&SnapshotKey>) -> Result
     if bytes.len() as u64 > max_bytes {
         return Err(SnapshotError::TooLarge(bytes.len() as u64, max_bytes));
     }
+
     let header = bytes.get(..HEADER_LEN).ok_or(SnapshotError::Corrupt)?;
     let Header { len, signed } = check_header(header, max_bytes)?;
-    let body_end = usize::try_from(len).ok().and_then(|l| l.checked_add(HEADER_LEN)).ok_or(SnapshotError::Corrupt)?;
+    let body_end =
+        usize::try_from(len).ok().and_then(|len| len.checked_add(HEADER_LEN)).ok_or(SnapshotError::Corrupt)?;
     // `len` is only bounded by `max_bytes`, which callers may set to `u64::MAX`.
     if Some(bytes.len()) != body_end.checked_add(if signed { TAG_LEN } else { 0 }) {
         return Err(SnapshotError::Corrupt);
     }
+
+    // Checked before the payload is parsed.
     if let Some(key) = key {
         if !signed {
             return Err(SnapshotError::Unsigned);
@@ -138,11 +143,13 @@ pub fn decode(bytes: &[u8], max_bytes: u64, key: Option<&SnapshotKey>) -> Result
         mac.update(&bytes[..body_end]);
         mac.verify_slice(&bytes[body_end..]).map_err(|_| SnapshotError::BadSignature)?;
     }
+
     let payload = &bytes[HEADER_LEN..body_end];
     let crc = u32::from_le_bytes(header[20..24].try_into().map_err(|_| SnapshotError::Corrupt)?);
     if crc32fast::hash(payload) != crc {
         return Err(SnapshotError::Corrupt);
     }
+
     postcard::from_bytes(payload).map_err(|_| SnapshotError::Corrupt)
 }
 
@@ -155,66 +162,76 @@ fn check_header(header: &[u8], max_bytes: u64) -> Result<Header, SnapshotError> 
     if &header[..8] != MAGIC {
         return Err(SnapshotError::BadMagic);
     }
+
     let version = u16::from_le_bytes([header[8], header[9]]);
     if version != VERSION {
         return Err(SnapshotError::Version(version));
     }
+
     let flags = u16::from_le_bytes([header[10], header[11]]);
     if flags & !FLAG_SIGNED != 0 {
         return Err(SnapshotError::Corrupt);
     }
+
     let len = u64::from_le_bytes(header[12..20].try_into().map_err(|_| SnapshotError::Corrupt)?);
     if len > max_bytes {
         return Err(SnapshotError::TooLarge(len, max_bytes));
     }
+
     Ok(Header { len, signed: flags & FLAG_SIGNED != 0 })
 }
 
 /// Writes atomically: a temporary file in the same directory is synced, then renamed.
 pub fn save(path: &Path, data: &SnapshotData, key: Option<&SnapshotKey>) -> Result<u64, SnapshotError> {
     let bytes = encode(data, key)?;
-    let tmp = tmp_path(path);
-    let result = (|| {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&tmp)?;
-        f.write_all(&bytes)?;
-        f.sync_all()?;
-        drop(f);
-        std::fs::rename(&tmp, path)
-    })();
+    let temporary_path = temporary_path(path);
+
+    let result = write_synced(&temporary_path, &bytes).and_then(|()| std::fs::rename(&temporary_path, path));
     if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(&temporary_path);
     }
     result?;
+
     Ok(bytes.len() as u64)
 }
 
+fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+
+    let mut file = options.open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
 pub fn load(path: &Path, max_bytes: u64, key: Option<&SnapshotKey>) -> Result<SnapshotData, SnapshotError> {
-    let mut f = std::fs::File::open(path)?;
-    let size = f.metadata()?.len();
+    let mut file = std::fs::File::open(path)?;
+    let size = file.metadata()?.len();
     if size > max_bytes {
         return Err(SnapshotError::TooLarge(size, max_bytes));
     }
+
     let mut header = [0u8; HEADER_LEN];
-    f.read_exact(&mut header).map_err(|_| SnapshotError::Corrupt)?;
+    file.read_exact(&mut header).map_err(|_| SnapshotError::Corrupt)?;
     let Header { len, signed } = check_header(&header, max_bytes)?;
-    let tag = if signed { TAG_LEN as u64 } else { 0 };
-    if Some(size) != (HEADER_LEN as u64).checked_add(len).and_then(|n| n.checked_add(tag)) {
+    let tag_len = if signed { TAG_LEN as u64 } else { 0 };
+    if Some(size) != (HEADER_LEN as u64).checked_add(len).and_then(|unsigned_len| unsigned_len.checked_add(tag_len)) {
         return Err(SnapshotError::Corrupt);
     }
+
     let mut bytes = Vec::with_capacity(usize::try_from(size).map_err(|_| SnapshotError::TooLarge(size, max_bytes))?);
     bytes.extend_from_slice(&header);
-    f.read_to_end(&mut bytes)?;
+    file.read_to_end(&mut bytes)?;
+
     decode(&bytes, max_bytes, key)
 }
 
-fn tmp_path(path: &Path) -> PathBuf {
+fn temporary_path(path: &Path) -> PathBuf {
     let mut name = path.file_name().map(std::ffi::OsStr::to_os_string).unwrap_or_default();
     name.push(format!(".tmp-{}-{}", std::process::id(), rand::random::<u32>()));
     path.with_file_name(name)
@@ -228,8 +245,8 @@ mod tests {
 
     fn sample() -> SnapshotData {
         let cache = Cache::new(CachePolicy::default());
-        let g = RawValue::from_string(r#"{"id":"1","name":"g","owner_id":"2"}"#.into()).unwrap();
-        cache.apply("GUILD_CREATE", &g);
+        let guild = RawValue::from_string(r#"{"id":"1","name":"g","owner_id":"2"}"#.into()).unwrap();
+        cache.apply("GUILD_CREATE", &guild);
         let session = SessionState {
             shard_id: 0,
             shard_count: 1,

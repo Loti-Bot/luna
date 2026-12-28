@@ -1,8 +1,4 @@
-"""The ``jsk`` command group: owner-only debugging, evaluation and management for a running bot.
-
-Every subcommand is prefix-only and refuses anyone outside :attr:`luna.Bot.owner_ids`
-without replying, so the group stays invisible to everyone else.
-"""
+"""The ``jsk`` command group: owner-only debugging, evaluation and management for a running bot."""
 
 from __future__ import annotations
 
@@ -32,6 +28,7 @@ from typing import Protocol, cast, override
 
 import msgspec
 
+from luna._native import Role as CachedRole
 from luna._native import ShardManager
 from luna._native import __version__ as native_version
 from luna.commands import (
@@ -173,29 +170,33 @@ def _duration(seconds: float) -> str:
     return f"{seconds:.2f} s"
 
 
+def _average_duration(durations: list[float]) -> str:
+    return _duration(sum(durations) / len(durations))
+
+
 def _shard_ranges(ids: list[int]) -> str:
-    out: list[str] = []
-    for i in ids:
-        if out and out[-1].split("-")[-1] == str(i - 1):
-            out[-1] = f"{out[-1].split('-')[0]}-{i}"
+    ranges: list[str] = []
+    for shard_id in ids:
+        if ranges and ranges[-1].split("-")[-1] == str(shard_id - 1):
+            ranges[-1] = f"{ranges[-1].split('-')[0]}-{shard_id}"
         else:
-            out.append(str(i))
-    return ",".join(out) or "none"
+            ranges.append(str(shard_id))
+    return ",".join(ranges) or "none"
 
 
 def _fetch(url: str, limit: int) -> tuple[int, str, bytes]:
     request = urllib.request.Request(url, headers={"User-Agent": f"luna-jishaku/{_VERSION}"})  # noqa: S310 - scheme checked by the caller
     try:
         response = cast("http.client.HTTPResponse", urllib.request.urlopen(request, timeout=_FETCH_TIMEOUT))  # noqa: S310
-    except urllib.error.HTTPError as e:
-        return e.code, e.headers.get_content_type(), e.read(limit)
+    except urllib.error.HTTPError as error:
+        return error.code, error.headers.get_content_type(), error.read(limit)
     with response:
         return response.status, response.headers.get_content_type(), response.read(limit)
 
 
 def _read(path: Path, limit: int) -> bytes:
-    with path.open("rb") as f:
-        return f.read(limit)
+    with path.open("rb") as file:
+        return file.read(limit)
 
 
 def _decode(data: bytes) -> str:
@@ -203,6 +204,18 @@ def _decode(data: bytes) -> str:
         return data.decode("utf-8-sig")
     except UnicodeDecodeError:
         return data.decode("latin-1")
+
+
+def _find_role_id(word: str, roles: dict[int, CachedRole]) -> int | None:
+    """The role ``word`` mentions, or a known role with that id or name."""
+    mention = _ROLE_MENTION.fullmatch(word)
+    if mention is not None:
+        return int(mention.group(1))
+    if word.startswith("<@"):
+        return None
+    if _SNOWFLAKE.fullmatch(word) is not None and int(word) in roles:
+        return int(word)
+    return next((role.id for role in roles.values() if role.name.lower() == word.lower()), None)
 
 
 class Jishaku(Cog[JishakuBot], name="Jishaku"):
@@ -251,24 +264,28 @@ class Jishaku(Cog[JishakuBot], name="Jishaku"):
             raise NotOwner
         cmd = ctx.command
         kind = _FEATURES.get(cmd.callback) if isinstance(cmd, Command) else None
-        if kind is not None and kind in self.disabled:
-            switch = f"{self.config.name} enable {kind.value}"
-            msg = f"`{cmd.qualified_name}` is part of the disabled {kind.value} feature; `{switch}` turns it on"
-            raise CheckFailure(msg)
-        return True
+        if kind is None or kind not in self.disabled:
+            return True
+
+        switch = f"{self.config.name} enable {kind.value}"
+        msg = f"`{cmd.qualified_name}` is part of the disabled {kind.value} feature; `{switch}` turns it on"
+        raise CheckFailure(msg)
 
     @override
     async def cog_command_error(self, ctx: Context[JishakuBot], error: CommandError) -> bool:
+        # No reply, so the group stays invisible to everyone else.
         if isinstance(error, NotOwner):
             return True
-        if isinstance(error, CommandInvokeError):
-            _log.error("%s raised", ctx.command.qualified_name, exc_info=error.original)
-        with contextlib.suppress(LunaError):
-            if isinstance(error, CommandInvokeError):
-                _ = await send_text(ctx, format_exception(error.original), lang="py", filename="traceback.txt")
-                await self._react(ctx, "\N{DOUBLE EXCLAMATION MARK}")
-            else:
+
+        if not isinstance(error, CommandInvokeError):
+            with contextlib.suppress(LunaError):
                 _ = await ctx.send(str(error), allowed_mentions=AllowedMentions.none())
+            return True
+
+        _log.error("%s raised", ctx.command.qualified_name, exc_info=error.original)
+        with contextlib.suppress(LunaError):
+            _ = await send_text(ctx, format_exception(error.original), lang="py", filename="traceback.txt")
+            await self._react(ctx, "\N{DOUBLE EXCLAMATION MARK}")
         return True
 
     @asynccontextmanager
@@ -278,6 +295,7 @@ class Jishaku(Cog[JishakuBot], name="Jishaku"):
         if task is None:
             yield
             return
+
         self._counter += 1
         index = self._counter
         invocation = ctx.message.content if ctx.message is not None else ctx.invoked_with
@@ -297,6 +315,18 @@ class Jishaku(Cog[JishakuBot], name="Jishaku"):
         payload = compose_edit(content, allowed_mentions=AllowedMentions.none())
         _ = await self.bot.rest.edit_message(message.channel_id, message.id, payload)
 
+    def _shard_summary(self) -> str:
+        try:
+            shards = self.bot.shards.shards()
+        except LunaError:
+            return "Shards: not connected"
+
+        latencies = [shard.latency for shard in shards if shard.latency is not None]
+        average = f", average latency {_average_duration(latencies)}" if latencies else ""
+        up_count = sum(1 for shard in shards if shard.status in {"ready", "resumed"})
+        ranges = _shard_ranges(self.bot.shard_ids)
+        return f"Shards {ranges} of {self.bot.shard_count}: {up_count} of {len(shards)} up{average}"
+
     @group("jsk", invoke_without_command=True)
     async def jsk(self, ctx: Context[JishakuBot]) -> None:
         """Versions, process, shards, cache and REST figures at a glance."""
@@ -306,32 +336,24 @@ class Jishaku(Cog[JishakuBot], name="Jishaku"):
             f"Running on {platform.platform(terse=True)}",
             f"Process {os.getpid()}, jsk loaded <t:{int(self._loaded_at)}:R>, {len(asyncio.all_tasks())} asyncio tasks",
         ]
-        stats = bot.cache.stats()
-        sizes = ", ".join(f"{s.len:,} {name}" for name, s in stats.items() if s.len)
+
+        sizes = ", ".join(f"{stats.len:,} {name}" for name, stats in bot.cache.stats().items() if stats.len)
         lines.append(f"Cached: {sizes or 'nothing'}")
-        try:
-            shards = bot.shards.shards()
-        except LunaError:
-            lines.append("Shards: not connected")
-        else:
-            latencies = [s.latency for s in shards if s.latency is not None]
-            up = sum(1 for s in shards if s.status in {"ready", "resumed"})
-            average = f", average latency {_duration(sum(latencies) / len(latencies))}" if latencies else ""
-            lines.append(
-                f"Shards {_shard_ranges(bot.shard_ids)} of {bot.shard_count}: {up} of {len(shards)} up{average}"
-            )
+        lines.append(self._shard_summary())
+
         rest = bot.rest.stats()
         invalid = f"{rest.invalid_total:,} of {rest.invalid_limit:,} invalid requests in the window"
         lines.append(f"REST: {rest.requests:,} requests, {rest.rate_limited:,} rate limited, {invalid}")
+
         if self.disabled:
-            lines.append(f"Disabled features: {', '.join(sorted(f.value for f in self.disabled))}")
+            lines.append(f"Disabled features: {', '.join(sorted(kind.value for kind in self.disabled))}")
         lines.append(f"Retention is {'on' if self.retain else 'off'}.")
         _ = await ctx.send("\n".join(lines), allowed_mentions=AllowedMentions.none())
 
     @jsk.command("features")
     async def features(self, ctx: Context[JishakuBot]) -> None:
         """Lists features and whether each is on."""
-        lines = [f"{'off' if f in self.disabled else 'on '}  {f.value}" for f in Feature]
+        lines = [f"{'off' if kind in self.disabled else 'on '}  {kind.value}" for kind in Feature]
         _ = await send_text(ctx, "\n".join(lines))
 
     @jsk.command("enable")
@@ -352,8 +374,12 @@ class Jishaku(Cog[JishakuBot], name="Jishaku"):
         if not self._running:
             _ = await ctx.send("No jsk commands are running.")
             return
+
         now = time.monotonic()
-        lines = [f"{r.index:>3}  {now - r.started:6.1f}s  {r.invocation[:120]}" for r in self._running.values()]
+        lines = [
+            f"{running.index:>3}  {now - running.started:6.1f}s  {running.invocation[:120]}"
+            for running in self._running.values()
+        ]
         _ = await send_text(ctx, "\n".join(lines))
 
     @jsk.command("cancel")
@@ -368,13 +394,14 @@ class Jishaku(Cog[JishakuBot], name="Jishaku"):
                 chosen = [self._running[int(target)]]
             except (ValueError, KeyError):
                 raise BadArgument("target", f"no running jsk command {target!r}") from None
+
         for running in chosen:
             _ = running.task.cancel()
         _ = await ctx.send(f"Cancelled {len(chosen)} command{'s' if len(chosen) != 1 else ''}.")
 
     def _scope(self, ctx: Context[JishakuBot]) -> Scope:
         scope: Scope = self.scope if self.retain else {}
-        u = "_" if self.config.underscore else ""
+        name_prefix = "_" if self.config.underscore else ""
         injected: dict[str, object] = {
             "ctx": ctx,
             "bot": self.bot,
@@ -386,7 +413,8 @@ class Jishaku(Cog[JishakuBot], name="Jishaku"):
             "rest": self.bot.rest,
             "cache": self.bot.cache,
         }
-        scope.update({f"{u}{name}": value for name, value in injected.items()})
+
+        scope.update({f"{name_prefix}{name}": value for name, value in injected.items()})
         scope.update({"_": self.last_result, "asyncio": asyncio, "luna": importlib.import_module("luna")})
         return scope
 
@@ -397,11 +425,10 @@ class Jishaku(Cog[JishakuBot], name="Jishaku"):
             _ = await ctx.send(embed=result)
         elif isinstance(result, File):
             _ = await ctx.send(files=[result])
+        elif isinstance(result, str) and len(result) <= 2000:  # noqa: PLR2004 - Discord's message length
+            _ = await ctx.send(result, allowed_mentions=AllowedMentions.none())
         elif isinstance(result, str):
-            if len(result) <= 2000:  # noqa: PLR2004 - Discord's message length
-                _ = await ctx.send(result, allowed_mentions=AllowedMentions.none())
-            else:
-                _ = await send_text(ctx, result)
+            _ = await send_text(ctx, result)
         else:
             _ = await send_text(ctx, repr(result), lang="py")
 
@@ -432,7 +459,9 @@ class Jishaku(Cog[JishakuBot], name="Jishaku"):
     async def disassemble(self, ctx: Context[JishakuBot], *, code: str) -> None:
         """Shows the bytecode ``jsk py`` would run, without running it."""
         compiled = compile(compile_repl(strip_codeblock(code)), FILENAME, "exec")
-        body = next(c for c in cast("tuple[object, ...]", compiled.co_consts) if isinstance(c, CodeType))
+        body = next(
+            constant for constant in cast("tuple[object, ...]", compiled.co_consts) if isinstance(constant, CodeType)
+        )
         _ = await send_text(ctx, dis.Bytecode(body).dis(), filename="dis.txt")
 
     @feature(Feature.PYTHON)
@@ -449,6 +478,7 @@ class Jishaku(Cog[JishakuBot], name="Jishaku"):
         if value is None:
             _ = await ctx.send(f"Retention is {'on' if self.retain else 'off'}.")
             return
+
         self.retain = value
         if not value:
             self.scope.clear()
@@ -470,11 +500,13 @@ class Jishaku(Cog[JishakuBot], name="Jishaku"):
                     await self._edit(message, tail(prompt + output, "sh"))
 
             result = await run_shell(command, time_limit=timeout, on_output=show)
+
         status = f"[exit {result.returncode}]" if result.returncode is not None else f"[killed after {timeout:g}s]"
         full = f"{prompt}{result.output.rstrip()}\n{status}"
         if fits(full, "sh"):
             await self._edit(message, codeblock(full, "sh"))
             return
+
         await self._edit(message, tail(full, "sh"))
         _ = await ctx.send(files=[File("output.txt", full.encode())])
 
@@ -496,17 +528,19 @@ class Jishaku(Cog[JishakuBot], name="Jishaku"):
         await self._shell(ctx, python_command(f"-m pip {args}"))
 
     async def _extensions(self, ctx: Context[JishakuBot], verb: str, names: tuple[str, ...]) -> None:
-        bot = self.bot
         if not names:
             raise MissingArgument("extensions")
+
+        bot = self.bot
         targets = list(bot.extensions) if names == ("~",) else list(names)
         action = {"load": bot.load_extension, "unload": bot.unload_extension, "reload": bot.reload_extension}[verb]
+
         lines: list[str] = []
         for name in targets:
             try:
                 await action(name)
-            except Exception as e:  # noqa: BLE001 - one broken extension is reported, the rest still run
-                lines.append(f"failed {verb} {name}\n{format_exception(e)}")
+            except Exception as error:  # noqa: BLE001 - one broken extension is reported, the rest still run
+                lines.append(f"failed {verb} {name}\n{format_exception(error)}")
             else:
                 lines.append(f"{verb}ed {name}")
         _ = await send_text(ctx, "\n".join(lines) or "No extensions are loaded.", lang="py", filename="extensions.txt")
@@ -550,18 +584,17 @@ class Jishaku(Cog[JishakuBot], name="Jishaku"):
         started = time.perf_counter()
         message = await ctx.send("Measuring...")
         samples = [time.perf_counter() - started]
+
         for _ in range(_RTT_SAMPLES):
             started = time.perf_counter()
-            await self._edit(message, f"Measuring... {', '.join(_duration(s) for s in samples)}")
+            await self._edit(message, f"Measuring... {', '.join(map(_duration, samples))}")
             samples.append(time.perf_counter() - started)
-        average = _duration(sum(samples) / len(samples))
-        lines = [f"REST round trip: {', '.join(_duration(s) for s in samples)} (average {average})"]
+
+        lines = [f"REST round trip: {', '.join(map(_duration, samples))} (average {_average_duration(samples)})"]
         with contextlib.suppress(LunaError):
-            latencies = [s.latency for s in self.bot.shards.shards() if s.latency is not None]
+            latencies = [shard.latency for shard in self.bot.shards.shards() if shard.latency is not None]
             if latencies:
-                lines.append(
-                    f"Gateway heartbeat: {_duration(sum(latencies) / len(latencies))} across {len(latencies)} shards"
-                )
+                lines.append(f"Gateway heartbeat: {_average_duration(latencies)} across {len(latencies)} shards")
         await self._edit(message, "\n".join(lines))
 
     @feature(Feature.NETWORK)
@@ -571,12 +604,14 @@ class Jishaku(Cog[JishakuBot], name="Jishaku"):
         url = url.strip("<>")
         if urllib.parse.urlsplit(url).scheme not in {"http", "https"}:
             raise BadArgument("url", "only http and https URLs are fetched")
+
         async with self._track(ctx):
             try:
                 status, content_type, body = await asyncio.to_thread(_fetch, url, self.config.max_fetch_bytes)
-            except (OSError, ValueError) as e:
-                raise BadArgument("url", str(e)) from None
-        lang = next((v for k, v in _CONTENT_LANGUAGES.items() if k in content_type), "")
+            except (OSError, ValueError) as error:
+                raise BadArgument("url", str(error)) from None
+
+        lang = next((lang for subtype, lang in _CONTENT_LANGUAGES.items() if subtype in content_type), "")
         header = f"HTTP {status}, `{content_type}`, {len(body):,} bytes\n"
         _ = await send_text(ctx, _decode(body), lang=lang, filename="response.txt", header=header)
 
@@ -589,11 +624,13 @@ class Jishaku(Cog[JishakuBot], name="Jishaku"):
             path = match.group(1)
             first = int(match.group(2))
             last = int(match.group(3) or match.group(2))
+
         file = Path(path.strip("`\"'"))
         try:
             text = _decode(await asyncio.to_thread(_read, file, self.config.max_fetch_bytes))
-        except OSError as e:
-            raise BadArgument("path", f"{e.strerror or e}") from None
+        except OSError as error:
+            raise BadArgument("path", f"{error.strerror or error}") from None
+
         if first is not None and last is not None:
             text = "".join(text.splitlines(keepends=True)[first - 1 : last])
         lang = _LANGUAGES.get(file.suffix.lower(), "")
@@ -606,11 +643,13 @@ class Jishaku(Cog[JishakuBot], name="Jishaku"):
         resolved = self.bot.tree.resolve_prefix(StringView(command))
         if resolved is None:
             raise BadArgument("command", f"no command named {command!r}")
+
         callback = resolved[0].callback
         try:
             lines, start = inspect.getsourcelines(callback)
-        except (OSError, TypeError) as e:
-            raise BadArgument("command", f"source unavailable: {e}") from None
+        except (OSError, TypeError) as error:
+            raise BadArgument("command", f"source unavailable: {error}") from None
+
         where = f"`{inspect.getsourcefile(callback)}:{start}`\n"
         _ = await send_text(ctx, textwrap.dedent("".join(lines)), lang="py", filename="source.py", header=where)
 
@@ -635,18 +674,22 @@ class Jishaku(Cog[JishakuBot], name="Jishaku"):
     async def _target(self, ctx: Context[JishakuBot], view: StringView) -> _Target:
         """Reads an optional leading user mention and channel mention, as ``jsk exec @user #channel cmd``."""
         target = _Target(ctx.author, ctx.member, ctx.guild_id, ctx.channel_id)
+
         word = view.peek_word() or ""
         if (match := _USER_MENTION.fullmatch(word)) is not None:
             _ = view.get_word()
             target.author = await self._user(int(match.group(1)))
             word = view.peek_word() or ""
+
         if (match := _CHANNEL_MENTION.fullmatch(word)) is not None:
             _ = view.get_word()
             target.channel_id = int(match.group(1))
             target.guild_id = await self._channel_guild(target.channel_id)
+
         if target.author.id != ctx.author.id or target.guild_id != ctx.guild_id:
             cached = self.bot.cache.member(target.guild_id, target.author.id) if target.guild_id is not None else None
             target.member = member_from_cache(cached, target.author) if cached is not None else None
+
         return target
 
     def _message(self, ctx: Context[JishakuBot], target: _Target, content: str) -> MessageCreate:
@@ -654,6 +697,7 @@ class Jishaku(Cog[JishakuBot], name="Jishaku"):
         if not isinstance(original, MessageCreate):
             msg = "jsk invocation commands need a message to copy"
             raise CheckFailure(msg)
+
         return msgspec.structs.replace(
             original,
             author=target.author,
@@ -671,8 +715,9 @@ class Jishaku(Cog[JishakuBot], name="Jishaku"):
             if not text.strip():
                 raise MissingArgument("command")
             raise BadArgument("command", f"no command named {text.split(maxsplit=1)[0]!r}")
+
         cmd, invoked = resolved
-        sub: Context[JishakuBot] = Context(
+        invocation: Context[JishakuBot] = Context(
             self.bot,
             cmd,
             kind="prefix",
@@ -684,10 +729,11 @@ class Jishaku(Cog[JishakuBot], name="Jishaku"):
             prefix=ctx.prefix,
             invoked_with=invoked,
         )
+
         if not bypass:
-            await cmd.run_checks(sub)
-        args, kwargs = await cmd.parse_text(sub, view)
-        await cmd.invoke(sub, args, kwargs)
+            await cmd.run_checks(invocation)
+        args, kwargs = await cmd.parse_text(invocation, view)
+        await cmd.invoke(invocation, args, kwargs)
         return cmd
 
     @feature(Feature.INVOCATION)
@@ -731,14 +777,25 @@ class Jishaku(Cog[JishakuBot], name="Jishaku"):
         async with self._track(ctx):
             try:
                 cmd = await self._invoke(ctx, target, command, bypass=False)
-            except CommandError as e:
-                _ = await ctx.send(f"`{type(e).__name__}` after {_duration(time.perf_counter() - started)}: {e}")
+            except CommandError as error:
+                elapsed = _duration(time.perf_counter() - started)
+                _ = await ctx.send(f"`{type(error).__name__}` after {elapsed}: {error}")
                 return
-            except Exception as e:  # noqa: BLE001 - showing the failure is the point of the command
+            except Exception as error:  # noqa: BLE001 - showing the failure is the point of the command
                 header = f"Raised after {_duration(time.perf_counter() - started)}\n"
-                _ = await send_text(ctx, format_exception(e), lang="py", filename="traceback.txt", header=header)
+                _ = await send_text(ctx, format_exception(error), lang="py", filename="traceback.txt", header=header)
                 return
         _ = await ctx.send(f"`{cmd.qualified_name}` finished in {_duration(time.perf_counter() - started)}.")
+
+    async def _member_role_ids(self, guild_id: int, member_id: int, word: str) -> list[int]:
+        cached = self.bot.cache.member(guild_id, member_id)
+        if cached is not None:
+            return cached.roles
+
+        try:
+            return (await self.bot.rest.get_member(guild_id, member_id)).roles
+        except HTTPException:
+            raise BadArgument("targets", f"{word} is not in this server") from None
 
     @feature(Feature.GUILD)
     @jsk.command("permtrace")
@@ -750,40 +807,40 @@ class Jishaku(Cog[JishakuBot], name="Jishaku"):
         cached_channel = cache.channel(channel.id)
         if guild_id is None or guild is None or cached_channel is None:
             raise NoPrivateMessage
-        roles = {r.id: r for r in cache.guild_roles(guild_id)}
+
+        roles = {role.id: role for role in cache.guild_roles(guild_id)}
         member_id: int | None = None
         role_ids: list[int] = []
+
         for word in targets or (f"<@{ctx.author.id}>",):
-            role_match = _ROLE_MENTION.fullmatch(word)
-            if role_match is None and not word.startswith("<@"):
-                plain = _SNOWFLAKE.fullmatch(word)
-                named = next((r.id for r in roles.values() if r.name.lower() == word.lower()), None)
-                role_id = int(plain.group()) if plain is not None and int(plain.group()) in roles else named
-            else:
-                role_id = int(role_match.group(1)) if role_match is not None else None
+            role_id = _find_role_id(word, roles)
             if role_id is not None:
                 role_ids.append(role_id)
                 continue
+
             user_match = _USER_MENTION.fullmatch(word) or _SNOWFLAKE.fullmatch(word)
             if user_match is None:
                 raise BadArgument("targets", f"{word!r} is not a member or role")
             member_id = int(user_match.group(1) if user_match.re is _USER_MENTION else user_match.group())
-            cached = cache.member(guild_id, member_id)
-            try:
-                member_roles = (
-                    cached.roles if cached is not None else (await self.bot.rest.get_member(guild_id, member_id)).roles
-                )
-            except HTTPException:
-                raise BadArgument("targets", f"{word} is not in this server") from None
-            role_ids.extend(member_roles)
+            role_ids.extend(await self._member_role_ids(guild_id, member_id, word))
+
         everyone = roles.get(guild_id)
         verdicts = trace(
             guild_id=guild_id,
             owner_id=guild.owner_id,
             everyone=everyone.permissions if everyone is not None else 0,
-            roles=[TraceRole(r.id, r.name, r.permissions) for i in dict.fromkeys(role_ids) if (r := roles.get(i))],
-            overwrites=[TraceOverwrite(o.id, o.kind, o.allow, o.deny) for o in cached_channel.overwrites],
+            roles=[
+                TraceRole(role.id, role.name, role.permissions)
+                for role_id in dict.fromkeys(role_ids)
+                if (role := roles.get(role_id))
+            ],
+            overwrites=[
+                TraceOverwrite(overwrite.id, overwrite.kind, overwrite.allow, overwrite.deny)
+                for overwrite in cached_channel.overwrites
+            ],
             member_id=member_id,
         )
-        lines = [f"{'+' if v.allowed else '-'} {v.permission.name}: {v.reason}" for v in verdicts]
+        lines = [
+            f"{'+' if verdict.allowed else '-'} {verdict.permission.name}: {verdict.reason}" for verdict in verdicts
+        ]
         _ = await send_text(ctx, "\n".join(lines), lang="diff", filename="permtrace.txt")

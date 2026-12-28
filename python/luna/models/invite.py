@@ -51,7 +51,7 @@ class VanityInvite(Model, kw_only=True):
 
 
 class InviteCreatePayload(Payload, kw_only=True):
-    """Body of Create Channel Invite. To restrict the invite to many users, pass a CSV file to
+    """To restrict the invite to many users, pass a CSV file to
     :meth:`~luna.rest.HTTPClient.create_channel_invite` instead of ``target_user_ids``."""
 
     max_age: int | UnsetType = UNSET

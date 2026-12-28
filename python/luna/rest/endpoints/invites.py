@@ -52,8 +52,7 @@ class InviteEndpoints(Transport):
         target_users: Sequence[int] = (),
         reason: str | None = None,
     ) -> Invite:
-        """Creates an invite. ``target_users`` uploads the allowed users as a CSV file, which
-        Discord processes asynchronously; see :meth:`get_invite_target_users_job`."""
+        """Discord processes ``target_users`` asynchronously; see :meth:`get_invite_target_users_job`."""
         route = Route.of("POST", "/channels/{channel_id}/invites", channel_id=channel_id)
         body = payload or InviteCreatePayload()
         files = {"target_users_file": _users_csv(target_users)} if target_users else {}

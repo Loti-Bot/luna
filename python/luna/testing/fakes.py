@@ -1,9 +1,4 @@
-"""Low-level fakes: a loopback HTTP server that stands in for Discord, and a minimal ``BotLike``.
-
-:class:`FakeDiscord` is a real HTTP server on ``127.0.0.1``, so requests go through Luna's whole
-REST stack (the Rust client, rate limiting, encoding) instead of a mocked method. Point a client at
-it with :attr:`FakeDiscord.rest_config` or :attr:`FakeDiscord.base_url`.
-"""
+"""Low-level fakes: a loopback HTTP server that stands in for Discord, and a minimal ``BotLike``."""
 
 from __future__ import annotations
 
@@ -35,12 +30,21 @@ def not_found(method: str, path: str) -> Reply:
     return 404, {}, body.encode()
 
 
+async def _read_headers(reader: asyncio.StreamReader) -> dict[str, str]:
+    headers: dict[str, str] = {}
+    while (line := await reader.readline()) not in {b"\r\n", b""}:
+        name, value = line.decode().split(":", 1)
+        headers[name.strip().lower()] = value.strip()
+    return headers
+
+
 @dataclass
 class FakeDiscord:
     """A loopback HTTP server that answers every request with :meth:`respond`.
 
     By default :meth:`respond` calls ``handler(method, path)``; subclasses override it to see the
     body too. Every request is kept in :attr:`requests` and :attr:`bodies`, in arrival order.
+    It is a real server, so requests go through Luna's whole REST stack instead of a mocked method.
     """
 
     handler: Callable[[str, str], Reply] = not_found
@@ -67,24 +71,20 @@ class FakeDiscord:
 
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         # One task per keep-alive connection; it serves requests until the client hangs up.
-        while True:
-            line = await reader.readline()
-            if not line:
-                break
-            method, path, _ = line.decode().split(" ", 2)
-            headers: dict[str, str] = {}
-            while (h := await reader.readline()) not in {b"\r\n", b""}:
-                k, v = h.decode().split(":", 1)
-                headers[k.strip().lower()] = v.strip()
+        while request_line := await reader.readline():
+            method, path, _ = request_line.decode().split(" ", 2)
+            headers = await _read_headers(reader)
             length = int(headers.get("content-length", "0"))
             body = await reader.readexactly(length) if length else b""
             self.bodies.append(body)
             self.requests.append((method, path, headers))
-            status, extra, reply = self.respond(method, path, headers, body)
+
+            status, extra_headers, reply = self.respond(method, path, headers, body)
             head = f"HTTP/1.1 {status} X\r\nContent-Length: {len(reply)}\r\nContent-Type: application/json\r\n"
-            head += "".join(f"{k}: {v}\r\n" for k, v in extra.items())
+            head += "".join(f"{name}: {value}\r\n" for name, value in extra_headers.items())
             writer.write(head.encode() + b"\r\n" + reply)
             await writer.drain()
+
         writer.close()
 
     def owns(self, task: asyncio.Task[object]) -> bool:

@@ -1,5 +1,3 @@
-"""Hot reload of extensions while the bot stays connected."""
-
 from __future__ import annotations
 
 import importlib
@@ -26,20 +24,19 @@ if TYPE_CHECKING:
 __all__ = ("DevMode", "enable_dev_mode")
 
 _log = logging.getLogger("luna.dev")
-_TRUTHY = frozenset({"1", "true", "yes", "on"})
+
 _encoder = msgspec.json.Encoder(order="sorted")
 
 
 class DevMode:
     """Polls the source files of loaded extensions and reloads the ones that changed.
 
-    Edits are debounced: an extension reloads once its files have been still for ``debounce``
-    seconds, so an editor that saves in several writes causes one reload. A reload that fails
-    (syntax error, import error, ``setup`` raising) is logged and the previous version is put
-    back, so the bot keeps answering with the last working code.
+    An extension reloads once its files have been still for ``debounce`` seconds, so an editor
+    that saves in several writes causes one reload. When a reload fails, the previous version is
+    put back.
 
     With ``guild_id`` set, application commands are synced to that guild only, after each
-    reload that changed them. Guild commands update instantly; global ones are never touched.
+    reload that changed them. Global commands are never touched.
     """
 
     bot: Bot
@@ -65,6 +62,7 @@ class DevMode:
     ) -> None:
         if debounce < 0:
             raise ValueError("debounce cannot be negative")
+
         self.bot = bot
         self.guild_id = guild_id
         self.interval = interval
@@ -97,19 +95,22 @@ class DevMode:
         for gone in self._seen.keys() - extensions.keys():
             del self._seen[gone]
             _ = self._pending.pop(gone, None)
+
         now = self._clock()
         due: list[str] = []
         for name, module in extensions.items():
-            sig = signature(source_paths(module))
+            current = signature(source_paths(module))
             previous = self._seen.get(name)
+            self._seen[name] = current
             # The first sighting is the baseline: an extension loaded in setup_hook is current.
-            self._seen[name] = sig
-            if previous is not None and sig != previous:
+            if previous is not None and current != previous:
                 self._pending[name] = now
+
             changed_at = self._pending.get(name)
             if changed_at is not None and now - changed_at >= self.debounce:
                 del self._pending[name]
                 due.append(name)
+
         reloaded = [name for name in due if await self.reload(name)]
         if self.guild_id is not None and (reloaded or self._synced is None):
             await self._sync_guild(self.guild_id)
@@ -119,15 +120,17 @@ class DevMode:
         """Reloads ``name``, restoring the loaded version if the new one fails. True on success."""
         old = self.bot.extensions.get(name)
         if old is None:
-            msg = f"extension {name!r} is not loaded"
-            raise LunaError(msg)
-        paths = source_paths(old)
-        drop_bytecode(paths)
+            raise LunaError(f"extension {name!r} is not loaded")
+
+        drop_bytecode(source_paths(old))
         # Submodules of a package extension stay in sys.modules otherwise, and would keep old code.
-        children = {key: mod for key, mod in sys.modules.items() if key.startswith(f"{name}.")}
-        for key in children:
-            del sys.modules[key]
+        children = {
+            module_name: module for module_name, module in sys.modules.items() if module_name.startswith(f"{name}.")
+        }
+        for module_name in children:
+            del sys.modules[module_name]
         importlib.invalidate_caches()
+
         started = time.perf_counter()
         try:
             await self.bot.reload_extension(name)
@@ -136,25 +139,27 @@ class DevMode:
             _log.exception("reloading %s failed; keeping the previous version", name)
             await self._restore(name, old, children)
             return False
+
         self.reloads += 1
         _log.info("reloaded %s in %.0f ms", name, (time.perf_counter() - started) * 1000)
         return True
 
     async def _restore(self, name: str, old: ModuleType, children: dict[str, ModuleType]) -> None:
-        # Bot.reload_extension unloads first, so whatever the failed setup registered is
-        # removed here before the old module's setup runs again.
-        prefix = f"{name}."
+        def belongs_to_extension(module_name: str) -> bool:
+            return module_name == name or module_name.startswith(f"{name}.")
+
+        # The failed setup may have added cogs, which would clash when the old setup runs again.
         for cog_name, cog in self.bot.cogs.items():
-            module = type(cog).__module__
-            if module == name or module.startswith(prefix):
+            if belongs_to_extension(type(cog).__module__):
                 _ = await self.bot.remove_cog(cog_name)
-        for key in [key for key in sys.modules if key == name or key.startswith(prefix)]:
-            del sys.modules[key]
+
+        for module_name in list(filter(belongs_to_extension, sys.modules)):
+            del sys.modules[module_name]
         sys.modules.update(children)
         sys.modules[name] = old
+
         try:
-            # import_module returns the module now in sys.modules, so this reruns the old setup
-            # on the old code without importing anything from disk.
+            # import_module finds the old module in sys.modules, so nothing is read from disk.
             await self.bot.load_extension(name)
         except Exception:  # noqa: BLE001 - logged; the watcher keeps going for the next edit
             _log.exception("could not restore %s; it stays unloaded until loaded again", name)
@@ -165,9 +170,10 @@ class DevMode:
 
     async def _sync_guild(self, guild_id: int) -> None:
         payloads = self._dev_payloads(guild_id)
-        encoded = _encoder.encode(sorted(payloads, key=lambda c: (c.type, c.name)))
+        encoded = _encoder.encode(sorted(payloads, key=lambda command: (command.type, command.name)))
         if encoded == self._synced:
             return
+
         try:
             app_id = self.bot.application_id
             route = Route.of(
@@ -182,6 +188,7 @@ class DevMode:
         except LunaError:
             _log.exception("could not sync commands to dev guild %d", guild_id)
             return
+
         self._synced = encoded
 
 
@@ -193,21 +200,22 @@ def enable_dev_mode(
     interval: float = 0.5,
     debounce: float = 0.3,
 ) -> DevMode | None:
-    """Turns on hot reload for ``bot`` when ``LUNA_DEV`` is set, and returns the watcher.
+    """Turns on hot reload for ``bot`` when ``LUNA_DEV`` is set; returns None when it stays off.
 
     ``enabled`` overrides the environment variable. ``guild_id`` (or ``LUNA_DEV_GUILD``) syncs
-    application commands to that guild instead of globally, and turns off the global sync at
-    startup so a development run cannot overwrite production commands. Returns None when dev
-    mode stays off, which is the default.
+    application commands to that guild, and turns off the global sync at startup so a
+    development run cannot overwrite production commands.
     """
     if enabled is None:
-        enabled = os.environ.get("LUNA_DEV", "").strip().lower() in _TRUTHY
+        enabled = os.environ.get("LUNA_DEV", "").strip().lower() in {"1", "true", "yes", "on"}
     if not enabled:
         return None
+
     if guild_id is None and (raw := os.environ.get("LUNA_DEV_GUILD", "").strip()):
         guild_id = int(raw)
     if guild_id is not None:
         bot.sync_on_start = False
+
     dev = DevMode(bot, guild_id=guild_id, interval=interval, debounce=debounce)
     dev.start()
     _log.warning(

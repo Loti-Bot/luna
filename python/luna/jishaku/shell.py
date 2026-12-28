@@ -24,8 +24,8 @@ class ShellResult:
 def shell_argv(command: str) -> list[str]:
     """PowerShell on Windows, ``$SHELL`` (or ``/bin/sh``) elsewhere."""
     if sys.platform == "win32":
-        exe = shutil.which("pwsh") or shutil.which("powershell") or "powershell"
-        return [exe, "-NoProfile", "-NonInteractive", "-Command", command]
+        executable = shutil.which("pwsh") or shutil.which("powershell") or "powershell"
+        return [executable, "-NoProfile", "-NonInteractive", "-Command", command]
     return [os.environ.get("SHELL") or "/bin/sh", "-c", command]
 
 
@@ -53,20 +53,21 @@ async def run_shell(
     chunks: list[str] = []
 
     async def pump() -> None:
-        while data := await stdout.read(_CHUNK):
-            chunks.append(data.decode(errors="replace"))
+        while chunk := await stdout.read(_CHUNK):
+            chunks.append(chunk.decode(errors="replace"))
             if on_output is not None:
                 await on_output("".join(chunks))
 
     try:
         async with asyncio.timeout(time_limit):
             await pump()
-            code = await process.wait()
+            returncode = await process.wait()
     except TimeoutError:
-        code = None
+        returncode = None
     finally:
         if process.returncode is None:
             with contextlib.suppress(ProcessLookupError):
                 process.kill()
             _ = await asyncio.shield(process.wait())
-    return ShellResult("".join(chunks), code)
+
+    return ShellResult("".join(chunks), returncode)

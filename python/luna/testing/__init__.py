@@ -1,11 +1,4 @@
-"""Unit-test bots without a Discord connection.
-
-:class:`BotHarness` runs your real :class:`~luna.Bot` against a fake Discord, injects messages and
-interactions, and returns :class:`Outcome` records of what the bot sent. :class:`Factory` builds
-the models those events are made of. With pytest, the ``luna`` plugin (installed with Luna)
-provides ``luna_factory``, ``luna_make_bot`` and ``luna_harness`` fixtures; nothing here
-depends on it. See ``docs/testing.md``.
-"""
+"""Unit-test bots without a Discord connection. See ``docs/testing.md``."""
 
 from __future__ import annotations
 

@@ -101,10 +101,10 @@ def test_keys_replace_find_and_cancel() -> None:
         assert await scheduler.get(first.id) is None
         assert kept.id == replaced.id
         assert kept.data.text == "b"
-        assert [j.data.text for j in await remind.pending(prefix="7:")] == ["b", "d"]
+        assert [pending.data.text for pending in await remind.pending(prefix="7:")] == ["b", "d"]
         assert await remind.cancel("7:2")
         assert not await remind.cancel("7:2")
-        assert [j.key for j in await remind.pending()] == ["7:1", "8:1"]
+        assert [pending.key for pending in await remind.pending()] == ["7:1", "8:1"]
         await scheduler.stop()
 
     asyncio.run(main())
@@ -115,12 +115,12 @@ def test_failed_runs_are_retried_then_reported() -> None:
         scheduler = Scheduler()
         attempts: list[int] = []
         failures: list[tuple[str, str]] = []
-        scheduler.on_error(lambda j, e: failures.append((j.name, str(e))))
+        scheduler.on_error(lambda failed, error: failures.append((failed.name, str(error))))
 
         @scheduler.job(retries=2, backoff=FAST)
-        async def flaky(n: int, job: Job[int]) -> None:
+        async def flaky(succeeds_at: int, job: Job[int]) -> None:
             attempts.append(job.attempt)
-            if job.attempt < n:
+            if job.attempt < succeeds_at:
                 raise RuntimeError("not yet")
 
         @scheduler.job(retries=1, backoff=FAST)
@@ -155,8 +155,8 @@ def test_repeating_jobs_skip_missed_slots() -> None:
         await asyncio.sleep(0.05)
         assert len(runs) == 1, "ten missed slots run once, not ten times"
         assert (await scheduler.get(scheduled.id)) is not None
-        nxt = (await store.find("tick"))[0].run_at
-        assert datetime.now(UTC).timestamp() < nxt <= datetime.now(UTC).timestamp() + 1
+        next_run_at = (await store.find("tick"))[0].run_at
+        assert datetime.now(UTC).timestamp() < next_run_at <= datetime.now(UTC).timestamp() + 1
         assert await scheduled.cancel()
         await scheduler.stop()
 
@@ -169,8 +169,8 @@ def test_max_lateness_drops_stale_runs() -> None:
         ran: list[int] = []
 
         @scheduler.job(max_lateness=timedelta(minutes=1))
-        async def giveaway(n: int) -> None:
-            ran.append(n)
+        async def giveaway(number: int) -> None:
+            ran.append(number)
 
         scheduler.start()
         _ = await giveaway.schedule(1, at=datetime.now(UTC) - timedelta(hours=1))
@@ -189,8 +189,8 @@ def test_jobs_of_an_unregistered_type_wait_for_it() -> None:
         ran = asyncio.Event()
 
         @scheduler.job(name="ping")
-        async def first(n: int) -> None:
-            del n
+        async def first(number: int) -> None:
+            del number
 
         scheduler.start()
         scheduler.unregister(first)
@@ -199,8 +199,8 @@ def test_jobs_of_an_unregistered_type_wait_for_it() -> None:
         assert len(await scheduler.find("ping")) == 1
 
         @scheduler.job(name="ping")
-        async def second(n: int) -> None:
-            del n
+        async def second(number: int) -> None:
+            del number
             ran.set()
 
         _ = await asyncio.wait_for(ran.wait(), 1)
@@ -238,8 +238,10 @@ async def _schedule_and_stop(store: JobStore, shards: tuple[list[int], int], gui
         del reminder
 
     scheduler.start()
-    for g in guilds:
-        _ = await remind.schedule(Reminder(g, "later"), after=timedelta(hours=1), guild_id=g, key=str(g))
+    for guild_id in guilds:
+        _ = await remind.schedule(
+            Reminder(guild_id, "later"), after=timedelta(hours=1), guild_id=guild_id, key=str(guild_id)
+        )
     _ = await remind.schedule(Reminder(0, "dm"), after=timedelta(hours=1), key="dm")
     await scheduler.stop()
 
@@ -252,7 +254,7 @@ async def _pending_keys(store: JobStore, shards: tuple[list[int], int]) -> list[
         del reminder
 
     scheduler.start()
-    keys = sorted((j.key for j in await remind.pending()), key=str)
+    keys = sorted((pending.key for pending in await remind.pending()), key=str)
     await scheduler.stop()
     return keys
 
@@ -262,7 +264,7 @@ def test_file_store_survives_restarts_and_resharding(tmp_path: Path) -> None:
 
     async def main() -> None:
         await _schedule_and_stop(FileStore(tmp_path), ([0, 1, 2, 3], 4), guilds)
-        assert sorted(p.name for p in (tmp_path / "4").iterdir()) == ["0.json", "1.json", "2.json", "3.json"]
+        assert sorted(path.name for path in (tmp_path / "4").iterdir()) == ["0.json", "1.json", "2.json", "3.json"]
         assert await _pending_keys(FileStore(tmp_path), ([0, 1, 2, 3], 4)) == [
             "0",
             "12582912",

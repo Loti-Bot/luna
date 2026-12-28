@@ -1,4 +1,4 @@
-//! Which part of a filter CQL can evaluate, and splitting `IN` lists the server would refuse.
+//! The part of a filter CQL can evaluate, and splitting `IN` lists the server would refuse.
 
 use std::fmt::Write as _;
 
@@ -10,7 +10,6 @@ use crate::query::{CmpOp, Filter};
 use crate::schema::Model;
 use crate::value::Value;
 
-/// The part of a filter CQL can evaluate.
 #[derive(Debug, Default)]
 pub(super) struct Plan {
     pub(super) clause: String,
@@ -29,64 +28,68 @@ fn conjuncts(filter: &Filter) -> Vec<&Filter> {
     }
 }
 
+fn equality_position(parts: &[&Filter], column: usize) -> Option<usize> {
+    parts.iter().position(|part| matches!(part, Filter::Compare { field, op: CmpOp::Eq, .. } if *field == column))
+}
+
+fn in_position(parts: &[&Filter], column: usize) -> Option<usize> {
+    parts.iter().position(
+        |part| matches!(part, Filter::In { field, negated: false, values } if *field == column && !values.is_empty()),
+    )
+}
+
+/// Positions of the parts that restrict the partition key; `None` unless they cover all of it.
+fn partition_positions(model: &Model, parts: &[&Filter]) -> Option<Vec<usize>> {
+    model
+        .partition
+        .iter()
+        .map(|&column| equality_position(parts, column).or_else(|| in_position(parts, column)))
+        .collect()
+}
+
+/// Position of an equality on an indexed column. Not for a field's default: rows written before
+/// `push()` added the column hold null there, read as the default, and are missing from the index.
+fn indexed_position(model: &Model, parts: &[&Filter]) -> Option<usize> {
+    let is_in_index = |position: &usize| match parts[*position] {
+        Filter::Compare { field, value, .. } => !may_be_unset(model, *field, value),
+        _ => true,
+    };
+
+    model.indexes.iter().find_map(|index| equality_position(parts, index[0]).filter(is_in_index))
+}
+
 pub(super) fn plan(model: &Model, filter: &Filter) -> Plan {
     let parts = conjuncts(filter);
-    let eq = |field: usize| {
-        parts.iter().position(|p| matches!(p, Filter::Compare { field: f, op: CmpOp::Eq, .. } if *f == field))
-    };
-    let mut used = Vec::new();
-    let mut single = true;
-    for &col in &model.partition {
-        if let Some(i) = eq(col) {
-            used.push(i);
-        } else if let Some(i) = parts.iter().position(
-            |p| matches!(p, Filter::In { field, negated: false, values } if *field == col && !values.is_empty()),
-        ) {
-            used.push(i);
-            single = false;
-        } else {
-            used.clear();
-            break;
-        }
-    }
-    if used.is_empty() {
-        // No partition restriction: fall back to one equality on a secondary index. Not for a
-        // field's default, though: rows written before push() added the column hold null there,
-        // read as the default, and are missing from the index.
-        let unset_default = |i: usize| match parts[i] {
-            Filter::Compare { field, value, .. } => may_be_unset(model, *field, value),
-            _ => false,
-        };
-        if let Some(i) = model.indexes.iter().find_map(|idx| eq(idx[0]).filter(|&i| !unset_default(i))) {
-            used.push(i);
-        }
-        single = false;
+
+    let mut single_partition = false;
+    let positions: Vec<usize> = if let Some(mut positions) = partition_positions(model, &parts) {
+        single_partition = positions.iter().all(|&position| matches!(parts[position], Filter::Compare { .. }));
+
+        let clustering_columns = &model.primary_key()[model.partition.len()..];
+        positions.extend(clustering_columns.iter().map_while(|&column| equality_position(&parts, column)));
+        positions
     } else {
-        for &col in &model.primary_key()[model.partition.len()..] {
-            match eq(col) {
-                Some(i) => used.push(i),
-                None => break,
-            }
-        }
-    }
-    let mut out =
-        Plan { single_partition: single && !used.is_empty(), exact: used.len() == parts.len(), ..Plan::default() };
-    for (n, &i) in used.iter().enumerate() {
-        out.clause.push_str(if n == 0 { " WHERE " } else { " AND " });
-        match parts[i] {
+        indexed_position(model, &parts).into_iter().collect()
+    };
+
+    let mut plan = Plan { single_partition, exact: positions.len() == parts.len(), ..Plan::default() };
+    for (index, &position) in positions.iter().enumerate() {
+        plan.clause.push_str(if index == 0 { " WHERE " } else { " AND " });
+        match parts[position] {
             Filter::Compare { field, value, .. } => {
-                let _ = write!(out.clause, "{} = ?", quote(&model.fields[*field].column));
-                out.values.push(to_cql(value));
+                let _ = write!(plan.clause, "{} = ?", quote(&model.fields[*field].column));
+                plan.values.push(to_cql(value));
             }
             Filter::In { field, values, .. } => {
-                let marks = vec!["?"; values.len()].join(", ");
-                let _ = write!(out.clause, "{} IN ({marks})", quote(&model.fields[*field].column));
-                out.values.extend(values.iter().map(to_cql));
+                let markers = vec!["?"; values.len()].join(", ");
+                let _ = write!(plan.clause, "{} IN ({markers})", quote(&model.fields[*field].column));
+                plan.values.extend(values.iter().map(to_cql));
             }
             _ => unreachable!("only equalities and IN are planned"),
         }
     }
-    out
+
+    plan
 }
 
 /// Scylla's default `max_partition_key_restrictions_per_query`: a query naming more partitions
@@ -94,13 +97,22 @@ pub(super) fn plan(model: &Model, filter: &Filter) -> Plan {
 const MAX_PARTITION_KEYS: usize = 100;
 
 fn distinct(values: &[Value]) -> Vec<Value> {
-    let mut out: Vec<Value> = Vec::with_capacity(values.len());
-    for v in values {
-        if !out.contains(v) {
-            out.push(v.clone());
+    let mut unique: Vec<Value> = Vec::with_capacity(values.len());
+    for value in values {
+        if !unique.contains(value) {
+            unique.push(value.clone());
         }
     }
-    out
+
+    unique
+}
+
+/// The conjunction of `parts` with the one at `position` swapped for `replacement`.
+fn with_part(parts: &[&Filter], position: usize, replacement: Filter) -> Filter {
+    let mut replaced: Vec<Filter> = parts.iter().copied().cloned().collect();
+    replaced[position] = replacement;
+
+    Filter::and(replaced)
 }
 
 /// Splits the largest top-level `IN` on a partition key column, when the plan would send more
@@ -108,54 +120,53 @@ fn distinct(values: &[Value]) -> Vec<Value> {
 /// The chunks hold distinct values, so the row sets are disjoint.
 pub(super) fn split_partition_in(model: &Model, filter: &Filter) -> Option<Vec<Filter>> {
     let parts = conjuncts(filter);
+
     let mut widths = Vec::with_capacity(model.partition.len());
-    for &col in &model.partition {
-        let width = parts.iter().enumerate().find_map(|(i, p)| match p {
-            Filter::Compare { field, op: CmpOp::Eq, .. } if *field == col => Some((i, 1)),
-            Filter::In { field, values, negated: false } if *field == col && !values.is_empty() => {
-                Some((i, values.len()))
+    for &column in &model.partition {
+        let width = parts.iter().enumerate().find_map(|(position, part)| match part {
+            Filter::Compare { field, op: CmpOp::Eq, .. } if *field == column => Some((position, 1)),
+            Filter::In { field, values, negated: false } if *field == column && !values.is_empty() => {
+                Some((position, values.len()))
             }
             _ => None,
         });
         // Without a restriction on every partition column, the plan does not use them.
         widths.push(width?);
     }
-    let product = widths.iter().fold(1_usize, |acc, (_, n)| acc.saturating_mul(*n));
-    if product <= MAX_PARTITION_KEYS {
+
+    let partition_count = widths.iter().fold(1_usize, |product, (_, width)| product.saturating_mul(*width));
+    if partition_count <= MAX_PARTITION_KEYS {
         return None;
     }
-    let &(at, width) = widths.iter().max_by_key(|(_, n)| *n)?;
-    let Filter::In { field, values, .. } = parts[at] else { return None };
-    let chunk = (MAX_PARTITION_KEYS / (product / width).max(1)).max(1);
+
+    let &(position, width) = widths.iter().max_by_key(|(_, width)| *width)?;
+    let Filter::In { field, values, .. } = parts[position] else { return None };
+    let chunk_size = (MAX_PARTITION_KEYS / (partition_count / width).max(1)).max(1);
+
     Some(
         distinct(values)
-            .chunks(chunk)
-            .map(|c| {
-                let mut each: Vec<Filter> = parts.iter().map(|p| (*p).clone()).collect();
-                each[at] = Filter::In { field: *field, values: c.to_vec(), negated: false };
-                Filter::and(each)
+            .chunks(chunk_size)
+            .map(|chunk| {
+                let chunk_filter = Filter::In { field: *field, values: chunk.to_vec(), negated: false };
+                with_part(&parts, position, chunk_filter)
             })
             .collect(),
     )
 }
 
-/// Rewrites a top-level `field IN (a, b)` on an indexed field into one filter per value.
+/// Rewrites a top-level `field IN (a, b)` on an indexed field into one filter per distinct value.
 pub(super) fn split_indexed_in(model: &Model, filter: &Filter) -> Option<Vec<Filter>> {
     let parts = conjuncts(filter);
-    let (at, field, values) = parts.iter().enumerate().find_map(|(i, p)| match p {
-        Filter::In { field, values, negated: false } if model.indexes.iter().any(|idx| idx[0] == *field) => {
-            Some((i, *field, values))
-        }
+    let is_indexed = |field: usize| model.indexes.iter().any(|index| index[0] == field);
+    let (position, field, values) = parts.iter().enumerate().find_map(|(position, part)| match part {
+        Filter::In { field, values, negated: false } if is_indexed(*field) => Some((position, *field, values)),
         _ => None,
     })?;
+
     Some(
         distinct(values)
             .into_iter()
-            .map(|v| {
-                let mut each: Vec<Filter> = parts.iter().map(|p| (*p).clone()).collect();
-                each[at] = Filter::Compare { field, op: CmpOp::Eq, value: v };
-                Filter::and(each)
-            })
+            .map(|value| with_part(&parts, position, Filter::Compare { field, op: CmpOp::Eq, value }))
             .collect(),
     )
 }
@@ -165,6 +176,10 @@ mod tests {
     use super::*;
     use crate::schema::Schema;
     use serde_json::json;
+
+    fn plan_for(model: &Model, filter: &serde_json::Value) -> Plan {
+        plan(model, &Filter::parse(model, Some(filter)).unwrap())
+    }
 
     fn schema() -> Schema {
         Schema::from_json(
@@ -180,62 +195,69 @@ mod tests {
 
     #[test]
     fn plans_partition_and_clustering_prefix() {
-        let s = schema();
-        let m = s.model("Warn").unwrap();
-        let f = Filter::parse(m, Some(&json!({"guild_id": 1, "user_id": 2, "reason": {"contains": "x"}}))).unwrap();
-        let p = plan(m, &f);
-        assert_eq!(p.clause, r#" WHERE "guild_id" = ? AND "user_id" = ?"#);
-        assert!(p.single_partition && !p.exact);
+        let schema = schema();
+        let model = schema.model("Warn").unwrap();
+
+        let plan = plan_for(model, &json!({"guild_id": 1, "user_id": 2, "reason": {"contains": "x"}}));
+        assert_eq!(plan.clause, r#" WHERE "guild_id" = ? AND "user_id" = ?"#);
+        assert!(plan.single_partition && !plan.exact);
     }
 
     #[test]
     fn falls_back_to_an_index_then_a_scan() {
-        let s = schema();
-        let m = s.model("Warn").unwrap();
-        let p = plan(m, &Filter::parse(m, Some(&json!({"moderator": 5}))).unwrap());
-        assert_eq!(p.clause, r#" WHERE "moderator" = ?"#);
-        assert!(!p.single_partition && p.exact);
-        let p = plan(m, &Filter::parse(m, Some(&json!({"user_id": 2}))).unwrap());
-        assert!(p.clause.is_empty() && !p.exact);
-        let p = plan(m, &Filter::parse(m, Some(&json!({"guild_id": {"in": [1, 2]}}))).unwrap());
-        assert_eq!(p.clause, r#" WHERE "guild_id" IN (?, ?)"#);
-        assert!(!p.single_partition);
+        let schema = schema();
+        let model = schema.model("Warn").unwrap();
+
+        let indexed = plan_for(model, &json!({"moderator": 5}));
+        assert_eq!(indexed.clause, r#" WHERE "moderator" = ?"#);
+        assert!(!indexed.single_partition && indexed.exact);
+
+        let scan = plan_for(model, &json!({"user_id": 2}));
+        assert!(scan.clause.is_empty() && !scan.exact);
+
+        let partitions = plan_for(model, &json!({"guild_id": {"in": [1, 2]}}));
+        assert_eq!(partitions.clause, r#" WHERE "guild_id" IN (?, ?)"#);
+        assert!(!partitions.single_partition);
     }
 
     #[test]
     fn splits_partition_key_lists_over_the_server_limit() {
-        let s = schema();
-        let m = s.model("Warn").unwrap();
-        let few = Filter::parse(m, Some(&json!({"guild_id": {"in": (0..100).collect::<Vec<_>>()}}))).unwrap();
-        assert!(split_partition_in(m, &few).is_none());
+        let schema = schema();
+        let model = schema.model("Warn").unwrap();
+
+        let few = Filter::parse(model, Some(&json!({"guild_id": {"in": (0..100).collect::<Vec<_>>()}}))).unwrap();
+        assert!(split_partition_in(model, &few).is_none());
+
         let ids: Vec<i64> = (0..250).chain(0..10).collect();
-        let many = Filter::parse(m, Some(&json!({"guild_id": {"in": ids}, "reason": "x"}))).unwrap();
-        let split = split_partition_in(m, &many).unwrap();
+        let many = Filter::parse(model, Some(&json!({"guild_id": {"in": ids}, "reason": "x"}))).unwrap();
+        let split = split_partition_in(model, &many).unwrap();
         let sizes: Vec<usize> = split
             .iter()
-            .map(|f| match conjuncts(f)[0] {
+            .map(|filter| match conjuncts(filter)[0] {
                 Filter::In { values, .. } => values.len(),
                 other => panic!("{other:?}"),
             })
             .collect();
         assert_eq!(sizes, [100, 100, 50], "duplicates dropped, other conditions kept");
-        assert!(split.iter().all(|f| conjuncts(f).len() == 2));
-        let unplanned = Filter::parse(m, Some(&json!({"user_id": {"in": (0..500).collect::<Vec<_>>()}}))).unwrap();
-        assert!(split_partition_in(m, &unplanned).is_none(), "only lists the plan would send");
+        assert!(split.iter().all(|filter| conjuncts(filter).len() == 2));
+
+        let unplanned = Filter::parse(model, Some(&json!({"user_id": {"in": (0..500).collect::<Vec<_>>()}}))).unwrap();
+        assert!(split_partition_in(model, &unplanned).is_none(), "only lists the plan would send");
     }
 
     #[test]
     fn a_default_is_not_looked_up_in_the_index() {
-        let s = Schema::from_json(
+        let schema = Schema::from_json(
             br#"{"models":[{"name":"P","table":"p","primary_key":["id"],"indexes":[["level"]],"fields":[
                 {"name":"id","column":"id","kind":"int"},
                 {"name":"level","column":"level","kind":"int","default":1}]}]}"#,
         )
         .unwrap();
-        let m = s.model("P").unwrap();
-        let p = plan(m, &Filter::parse(m, Some(&json!({"level": 5}))).unwrap());
-        assert_eq!(p.clause, r#" WHERE "level" = ?"#);
-        let p = plan(m, &Filter::parse(m, Some(&json!({"level": 1}))).unwrap());
-        assert!(p.clause.is_empty() && !p.exact, "rows from before push() hold null, not 1");
+        let model = schema.model("P").unwrap();
+
+        assert_eq!(plan_for(model, &json!({"level": 5})).clause, r#" WHERE "level" = ?"#);
+
+        let default = plan_for(model, &json!({"level": 1}));
+        assert!(default.clause.is_empty() && !default.exact, "rows from before push() hold null, not 1");
     }
 }

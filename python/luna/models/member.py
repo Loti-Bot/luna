@@ -1,6 +1,5 @@
 # pyright: reportImportCycles=false
-# Model methods return and build higher-level resources (User.send returns a Message);
-# those imports are type-only or deferred into the method, so nothing cycles at runtime.
+# Model methods return higher-level resources; those imports are type-only or deferred, so nothing cycles at runtime.
 from __future__ import annotations
 
 from collections.abc import Sequence
@@ -104,6 +103,7 @@ class Member(Model, kw_only=True):
 
         if self.user is None:
             raise ValueError("this member payload has no user")
+
         channel = await self.user.create_dm()
         payload = compose(content, embed=embed, embeds=embeds, components=components, allowed_mentions=allowed_mentions)
         return await client().send_message(channel.id, payload, files)
@@ -124,7 +124,7 @@ class Member(Model, kw_only=True):
         disconnects the member from voice and ``roles`` replaces every role."""
         payload = MemberEditPayload(
             nick=nick,
-            roles=UNSET if isinstance(roles, UnsetType) else [snowflake_id(r) for r in roles],
+            roles=UNSET if isinstance(roles, UnsetType) else [snowflake_id(role) for role in roles],
             mute=mute,
             deaf=deaf,
             channel_id=channel if channel is None or isinstance(channel, UnsetType) else snowflake_id(channel),
@@ -168,7 +168,7 @@ class Member(Model, kw_only=True):
 
 
 class MemberAddPayload(Payload, kw_only=True):
-    """Body of Add Guild Member. ``access_token`` needs the ``guilds.join`` scope for the bot's app."""
+    """``access_token`` needs the ``guilds.join`` scope for the bot's app."""
 
     access_token: str
     nick: str | UnsetType = UNSET
@@ -178,11 +178,7 @@ class MemberAddPayload(Payload, kw_only=True):
 
 
 class MemberEditPayload(Payload, kw_only=True):
-    """Body of Modify Guild Member.
-
-    ``channel_id=None`` disconnects the member from voice; ``communication_disabled_until=None``
-    lifts a timeout.
-    """
+    """``channel_id=None`` disconnects from voice; ``communication_disabled_until=None`` lifts a timeout."""
 
     nick: str | UnsetType | None = UNSET
     roles: list[int] | UnsetType | None = UNSET
@@ -194,7 +190,7 @@ class MemberEditPayload(Payload, kw_only=True):
 
 
 class CurrentMemberEditPayload(Payload, kw_only=True):
-    """Body of Modify Current Member. Images are data URIs."""
+    """Images are data URIs."""
 
     nick: str | UnsetType | None = UNSET
     banner: str | UnsetType | None = UNSET

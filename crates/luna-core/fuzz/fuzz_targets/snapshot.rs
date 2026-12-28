@@ -10,20 +10,23 @@ fuzz_target!(|data: &[u8]| {
     let [mode, rest @ ..] = data else { return };
     let max = if mode & 2 == 0 { u64::MAX } else { 1 << 20 };
     let key = SnapshotKey::new(&[7; 32]).unwrap();
+
     if mode & 1 == 0 {
         let _ = decode(rest, max, Some(&key));
-        if let Ok(snap) = decode(rest, max, None) {
-            Cache::new(CachePolicy::default()).restore(snap.cache);
+        if let Ok(snapshot) = decode(rest, max, None) {
+            Cache::new(CachePolicy::default()).restore(snapshot.cache);
         }
         return;
     }
+
     let mut bytes = b"LUNASNAP".to_vec();
     bytes.extend_from_slice(&1u16.to_le_bytes());
     bytes.extend_from_slice(&0u16.to_le_bytes());
     bytes.extend_from_slice(&(rest.len() as u64).to_le_bytes());
     bytes.extend_from_slice(&crc32fast::hash(rest).to_le_bytes());
     bytes.extend_from_slice(rest);
-    if let Ok(snap) = decode(&bytes, max, None) {
-        Cache::new(CachePolicy::default()).restore(snap.cache);
+
+    if let Ok(snapshot) = decode(&bytes, max, None) {
+        Cache::new(CachePolicy::default()).restore(snapshot.cache);
     }
 });

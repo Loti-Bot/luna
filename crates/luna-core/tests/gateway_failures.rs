@@ -1,7 +1,5 @@
 //! Drives real shards against a scripted local gateway to check the connection state machine
-//! under failure, following Discord's gateway docs: heartbeating and zombie detection,
-//! resuming, invalid sessions, opcode 7, close codes, backoff, identify buckets, the send
-//! limit, and shutdown while reconnecting. Time is paused, so minutes of backoff run instantly.
+//! under failure. Time is paused, so minutes of backoff run instantly.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -68,12 +66,12 @@ impl Peer {
         self.send(&json!({"op": 10, "d": {"heartbeat_interval": INTERVAL_MS}})).await;
     }
 
-    async fn dispatch(&mut self, s: u64, t: &str, d: Value) {
-        self.send(&json!({"op": 0, "s": s, "t": t, "d": d})).await;
+    async fn dispatch(&mut self, sequence: u64, name: &str, data: Value) {
+        self.send(&json!({"op": 0, "s": sequence, "t": name, "d": data})).await;
     }
 
-    async fn ready(&mut self, s: u64, resume_url: &str) {
-        self.dispatch(s, "READY", json!({"session_id": "sess", "resume_gateway_url": resume_url, "user": {"id": "42", "username": "luna"}, "guilds": []})).await;
+    async fn ready(&mut self, sequence: u64, resume_url: &str) {
+        self.dispatch(sequence, "READY", json!({"session_id": "sess", "resume_gateway_url": resume_url, "user": {"id": "42", "username": "luna"}, "guilds": []})).await;
     }
 
     async fn close(&mut self, code: u16) {
@@ -83,8 +81,8 @@ impl Peer {
     async fn recv(&mut self) -> Inbound {
         loop {
             match self.ws.next().await {
-                Some(Ok(Message::Text(t))) => return Inbound::Json(serde_json::from_str(&t).unwrap()),
-                Some(Ok(Message::Close(frame))) => return Inbound::Closed(frame.map(|f| u16::from(f.code))),
+                Some(Ok(Message::Text(text))) => return Inbound::Json(serde_json::from_str(&text).unwrap()),
+                Some(Ok(Message::Close(frame))) => return Inbound::Closed(frame.map(|frame| u16::from(frame.code))),
                 Some(Ok(_)) => {}
                 None | Some(Err(_)) => return Inbound::Closed(None),
             }
@@ -95,7 +93,7 @@ impl Peer {
     async fn recv_skipping_heartbeats(&mut self, ack: bool) -> Inbound {
         loop {
             match self.recv().await {
-                Inbound::Json(v) if v["op"] == 1 => {
+                Inbound::Json(frame) if frame["op"] == 1 => {
                     if ack {
                         self.send(&json!({"op": 11})).await;
                     }
@@ -107,7 +105,7 @@ impl Peer {
 
     async fn expect_op(&mut self, op: u8) -> Value {
         match self.recv_skipping_heartbeats(true).await {
-            Inbound::Json(v) if v["op"] == op => v,
+            Inbound::Json(frame) if frame["op"] == op => frame,
             other => panic!("expected op {op}, got {other:?}"),
         }
     }
@@ -143,7 +141,7 @@ fn manager(url: &str) -> Arc<ShardManager> {
 /// Drains the manager's stream on a task so dispatches never back up into the shards. The
 /// receiver ends once every shard task has returned.
 fn events(manager: &Arc<ShardManager>) -> mpsc::UnboundedReceiver<ShardEvent> {
-    let (tx, rx) = mpsc::unbounded_channel();
+    let (sender, receiver) = mpsc::unbounded_channel();
     let manager = Arc::clone(manager);
     tokio::spawn(async move {
         loop {
@@ -152,11 +150,12 @@ fn events(manager: &Arc<ShardManager>) -> mpsc::UnboundedReceiver<ShardEvent> {
                 return;
             }
             for event in batch {
-                let _ = tx.send(event);
+                let _ = sender.send(event);
             }
         }
     });
-    rx
+
+    receiver
 }
 
 /// Waits for `status` on `shard` and returns its detail.
@@ -167,9 +166,9 @@ async fn wait_status(
 ) -> Option<String> {
     let found = timeout(PATIENCE, async {
         while let Some(event) = events.recv().await {
-            if let ShardEvent::Status { shard_id, status: s, detail } = event
+            if let ShardEvent::Status { shard_id, status: reported, detail } = event
                 && shard_id == shard
-                && s == status
+                && reported == status
             {
                 return Some(detail);
             }
@@ -193,7 +192,7 @@ fn assert_resumable_close(inbound: &Inbound) {
     match inbound {
         Inbound::Closed(Some(1000 | 1001)) => panic!("closing with 1000/1001 ends the session; got {inbound:?}"),
         Inbound::Closed(_) => {}
-        Inbound::Json(v) => panic!("expected the client to close, got {v}"),
+        Inbound::Json(frame) => panic!("expected the client to close, got {frame}"),
     }
 }
 
@@ -232,13 +231,13 @@ async fn identifies_after_hello_then_heartbeats_on_interval() {
     peer.send(&json!({"op": 11})).await;
     peer.dispatch(2, "TYPING_START", json!({"channel_id": "1", "user_id": "2", "timestamp": 0})).await;
 
-    for n in 1..=3_u32 {
+    for beat_number in 1..=3_u32 {
         let Inbound::Json(beat) = peer.recv().await else { panic!("expected a heartbeat") };
         assert_eq!(beat, json!({"op": 1, "d": 2}));
-        let expected = first + INTERVAL * n;
+        let expected = first + INTERVAL * beat_number;
         assert!(
             hello_at.elapsed().abs_diff(expected) < SLACK,
-            "beat {n} at {:?}, expected {expected:?}",
+            "beat {beat_number} at {:?}, expected {expected:?}",
             hello_at.elapsed()
         );
         peer.send(&json!({"op": 11})).await;
@@ -276,9 +275,9 @@ async fn first_heartbeat_is_jittered_per_connection() {
     for task in tasks {
         offsets.push(task.await.unwrap());
     }
-    assert!(offsets.iter().all(|o| *o <= INTERVAL + SLACK), "{offsets:?}");
+    assert!(offsets.iter().all(|offset| *offset <= INTERVAL + SLACK), "{offsets:?}");
     offsets.sort_unstable();
-    offsets.dedup_by(|a, b| a.abs_diff(*b) < Duration::from_millis(1));
+    offsets.dedup_by(|later, earlier| later.abs_diff(*earlier) < Duration::from_millis(1));
     assert!(offsets.len() > 1, "every shard sent its first heartbeat at the same offset: {offsets:?}");
     manager.shutdown().await;
 }
@@ -457,7 +456,7 @@ async fn outcome_of_close(code: u16) -> Outcome {
                 Outcome::Identify
             }
             detail = wait_status(&mut events, 0, ShardStatus::Fatal) => {
-                assert!(detail.is_some_and(|d| d.starts_with(&code.to_string())));
+                assert!(detail.is_some_and(|detail| detail.starts_with(&code.to_string())));
                 // The shard task must have returned: its event stream ends, so nothing can retry.
                 while let Some(event) = events.recv().await {
                     assert!(!matches!(event, ShardEvent::Status { status: ShardStatus::Reconnecting | ShardStatus::Connecting, .. }), "{event:?}");
@@ -511,14 +510,14 @@ async fn reconnect_backoff_is_bounded_and_jittered() {
         accepted.push(Instant::now());
         drop(stream);
     }
-    let gaps: Vec<Duration> = accepted.windows(2).map(|w| w[1] - w[0]).collect();
+    let gaps: Vec<Duration> = accepted.windows(2).map(|pair| pair[1] - pair[0]).collect();
     // Each failed connect adds a fixed 1 second on top of the backoff.
     let ceiling = Duration::from_secs(61) + SLACK;
-    assert!(gaps.iter().all(|g| *g <= ceiling), "a gap exceeded the backoff cap: {gaps:?}");
-    assert!(gaps.iter().all(|g| *g >= Duration::from_secs(1)), "{gaps:?}");
+    assert!(gaps.iter().all(|gap| *gap <= ceiling), "a gap exceeded the backoff cap: {gaps:?}");
+    assert!(gaps.iter().all(|gap| *gap >= Duration::from_secs(1)), "{gaps:?}");
     let plateau = &gaps[gaps.len() - 6..];
-    assert!(plateau.iter().all(|g| *g >= Duration::from_secs(31)), "backoff never grew: {gaps:?}");
-    assert!(plateau.windows(2).any(|w| w[0].abs_diff(w[1]) > SLACK), "backoff is not jittered: {gaps:?}");
+    assert!(plateau.iter().all(|gap| *gap >= Duration::from_secs(31)), "backoff never grew: {gaps:?}");
+    assert!(plateau.windows(2).any(|pair| pair[0].abs_diff(pair[1]) > SLACK), "backoff is not jittered: {gaps:?}");
     manager.shutdown().await;
 }
 
@@ -535,8 +534,8 @@ async fn flapping_connection_backs_off() {
         let mut peer = timeout(PATIENCE, gateway.accept()).await.expect("shard stopped reconnecting");
         peer.hello().await;
         match peer.recv_skipping_heartbeats(true).await {
-            Inbound::Json(v) if v["op"] == 2 => peer.ready(1, &gateway.url).await,
-            Inbound::Json(v) if v["op"] == 6 => peer.dispatch(2, "RESUMED", json!({})).await,
+            Inbound::Json(frame) if frame["op"] == 2 => peer.ready(1, &gateway.url).await,
+            Inbound::Json(frame) if frame["op"] == 6 => peer.dispatch(2, "RESUMED", json!({})).await,
             other => panic!("expected identify or resume, got {other:?}"),
         }
         peer.close(4000).await;
@@ -555,12 +554,12 @@ async fn identify_buckets_hold_when_hello_is_slow() {
     manager.start(Vec::new()).unwrap();
     let _events = events(&manager);
 
-    let (tx, mut identifies) = mpsc::unbounded_channel::<(u32, Instant)>();
+    let (identify_sender, mut identifies) = mpsc::unbounded_channel::<(u32, Instant)>();
     let server = tokio::spawn(async move {
         let mut connection = 0_u32;
         loop {
             let mut peer = gateway.accept().await;
-            let tx = tx.clone();
+            let identify_sender = identify_sender.clone();
             // The first connections get a slow hello, so a gate taken before connecting would
             // let them identify right next to the next shard in their bucket.
             let delay = if connection < MAX_CONCURRENCY { Duration::from_millis(4500) } else { Duration::ZERO };
@@ -570,7 +569,7 @@ async fn identify_buckets_hold_when_hello_is_slow() {
                 peer.hello().await;
                 let identify = peer.expect_op(2).await;
                 let shard = u32::try_from(identify["d"]["shard"][0].as_u64().unwrap()).unwrap();
-                let _ = tx.send((shard, Instant::now()));
+                let _ = identify_sender.send((shard, Instant::now()));
                 // Force a fresh identify to keep the storm going.
                 peer.close(4009).await;
             });
@@ -596,17 +595,21 @@ async fn identify_buckets_hold_when_hello_is_slow() {
     manager.shutdown().await;
 }
 
-/// Reads frames, acknowledging heartbeats, until `commands` op 3 frames arrived or the
+fn count_commands(frames: &[(Instant, Value)]) -> usize {
+    frames.iter().filter(|(_, frame)| frame["op"] == 3).count()
+}
+
+/// Reads frames, acknowledging heartbeats, until `command_count` op 3 frames arrived or the
 /// client stops sending them for good.
-async fn collect_commands(peer: &mut Peer, commands: usize) -> Vec<(Instant, Value)> {
+async fn collect_commands(peer: &mut Peer, command_count: usize) -> Vec<(Instant, Value)> {
     let mut frames = Vec::new();
     let _ = timeout(PATIENCE, async {
-        while frames.iter().filter(|(_, v): &&(Instant, Value)| v["op"] == 3).count() < commands {
-            let Inbound::Json(v) = peer.recv().await else { return };
-            if v["op"] == 1 {
+        while count_commands(&frames) < command_count {
+            let Inbound::Json(frame) = peer.recv().await else { return };
+            if frame["op"] == 1 {
                 peer.send(&json!({"op": 11})).await;
             }
-            frames.push((Instant::now(), v));
+            frames.push((Instant::now(), frame));
         }
     })
     .await;
@@ -614,9 +617,12 @@ async fn collect_commands(peer: &mut Peer, commands: usize) -> Vec<(Instant, Val
 }
 
 fn assert_within_send_limit(frames: &[(Instant, Value)]) {
-    for (i, (start, _)) in frames.iter().enumerate() {
-        let in_window = frames[i..].iter().take_while(|(t, _)| *t < *start + Duration::from_secs(60)).count();
-        assert!(in_window <= 120, "{in_window} frames within 60s of frame {i}");
+    for (index, (start, _)) in frames.iter().enumerate() {
+        let in_window = frames[index..]
+            .iter()
+            .take_while(|(received_at, _)| *received_at < *start + Duration::from_secs(60))
+            .count();
+        assert!(in_window <= 120, "{in_window} frames within 60s of frame {index}");
     }
 }
 
@@ -635,24 +641,28 @@ async fn send_limit_holds_across_reconnects() {
     }
     // Take part of the burst, then make the shard reconnect with the rest still queued.
     let mut frames_first = Vec::new();
-    while frames_first.iter().filter(|(_, v): &&(Instant, Value)| v["op"] == 3).count() < 40 {
-        let Inbound::Json(v) = first.recv().await else { panic!("client closed early") };
-        frames_first.push((Instant::now(), v));
+    while count_commands(&frames_first) < 40 {
+        let Inbound::Json(frame) = first.recv().await else { panic!("client closed early") };
+        frames_first.push((Instant::now(), frame));
     }
     first.send(&json!({"op": 7, "d": null})).await;
-    while let Inbound::Json(v) = first.recv().await {
-        frames_first.push((Instant::now(), v));
+    while let Inbound::Json(frame) = first.recv().await {
+        frames_first.push((Instant::now(), frame));
     }
 
     let mut second = expect_resume(&resume, 1).await;
     second.dispatch(2, "RESUMED", json!({})).await;
-    let remaining = COMMANDS - frames_first.iter().filter(|(_, v)| v["op"] == 3).count();
+    let remaining = COMMANDS - count_commands(&frames_first);
     let frames_second = collect_commands(&mut second, remaining).await;
 
     assert_within_send_limit(&frames_first);
     assert_within_send_limit(&frames_second);
     let sent = |frames: &[(Instant, Value)]| -> Vec<u64> {
-        frames.iter().filter(|(_, v)| v["op"] == 3).map(|(_, v)| v["d"]["n"].as_u64().unwrap()).collect()
+        frames
+            .iter()
+            .filter(|(_, frame)| frame["op"] == 3)
+            .map(|(_, frame)| frame["d"]["n"].as_u64().unwrap())
+            .collect()
     };
     let mut delivered = sent(&frames_first);
     let resumed = sent(&frames_second);

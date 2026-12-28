@@ -1,9 +1,6 @@
 """Keeps the documentation's examples honest.
 
-Every Python example in docs/*.md is a ``literalinclude`` of a region in docs/snippets/, so the
-code readers see is the code imported and exercised here. Shell and ``text`` blocks are checked
-against the CLI parsers and the jsk command tree, and the metric names on the metrics page
-against the library's source.
+Python examples in docs/*.md are ``literalinclude`` regions of docs/snippets/, the code exercised here.
 """
 
 from __future__ import annotations
@@ -92,9 +89,6 @@ def includes() -> list[tuple[str, Path, dict[str, str]]]:
     ]
 
 
-# Structure: what the pages contain.
-
-
 def test_pages_have_no_untested_code_blocks() -> None:
     for block in blocks():
         assert block.language in {"{literalinclude}", "{toctree}", *CHECKED_LANGUAGES}, (
@@ -130,11 +124,11 @@ def test_every_snippet_region_is_shown_somewhere() -> None:
 
 def help_text(main: object, prog: str, monkeypatch: pytest.MonkeyPatch) -> str:
     monkeypatch.setattr(sys, "argv", [prog, "--help"])
-    out = io.StringIO()
+    output = io.StringIO()
     assert callable(main)
-    with redirect_stdout(out), pytest.raises(SystemExit):
+    with redirect_stdout(output), pytest.raises(SystemExit):
         _ = main()
-    return out.getvalue()
+    return output.getvalue()
 
 
 def test_cli_flags_in_the_docs_exist(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -148,12 +142,14 @@ def test_cli_flags_in_the_docs_exist(monkeypatch: pytest.MonkeyPatch) -> None:
             continue
         for line in block.body.splitlines():
             program = line.split(" ", 1)[0]
-            if program in helps:
-                options = line.split(" -- ", 1)[0]
-                flags: list[str] = re.findall(r"(?<!\S)--[a-z][\w-]*", options)
-                for flag in flags:
-                    assert flag in helps[program], f"{block.page}: {program} has no {flag}"
-                    checked += 1
+            if program not in helps:
+                continue
+            options = line.split(" -- ", 1)[0]
+            flags: list[str] = re.findall(r"(?<!\S)--[a-z][\w-]*", options)
+            for flag in flags:
+                assert flag in helps[program], f"{block.page}: {program} has no {flag}"
+                checked += 1
+
     # Prose mentions flags as inline code; each must belong to one of the two commands.
     prose: list[str] = re.findall(r"`(--[a-z][\w-]*)", (DOCS / "clustering.md").read_text(encoding="utf-8"))
     for flag in prose:
@@ -191,26 +187,23 @@ def test_metric_names_on_the_metrics_page_are_emitted() -> None:
         assert f'"{name}"' in source, f"metrics.md lists {name}, which the library never emits"
 
 
-# Behaviour: the snippets do what the pages say.
-
-
-def context(cmd: Command, content: str) -> tuple[Context[FakeBot], StringView]:
+def context(command: Command, content: str) -> tuple[Context[FakeBot], StringView]:
     tree = CommandTree()
-    tree.add(cmd)
+    tree.add(command)
     view = StringView(content)
     resolved = tree.resolve_prefix(view)
     assert resolved is not None
     found, invoked = resolved
-    msg = message(content, mentions=[User(id=600000000000000001, username="target")])
+    sent = message(content, mentions=[User(id=600000000000000001, username="target")])
     ctx: Context[FakeBot] = Context(
         FakeBot(),
         found,
         kind="prefix",
         author=AUTHOR,
         member=None,
-        guild_id=msg.guild_id,
-        channel_id=msg.channel_id,
-        message=msg,
+        guild_id=sent.guild_id,
+        channel_id=sent.channel_id,
+        message=sent,
         prefix="!",
         invoked_with=invoked,
     )
@@ -218,7 +211,7 @@ def context(cmd: Command, content: str) -> tuple[Context[FakeBot], StringView]:
 
 
 def by_name(cog: Cog[Bot]) -> dict[str, Command]:
-    return {c.name: c for c in cog.bound_commands()}
+    return {command.name: command for command in cog.bound_commands()}
 
 
 def test_command_kinds_and_parameters() -> None:
@@ -226,19 +219,23 @@ def test_command_kinds_and_parameters() -> None:
     assert (basics["hello"].prefix, basics["hello"].slash) == (True, False)
     assert (basics["echo"].prefix, basics["echo"].slash) == (False, True)
     assert (basics["ping"].prefix, basics["ping"].slash) == (True, True)
-    slash = {p.name for p in build_payloads(list(basics.values()))[None]}
+    slash = {payload.name for payload in build_payloads(list(basics.values()))[None]}
     assert slash == {"echo", "ping"}
 
     moderation = by_name(commands.Moderation())
     [ban] = build_payloads([moderation["ban"]])[None]
     assert not isinstance(ban.options, msgspec.UnsetType)
-    assert [(o.name, o.required) for o in ban.options] == [("user", True), ("days", False), ("reason", False)]
-    assert [c.value for c in moderation["theme"].parameters[0].choices] == ["red", "green"]
+    assert [(option.name, option.required) for option in ban.options] == [
+        ("user", True),
+        ("days", False),
+        ("reason", False),
+    ]
+    assert [choice.value for choice in moderation["theme"].parameters[0].choices] == ["red", "green"]
 
     async def parse() -> None:
         ctx, view = context(moderation["ban"], "ban <@600000000000000001> 3 posting spam")
         args, kwargs = await moderation["ban"].parse_text(ctx, view)
-        assert [getattr(a, "id", a) for a in args] == [600000000000000001, 3]
+        assert [getattr(argument, "id", argument) for argument in args] == [600000000000000001, 3]
         assert kwargs == {"reason": "posting spam"}
 
     asyncio.run(parse())
@@ -274,7 +271,7 @@ def test_autocomplete_suggests_matching_items() -> None:
 
     async def main() -> None:
         ctx, _ = context(buy, "buy")
-        assert [c.value for c in await buy.complete(ctx, "item", "AP")] == ["apple", "apricot"]
+        assert [choice.value for choice in await buy.complete(ctx, "item", "AP")] == ["apple", "apricot"]
 
     asyncio.run(main())
 
@@ -318,7 +315,7 @@ def test_cogs_and_extensions(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_views_render_and_register() -> None:
     rows = views.Tickets().rows(ticket=42)
-    ids = [[getattr(c, "custom_id", None) for c in row.components] for row in rows]
+    ids = [[getattr(component, "custom_id", None) for component in row.components] for row in rows]
     assert ids == [["Tickets.open", "tickets:close:42"], ["tickets:topic:42"]]
 
     card = views.ticket_card(7)
@@ -483,21 +480,25 @@ def test_database_examples_run_on_memory() -> None:
                 _ = await db.members.create(member_type(guild_id=1, user_id=user, name=name, xp=xp))
 
             mixed, plain, some, mods, a_names, nicked = await database_queries.reading(db, 1, [2, 3])
-            assert [m.user_id for m in mixed] == [1]
-            assert [m.user_id for m in plain] == [1]
-            assert [m.user_id for m in some] == [2, 3]
-            assert [m.user_id for m in mods] == [2]
-            assert [m.user_id for m in a_names] == [1]
+            assert [member.user_id for member in mixed] == [1]
+            assert [member.user_id for member in plain] == [1]
+            assert [member.user_id for member in some] == [2, 3]
+            assert [member.user_id for member in mods] == [2]
+            assert [member.user_id for member in a_names] == [1]
             assert nicked == []
 
             guilds, member, top_five = await database_queries.including(db, 1, 1)
-            assert [m.user_id for m in guilds[0].members] == [1, 2, 3]
+            assert [member.user_id for member in guilds[0].members] == [1, 2, 3]
             assert member is not None
             assert member.guild is not None
-            assert [m.user_id for m in top_five[0].members] == [1, 2]
+            assert [member.user_id for member in top_five[0].members] == [1, 2]
 
             await database_queries.transfer(db, 1, 1, 2)
-            assert [(m.user_id, m.xp) for m in await db.members.where(guild_id=1)] == [(1, 140), (2, 30), (3, 3)]
+            assert [(member.user_id, member.xp) for member in await db.members.where(guild_id=1)] == [
+                (1, 140),
+                (2, 30),
+                (3, 3),
+            ]
 
             await database_queries.writing(db, 1, 9)
             assert await db.members.get((1, 9)) is None, "the writing example deletes what it created"
@@ -575,10 +576,10 @@ def test_error_example_logs_route_and_discord_code(caplog: pytest.LogCaptureFixt
         return _GreeterBot("token", prefix="!", rest=rest)
 
     async def main() -> None:
-        async with BotHarness(make) as h:
+        async with BotHarness(make) as harness:
             denied = b'{"code": 50013, "message": "Missing Permissions"}'
-            h.discord.stub("POST", f"/channels/{h.factory.channel_id}/messages", denied, status=403)
-            _ = await h.send("!hi")
+            harness.discord.stub("POST", f"/channels/{harness.factory.channel_id}/messages", denied, status=403)
+            _ = await harness.send("!hi")
 
     with caplog.at_level(logging.WARNING, logger=observability.__name__):
         asyncio.run(main())

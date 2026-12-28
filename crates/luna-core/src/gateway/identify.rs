@@ -1,9 +1,5 @@
-//! Identify coordination.
-//!
-//! Discord allows `max_concurrency` identifies per 5 seconds, bucketed by
-//! `shard_id % max_concurrency`, and 1000 session starts per day across all shards.
-//! Running out of session starts terminates every session and resets the bot token, so the
-//! gate refuses to identify once only `reserve` starts are left.
+//! Identify coordination: Discord allows one identify per 5 seconds in each
+//! `shard_id % max_concurrency` bucket, and a daily number of session starts across all shards.
 
 use std::fmt::Debug;
 use std::future::Future;
@@ -41,7 +37,7 @@ pub struct SessionStartLimit {
 }
 
 #[derive(Debug)]
-struct Daily {
+struct DailyStarts {
     remaining: u32,
     reset_at: Instant,
 }
@@ -50,7 +46,7 @@ struct Daily {
 #[derive(Debug)]
 pub struct LocalIdentifyGate {
     buckets: Box<[AsyncMutex<Option<Instant>>]>,
-    daily: Mutex<Daily>,
+    daily: Mutex<DailyStarts>,
     reserve: u32,
     total: u32,
 }
@@ -58,30 +54,35 @@ pub struct LocalIdentifyGate {
 impl LocalIdentifyGate {
     #[must_use]
     pub fn new(limit: SessionStartLimit, reserve: u32) -> Self {
-        let n = limit.max_concurrency.max(1) as usize;
+        let bucket_count = limit.max_concurrency.max(1) as usize;
+
         Self {
-            buckets: (0..n).map(|_| AsyncMutex::new(None)).collect(),
-            daily: Mutex::new(Daily { remaining: limit.remaining, reset_at: Instant::now() + limit.reset_after }),
+            buckets: (0..bucket_count).map(|_| AsyncMutex::new(None)).collect(),
+            daily: Mutex::new(DailyStarts { remaining: limit.remaining, reset_at: Instant::now() + limit.reset_after }),
             reserve,
             total: limit.total,
         }
     }
 
+    /// Stops at the reserve because running out of session starts terminates every session and
+    /// resets the bot token.
     fn take_daily(&self) -> Result<(), GateError> {
-        let mut d = self.daily.lock();
+        let mut daily = self.daily.lock();
         let now = Instant::now();
-        if now >= d.reset_at {
-            d.remaining = self.total;
-            d.reset_at = now + Duration::from_hours(24);
+        if now >= daily.reset_at {
+            daily.remaining = self.total;
+            daily.reset_at = now + Duration::from_hours(24);
         }
-        if d.remaining <= self.reserve {
+
+        if daily.remaining <= self.reserve {
             return Err(GateError::DailyLimit {
-                remaining: d.remaining,
+                remaining: daily.remaining,
                 reserve: self.reserve,
-                reset_in: d.reset_at - now,
+                reset_in: daily.reset_at - now,
             });
         }
-        d.remaining -= 1;
+
+        daily.remaining -= 1;
         Ok(())
     }
 }
@@ -90,12 +91,13 @@ impl IdentifyGate for LocalIdentifyGate {
     fn acquire(&self, shard_id: u32) -> GateFuture<'_> {
         Box::pin(async move {
             let bucket = &self.buckets[shard_id as usize % self.buckets.len()];
-            let mut last = bucket.lock().await;
-            if let Some(prev) = *last {
-                tokio::time::sleep_until(prev + IDENTIFY_INTERVAL).await;
+            let mut last_identify = bucket.lock().await;
+            if let Some(identified_at) = *last_identify {
+                tokio::time::sleep_until(identified_at + IDENTIFY_INTERVAL).await;
             }
+
             self.take_daily()?;
-            *last = Some(Instant::now());
+            *last_identify = Some(Instant::now());
             Ok(())
         })
     }

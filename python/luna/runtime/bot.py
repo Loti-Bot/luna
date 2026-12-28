@@ -25,6 +25,7 @@ from luna._native import (
     RestClient,
     SessionState,
     ShardManager,
+    SnapshotInfo,
     decode_snapshot,
     encode_snapshot,
     load_snapshot,
@@ -102,7 +103,6 @@ type PrefixResolver = Callable[[Bot, MessageCreate], Awaitable[Sequence[str]]]
 type Handler[E] = Callable[[E], Awaitable[None]]
 
 _AUTOCOMPLETE_RESULT = 8
-_STATS_INTERVAL = 15.0
 
 
 class _AutocompleteChoice(msgspec.Struct):
@@ -132,11 +132,11 @@ def _env_ints(name: str) -> list[int] | None:
     raw = os.environ.get(name)
     if not raw:
         return None
-    return [int(v) for v in raw.split(",") if v.strip()]
+    return [int(part) for part in raw.split(",") if part.strip()]
 
 
 def _may_be_command(message: MessageCreate, prefixes: tuple[str, ...]) -> bool:
-    """The checks :meth:`Bot.process_message` starts with, cheap enough to run before spawning a task."""
+    """Repeats the first checks of :meth:`Bot.process_message`, to avoid spawning a task for plain chat."""
     return not message.author.bot and message.webhook_id is None and message.content.startswith(prefixes)
 
 
@@ -234,6 +234,7 @@ class Bot:
         workers = max(1, int(os.environ.get("LUNA_CLUSTER_COUNT", "1")))
         host_workers = max(1, int(os.environ.get("LUNA_HOST_CLUSTER_COUNT", str(workers))))
         global_total = int(os.environ.get("LUNA_GLOBAL_PER_SECOND", "0")) or rest.global_per_second
+
         self.token = token
         self.intents = intents if intents is not None else Intents.default()
         self._prefix = prefix
@@ -241,6 +242,7 @@ class Bot:
         # Without explicit owners, prepare() reads them from the application.
         self.owner_ids = frozenset(owner_ids or ())
         self._owners_from_application = owner_ids is None
+
         self._cache_policy = cache or CachePolicy()
         self._cache = Cache(self._cache_policy.to_native())
         self._rest = HTTPClient(
@@ -255,6 +257,7 @@ class Bot:
                 timeout=rest.timeout,
             )
         )
+
         if metrics is None:
             self._metrics = NullSink()
         elif isinstance(metrics, Sequence):
@@ -263,6 +266,7 @@ class Bot:
             self._metrics = metrics
         # Handlers and commands skip timing and label building when nothing would receive them.
         self._metered = not isinstance(self._metrics, NullSink)
+
         self._prefix_key = None
         self._prefix_sorted = ()
         self._watchdog_config = watchdog if watchdog is not None else WatchdogConfig()
@@ -274,6 +278,7 @@ class Bot:
         self._allowed_mentions = allowed_mentions or AllowedMentions.users_only()
         # Model methods (message.reply(), member.ban(), ...) call through this client.
         _ = bind(self._rest, self._allowed_mentions)
+
         self.tree = CommandTree(case_insensitive=case_insensitive)
         self._listeners = {}
         self._decoders = {}
@@ -292,6 +297,7 @@ class Bot:
         self._voice = None
         self._extensions = {}
         self._jishaku_option = jishaku
+
         self._redis_url = redis_url
         self._redis_prefix = redis_prefix
         self._redis = None
@@ -299,11 +305,13 @@ class Bot:
         self._budget = (
             RestBudget(self._cluster, self._rest.native, global_total) if rest.shared_budget and workers > 1 else None
         )
+
         self._manager = None
         self._application_id = None
         self._shard_count = 0
         self._shard_ids = []
         self._max_concurrency = 1
+
         self._slots = asyncio.Semaphore(max_concurrent_handlers)
         self._tasks = set()
         self._notices = set()
@@ -345,15 +353,13 @@ class Bot:
     @property
     def application_id(self) -> int:
         if self._application_id is None:
-            msg = "application_id is known after prepare()"
-            raise LunaError(msg)
+            raise LunaError("application_id is known after prepare()")
         return self._application_id
 
     @property
     def shards(self) -> ShardManager:
         if self._manager is None:
-            msg = "shards exist after connect()"
-            raise LunaError(msg)
+            raise LunaError("shards exist after connect()")
         return self._manager
 
     @property
@@ -404,7 +410,7 @@ class Bot:
 
     def remove_listener(self, listener: AnyListener) -> None:
         handlers = self._listeners.get(listener.event_name, [])
-        self._listeners[listener.event_name] = [h for h in handlers if h is not listener]
+        self._listeners[listener.event_name] = [handler for handler in handlers if handler is not listener]
         self._update_event_filter()
 
     def _wanted_events(self) -> list[str]:
@@ -417,25 +423,29 @@ class Bot:
     def _update_event_filter(self) -> None:
         if self._manager is None:
             return
+
         self._manager.set_event_names(self._wanted_events())
+
         if self._listeners.get(MessageCreate.__event_name__) or type(self).process_message is not Bot.process_message:
             # Listeners and a custom process_message see every message, so none can be dropped.
             self._manager.clear_message_filter()
-        else:
-            self._manager.set_message_filter(self._static_prefixes(), mention=self.mention_prefix)
+            return
+
+        self._manager.set_message_filter(self._static_prefixes(), mention=self.mention_prefix)
 
     def _static_prefixes(self) -> list[str] | None:
         """The prefixes Rust can match without asking Python, or None when they are resolved
         per message: by a resolver function or an overridden :meth:`get_prefixes`."""
         if type(self).get_prefixes is not Bot.get_prefixes:
             return None
+
         match self._prefix:
             case None:
                 return []
-            case str() as p:
-                return [p]
-            case Sequence() as many:
-                return list(many)
+            case str() as prefix:
+                return [prefix]
+            case Sequence() as prefixes:
+                return list(prefixes)
             case _:
                 return None
 
@@ -498,12 +508,13 @@ class Bot:
     async def add_cog(self, cog: Cog[Self]) -> None:
         name = cog.qualified_name
         if name in self._cogs:
-            msg = f"a cog named {name!r} is already loaded"
-            raise LunaError(msg)
+            raise LunaError(f"a cog named {name!r} is already loaded")
+
         await cog.cog_load()
         commands = cog.bound_commands()
         listeners: list[AnyListener] = list(cog.bound_listeners())
         added: list[Command] = []
+
         try:
             for cmd in commands:
                 self.tree.add(cmd)
@@ -513,14 +524,18 @@ class Bot:
                 self.tree.remove(cmd)
             await cog.cog_unload()
             raise
+
         for listener in listeners:
             self.add_listener(listener)
+
         loops = cog.bound_loops()
         jobs = cog.bound_jobs()
         for job_type in jobs:
             self._scheduler.register(job_type)
+
         self._cogs[name] = cog
         self._cog_parts[name] = (commands, listeners, loops, jobs)
+
         if self._live:
             for task in loops:
                 self._start_loop(task)
@@ -529,6 +544,7 @@ class Bot:
         cog = self._cogs.pop(name, None)
         if cog is None:
             return None
+
         commands, listeners, loops, jobs = self._cog_parts.pop(name)
         for task in loops:
             await task.stop()
@@ -538,19 +554,20 @@ class Bot:
             self.tree.remove(cmd)
         for listener in listeners:
             self.remove_listener(listener)
+
         await cog.cog_unload()
         return cog
 
     async def load_extension(self, name: str) -> None:
         """Imports ``name`` and awaits its ``setup(bot)`` coroutine."""
         if name in self._extensions:
-            msg = f"extension {name!r} is already loaded"
-            raise LunaError(msg)
+            raise LunaError(f"extension {name!r} is already loaded")
+
         module = importlib.import_module(name)
         setup = cast("Callable[[Bot], Awaitable[None]] | None", module.__dict__.get("setup"))
         if setup is None:
-            msg = f"extension {name!r} has no setup(bot) function"
-            raise LunaError(msg)
+            raise LunaError(f"extension {name!r} has no setup(bot) function")
+
         await setup(self)
         self._extensions[name] = module
 
@@ -558,12 +575,15 @@ class Bot:
         module = self._extensions.pop(name, None)
         if module is None:
             return
+
         for cog_name, cog in list(self._cogs.items()):
             if type(cog).__module__ == module.__name__:
                 _ = await self.remove_cog(cog_name)
+
         teardown = cast("Callable[[Bot], Awaitable[None]] | None", module.__dict__.get("teardown"))
         if teardown is not None:
             await teardown(self)
+
         _ = sys.modules.pop(name, None)
 
     @property
@@ -622,7 +642,8 @@ class Bot:
     async def _run_global_checks(self, ctx: Context[Self]) -> None:
         for predicate in self._checks:
             outcome = predicate(ctx)
-            if not (await outcome if not isinstance(outcome, bool) else outcome):
+            passed = outcome if isinstance(outcome, bool) else await outcome
+            if not passed:
                 raise CheckFailure("a global check failed")
 
     async def setup_hook(self) -> None:
@@ -633,6 +654,7 @@ class Bot:
         if isinstance(error, CommandInvokeError):
             _log.error("command %s raised", ctx.command.qualified_name, exc_info=error.original)
             return
+
         with contextlib.suppress(LunaError):
             _ = await ctx.send(str(error), ephemeral=True)
 
@@ -641,16 +663,18 @@ class Bot:
         match self._prefix:
             case None:
                 pass
-            case str() as p:
-                prefixes.append(p)
-            case Sequence() as many:
-                prefixes.extend(many)
+            case str() as prefix:
+                prefixes.append(prefix)
+            case Sequence() as static_prefixes:
+                prefixes.extend(static_prefixes)
             case resolver:
                 prefixes.extend(await resolver(self, message))
+
         if self.mention_prefix and self._application_id is not None:
             me = self._cache.current_user()
             if me is not None:
                 prefixes.extend((f"<@{me.id}> ", f"<@!{me.id}> "))
+
         return prefixes
 
     async def prepare(self) -> None:
@@ -659,22 +683,26 @@ class Bot:
         self._application_id = app.id
         if self._owners_from_application:
             self.owner_ids = app.owner_ids
+
         gateway = await self._rest.get_gateway_bot()
         limit = gateway.session_start_limit
         self._max_concurrency = limit.max_concurrency
         self._session_start = (limit.total, limit.remaining, limit.reset_after / 1000)
         self._shard_count = int(os.environ.get("LUNA_SHARD_COUNT", "0")) or self.shard_config.count or gateway.shards
-        ids = _env_ints("LUNA_SHARD_IDS") or self.shard_config.ids
-        self._shard_ids = sorted(set(ids)) if ids is not None else list(range(self._shard_count))
+        own_ids = _env_ints("LUNA_SHARD_IDS") or self.shard_config.ids
+        self._shard_ids = sorted(set(own_ids)) if own_ids is not None else list(range(self._shard_count))
+
         if self._redis_url is not None:
             self._redis = await NativeRedis.connect(self._redis_url, self._redis_prefix)
             if isinstance(self._scheduler.store, RedisStore):
                 self._scheduler.store.attach(self._redis)
+
         await self._metrics.start()
         await self._cluster.start()
         # Without a mesh node there is nobody to share with; the even split stays.
         if self._budget is not None and self._cluster.address is not None:
             self._budget.start()
+
         match self._jishaku_option:
             case False:
                 pass
@@ -682,39 +710,53 @@ class Bot:
                 await self.enable_jishaku()
             case config:
                 await self.enable_jishaku(config)
+
         await self.setup_hook()
 
     async def restore_snapshot(self) -> list[SessionState]:
         """Loads the configured snapshot into the cache. Returns sessions still worth resuming."""
-        cfg = self.snapshot_config
-        if cfg is None:
+        config = self.snapshot_config
+        if config is None:
             return []
+
         try:
-            if cfg.redis_key is not None and self._redis is not None:
-                raw = await self._redis.get_bytes(cfg.redis_key)
-                if raw is None:
-                    return []
-                info = decode_snapshot(
-                    raw, self._cache, max_bytes=cfg.max_bytes, max_session_age=cfg.max_session_age, key=cfg.key
-                )
-            elif cfg.path is not None and cfg.path.exists():
-                info = await load_snapshot(
-                    cfg.path, self._cache, max_bytes=cfg.max_bytes, max_session_age=cfg.max_session_age, key=cfg.key
-                )
-            else:
-                return []
-        except SnapshotError as e:
-            _log.warning("ignoring unreadable snapshot: %s", e)
+            snapshot = await self._read_snapshot(config)
+        except SnapshotError as error:
+            _log.warning("ignoring unreadable snapshot: %s", error)
             return []
-        if info.shard_count != self._shard_count:
-            # A guild's shard depends on the shard count, so after a reshard most of the snapshot
-            # belongs to other processes. Guilds never expire and Discord sends no delete for them,
-            # so they would stay. Every shard identifies again and resends its own guilds instead.
+        if snapshot is None:
+            return []
+
+        if snapshot.shard_count != self._shard_count:
+            # After a reshard most of these guilds belong to other processes, and nothing would ever
+            # evict them: guilds never expire and Discord sends no delete. Fresh identifies resend ours.
             self._cache.clear_all()
-            _log.info("dropped a snapshot taken with %d shards; now running %d", info.shard_count, self._shard_count)
+            _log.info(
+                "dropped a snapshot taken with %d shards; now running %d", snapshot.shard_count, self._shard_count
+            )
             return []
-        _log.info("restored cache snapshot taken %.1fs ago", info.age)
-        return [s for s in info.sessions if s.shard_id in self._shard_ids]
+
+        _log.info("restored cache snapshot taken %.1fs ago", snapshot.age)
+        return [session for session in snapshot.sessions if session.shard_id in self._shard_ids]
+
+    async def _read_snapshot(self, config: SnapshotConfig) -> SnapshotInfo | None:
+        if config.redis_key is not None and self._redis is not None:
+            raw = await self._redis.get_bytes(config.redis_key)
+            if raw is None:
+                return None
+            return decode_snapshot(
+                raw, self._cache, max_bytes=config.max_bytes, max_session_age=config.max_session_age, key=config.key
+            )
+
+        if config.path is None or not config.path.exists():
+            return None
+        return await load_snapshot(
+            config.path,
+            self._cache,
+            max_bytes=config.max_bytes,
+            max_session_age=config.max_session_age,
+            key=config.key,
+        )
 
     @property
     def snapshot_key(self) -> bytes | None:
@@ -722,15 +764,23 @@ class Bot:
         return self.snapshot_config.key if self.snapshot_config is not None else None
 
     async def write_snapshot(self, sessions: Sequence[SessionState] = ()) -> None:
-        cfg = self.snapshot_config
-        if cfg is None:
+        config = self.snapshot_config
+        if config is None:
             return
-        if cfg.redis_key is not None and self._redis is not None:
-            data = encode_snapshot(self._cache, sessions, self._shard_count, key=cfg.key)
-            await self._redis.put_bytes(cfg.redis_key, data)
-        if cfg.path is not None:
-            cfg.path.parent.mkdir(parents=True, exist_ok=True)
-            _ = await save_snapshot(cfg.path, self._cache, sessions, self._shard_count, key=cfg.key)
+
+        if config.redis_key is not None and self._redis is not None:
+            snapshot = encode_snapshot(self._cache, sessions, self._shard_count, key=config.key)
+            await self._redis.put_bytes(config.redis_key, snapshot)
+
+        if config.path is not None:
+            config.path.parent.mkdir(parents=True, exist_ok=True)
+            _ = await save_snapshot(config.path, self._cache, sessions, self._shard_count, key=config.key)
+
+    async def _saved_sessions(self) -> list[SessionState]:
+        restored = await self.restore_snapshot()
+        if self._redis is None:
+            return restored
+        return await self._redis.take_sessions(self._shard_ids, self._shard_count) or restored
 
     async def connect(self, sessions: Sequence[SessionState] | None = None, *, dispatch: bool = True) -> None:
         """Starts the shards and the dispatch loop.
@@ -740,16 +790,12 @@ class Bot:
         the cache but deliver no events until :meth:`set_dispatch` turns delivery on.
         """
         if self._manager is not None:
-            msg = "already connected"
-            raise LunaError(msg)
+            raise LunaError("already connected")
         if sessions is None:
-            sessions = await self.restore_snapshot()
-            if self._redis is not None:
-                taken = await self._redis.take_sessions(self._shard_ids, self._shard_count)
-                if taken:
-                    sessions = taken
+            sessions = await self._saved_sessions()
+
         total, remaining, reset_after = self._session_start
-        cfg = self.shard_config
+        config = self.shard_config
         self._manager = ShardManager(
             self.token,
             int(self.intents),
@@ -760,13 +806,13 @@ class Bot:
             session_start_total=total,
             session_start_remaining=remaining,
             session_start_reset_after=reset_after,
-            identify_reserve=cfg.identify_reserve,
-            large_threshold=cfg.large_threshold,
+            identify_reserve=config.identify_reserve,
+            large_threshold=config.large_threshold,
             presence=self.presence.to_json() if self.presence is not None else None,
-            compress=cfg.compress,
-            compression=cfg.compression,
-            max_message_size=cfg.max_message_size,
-            event_buffer=cfg.event_buffer,
+            compress=config.compress,
+            compression=config.compression,
+            max_message_size=config.max_message_size,
+            event_buffer=config.event_buffer,
             cache=self._cache,
             redis=self._redis,
         )
@@ -774,6 +820,7 @@ class Bot:
         self._update_event_filter()
         self._manager.set_dispatch(dispatch)
         self._manager.start(list(sessions))
+
         self._start_watchdog()
         self._background.extend(
             (
@@ -786,6 +833,7 @@ class Bot:
             self._background.append(asyncio.create_task(self._sync_on_start(), name="luna-command-sync"))
         if self.snapshot_config is not None and self.snapshot_config.interval:
             self._background.append(asyncio.create_task(self._snapshot_loop(), name="luna-snapshot"))
+
         self._dispatcher = asyncio.create_task(self._dispatch_loop(), name="luna-dispatch")
         _log.info("connecting shards %s of %d", _ranges(self._shard_ids), self._shard_count)
         self._set_live(dispatch)
@@ -799,8 +847,7 @@ class Bot:
         Override to add commands. The returned text is shown to the operator; raise to report a failure.
         """
         del args
-        msg = f"unknown command {name!r}"
-        raise LunaError(msg)
+        raise LunaError(f"unknown command {name!r}")
 
     def set_dispatch(self, enabled: bool) -> None:
         """Turns event delivery on or off. Loops and scheduled jobs run only while it is on."""
@@ -845,15 +892,16 @@ class Bot:
         if live == self._live:
             return
         self._live = live
-        if live:
-            self._scheduler.start()
-        else:
+
+        if not live:
             self._scheduler.pause()
-        for task in self._all_loops():
-            if live:
-                self._start_loop(task)
-            else:
+            for task in self._all_loops():
                 task.cancel()
+            return
+
+        self._scheduler.start()
+        for task in self._all_loops():
+            self._start_loop(task)
 
     def _start_loop(self, task: Loop) -> None:
         if task.shard is not None and task.shard not in self._shard_ids:
@@ -890,9 +938,10 @@ class Bot:
 
         async def main() -> None:
             loop = asyncio.get_running_loop()
-            for sig in (signal.SIGINT, signal.SIGTERM):
+            for stop_signal in (signal.SIGINT, signal.SIGTERM):
                 with contextlib.suppress(NotImplementedError, RuntimeError):
-                    loop.add_signal_handler(sig, lambda: asyncio.ensure_future(self.close()))
+                    loop.add_signal_handler(stop_signal, lambda: asyncio.ensure_future(self.close()))
+
             try:
                 await self.start()
             finally:
@@ -912,11 +961,13 @@ class Bot:
         await self._stop_loops()
         if self._voice is not None:
             await self._voice.leave_all()
+
         sessions = await manager.freeze()
         self._frozen = True
         if self._redis is not None:
             await self._redis.save_sessions(sessions)
         await self._drain()
+
         if snapshot_path is not None:
             _ = await save_snapshot(snapshot_path, self._cache, sessions, self._shard_count, key=self.snapshot_key)
         else:
@@ -933,27 +984,23 @@ class Bot:
         if self._closing:
             return
         self._closing = True
-        keep = (
-            keep_sessions
-            if keep_sessions is not None
-            else (self.snapshot_config is not None or self._redis is not None)
-        )
+
+        if keep_sessions is None:
+            keep_sessions = self.snapshot_config is not None or self._redis is not None
+
         try:
             await self._stop_loops()
             if self._voice is not None and self._manager is not None and not self._frozen:
                 await self._voice.leave_all()
             if self._manager is not None and not self._frozen:
-                if keep:
-                    _ = await self.handoff()
-                else:
-                    await self._manager.shutdown()
-                    await self._drain()
-                    await self.write_snapshot()
+                await self._stop_shards(self._manager, keep_sessions=keep_sessions)
+
             for task in self._background:
                 _ = task.cancel()
             for task in self._background:
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
+
             if self._watchdog is not None:
                 self._watchdog.stop()
             if self._budget is not None:
@@ -963,6 +1010,15 @@ class Bot:
             await self._metrics.close()
         finally:
             self._closed.set()
+
+    async def _stop_shards(self, manager: ShardManager, *, keep_sessions: bool) -> None:
+        if keep_sessions:
+            _ = await self.handoff()
+            return
+
+        await manager.shutdown()
+        await self._drain()
+        await self.write_snapshot()
 
     async def _drain(self) -> None:
         if self._dispatcher is not None:
@@ -997,11 +1053,14 @@ class Bot:
 
     def _decoder(self, name: str) -> msgspec.json.Decoder[GatewayDispatch] | None:
         decoder = self._decoders.get(name)
-        if decoder is None:
-            cls = DISPATCH_EVENTS.get(name)
-            if cls is None:
-                return None
-            decoder = self._decoders[name] = msgspec.json.Decoder(cast("type[GatewayDispatch]", cls), strict=False)
+        if decoder is not None:
+            return decoder
+
+        event_type = DISPATCH_EVENTS.get(name)
+        if event_type is None:
+            return None
+
+        decoder = self._decoders[name] = msgspec.json.Decoder(cast("type[GatewayDispatch]", event_type), strict=False)
         return decoder
 
     async def _dispatch_loop(self) -> None:
@@ -1009,64 +1068,74 @@ class Bot:
         _ = bind(self._rest, self._allowed_mentions)
         manager = self.shards
         while events := await manager.next_events(512):
-            for ev in events:
-                if ev.is_dispatch:
-                    await self._on_dispatch(ev)
+            for event in events:
+                if event.is_dispatch:
+                    await self._on_dispatch(event)
                 else:
-                    await self._on_status(ev)
+                    await self._on_status(event)
 
-    async def _on_status(self, ev: GatewayEvent) -> None:
-        shard = str(ev.shard_id)
-        self._metrics.increment("luna_shard_status_changes_total", labels={"shard": shard, "status": ev.name})
-        if ev.name == "fatal":
-            _log.error("shard %d stopped: %s", ev.shard_id, ev.detail)
-        elif ev.detail:
-            _log.warning("shard %d %s: %s", ev.shard_id, ev.name, ev.detail)
+    async def _on_status(self, event: GatewayEvent) -> None:
+        labels = {"shard": str(event.shard_id), "status": event.name}
+        self._metrics.increment("luna_shard_status_changes_total", labels=labels)
+
+        if event.name == "fatal":
+            _log.error("shard %d stopped: %s", event.shard_id, event.detail)
+        elif event.detail:
+            _log.warning("shard %d %s: %s", event.shard_id, event.name, event.detail)
         else:
-            _log.debug("shard %d %s", ev.shard_id, ev.name)
-        await self.dispatch(ShardStatus(ev.shard_id, ev.name, ev.detail))
+            _log.debug("shard %d %s", event.shard_id, event.name)
 
-    async def _on_dispatch(self, ev: GatewayEvent) -> None:
-        name = ev.name
-        data = ev.data
+        await self.dispatch(ShardStatus(event.shard_id, event.name, event.detail))
+
+    async def _on_dispatch(self, raw_event: GatewayEvent) -> None:
+        name = raw_event.name
+        payload = raw_event.data
         decoder = self._decoder(name)
-        if decoder is None or data is None:
+        if decoder is None or payload is None:
             return
+
         try:
-            event = decoder.decode(data)
-        except (msgspec.DecodeError, msgspec.ValidationError) as e:
+            event = decoder.decode(payload)
+        except (msgspec.DecodeError, msgspec.ValidationError) as error:
             self._metrics.increment("luna_gateway_decode_errors_total", labels={"event": name})
-            _log.warning("could not decode %s: %s", name, e)
+            _log.warning("could not decode %s: %s", name, error)
             return
-        event.shard_id = ev.shard_id
+        event.shard_id = raw_event.shard_id
+
         if isinstance(event, InteractionCreate):
             # Someone is waiting on every answer to an interaction, listeners' included.
             with urgent():
                 await self.dispatch(event)
                 await self._spawn(self.process_interaction(event), "interaction")
             return
+
         await self.dispatch(event)
-        if isinstance(event, MessageCreate) and (self._prefix is not None or self.mention_prefix):
-            # With static prefixes, plain chat is ruled out here instead of in a task per message.
-            prefixes = self._static_sorted_prefixes()
-            if prefixes is None or _may_be_command(event, prefixes):
-                with urgent():
-                    await self._spawn(self.process_message(event), "command")
+        if not isinstance(event, MessageCreate) or (self._prefix is None and not self.mention_prefix):
+            return
+
+        prefixes = self._static_sorted_prefixes()
+        if prefixes is not None and not _may_be_command(event, prefixes):
+            return
+        with urgent():
+            await self._spawn(self.process_message(event), "command")
 
     async def process_message(self, message: MessageCreate) -> None:
         if message.author.bot or message.webhook_id is not None or not message.content:
             return
+
         content = message.content
         prefixes = self._static_sorted_prefixes()
         if prefixes is None:
-            prefixes = tuple(p for p in sorted(await self.get_prefixes(message), key=len, reverse=True) if p)
-        prefix = next((p for p in prefixes if content.startswith(p)), None)
+            prefixes = _longest_first(await self.get_prefixes(message))
+        prefix = next((candidate for candidate in prefixes if content.startswith(candidate)), None)
         if prefix is None:
             return
+
         view = StringView(content[len(prefix) :])
         resolved = self.tree.resolve_prefix(view)
         if resolved is None:
             return
+
         cmd, invoked = resolved
         ctx: Context[Self] = Context(
             self,
@@ -1083,22 +1152,25 @@ class Bot:
         await self._invoke(cmd, ctx, lambda: cmd.parse_text(ctx, view))
 
     def _static_sorted_prefixes(self) -> tuple[str, ...] | None:
-        """Prefixes longest first, sorted once and reused while they stay the same.
+        """:meth:`get_prefixes` for the static case, sorted once and reused while the prefixes stay the same.
 
-        ``None`` when they can change per message: a prefix resolver, or a subclass that
-        overrides :meth:`get_prefixes`. Mirrors :meth:`get_prefixes` for the static case.
+        ``None`` when they can change per message: a prefix resolver, or an overridden :meth:`get_prefixes`.
         """
         prefix = self._prefix
         if not (prefix is None or isinstance(prefix, Sequence)) or type(self).get_prefixes is not Bot.get_prefixes:
             return None
+
         me = self._cache.current_user() if self.mention_prefix and self._application_id is not None else None
         key = (prefix, self.mention_prefix, me.id if me is not None else None)
-        if key != self._prefix_key:
-            found: list[str] = [prefix] if isinstance(prefix, str) else list(prefix or ())
-            if me is not None:
-                found.extend((f"<@{me.id}> ", f"<@!{me.id}> "))
-            self._prefix_sorted = tuple(p for p in sorted(found, key=len, reverse=True) if p)
-            self._prefix_key = key
+        if key == self._prefix_key:
+            return self._prefix_sorted
+
+        prefixes: list[str] = [prefix] if isinstance(prefix, str) else list(prefix or ())
+        if me is not None:
+            prefixes.extend((f"<@{me.id}> ", f"<@!{me.id}> "))
+
+        self._prefix_sorted = _longest_first(prefixes)
+        self._prefix_key = key
         return self._prefix_sorted
 
     async def process_interaction(self, interaction: Interaction) -> None:
@@ -1106,19 +1178,23 @@ class Bot:
         author = interaction.author
         if data is None or author is None or interaction.channel_id is None:
             return
+
         if interaction.type == Interaction.MESSAGE_COMPONENT:
             _ = await self._views.dispatch(self, interaction)
             return
         if interaction.type not in {Interaction.APPLICATION_COMMAND, Interaction.AUTOCOMPLETE}:
             return
+
         menu = self.tree.resolve_menu(data) if data.type in {ContextMenu.USER, ContextMenu.MESSAGE} else None
         if menu is not None:
             menu_ctx = self._interaction_context(menu, interaction, author, interaction.channel_id)
             await self._invoke(menu, menu_ctx, lambda: menu.parse_target(data))
             return
+
         resolved = self.tree.resolve_slash(data)
         if resolved is None:
             return
+
         cmd, options = resolved
         ctx = self._interaction_context(cmd, interaction, author, interaction.channel_id)
         if interaction.type == Interaction.AUTOCOMPLETE:
@@ -1144,13 +1220,13 @@ class Bot:
     async def _autocomplete(
         self, cmd: Command, ctx: Context[Self], interaction: Interaction, options: Sequence[InteractionOption]
     ) -> None:
-        focused = next((o for o in options if o.focused), None)
+        focused = next((option for option in options if option.focused), None)
         if focused is None:
             return
+
         try:
-            # Suggestions can show what the command itself would: someone who may not run it gets none.
-            # Only the command's own checks are asked. Global checks see every command that runs
-            # (they keep usage records), and typing in an option runs nothing.
+            # Suggestions can leak what the command shows, so someone who may not run it gets none.
+            # Global checks are skipped: they may record usage, and typing in an option runs nothing.
             await cmd.run_checks(ctx, cooldown=False)
             choices = await cmd.complete(ctx, focused.name, str(focused.value or ""))
         except CommandError:
@@ -1158,9 +1234,12 @@ class Bot:
         except Exception:  # noqa: BLE001 - a broken completer offers nothing rather than an error
             _log.exception("autocomplete for %s %s raised", cmd.qualified_name, focused.name)
             choices = ()
+
         response = _AutocompleteResponse(
             type=_AUTOCOMPLETE_RESULT,
-            data=_AutocompleteData(choices=[_AutocompleteChoice(c.name[:100], c.value) for c in choices[:25]]),
+            data=_AutocompleteData(
+                choices=[_AutocompleteChoice(choice.name[:100], choice.value) for choice in choices[:25]]
+            ),
         )
         route = Route.of(
             "POST",
@@ -1181,20 +1260,22 @@ class Bot:
         started = time.perf_counter() if metered else 0.0
         if metered:
             self._metrics.increment("luna_command_invocations_total", labels=labels)
+
         try:
             await self._run_global_checks(ctx)
             await cmd.run_checks(ctx)
             args, kwargs = await parse()
             await cmd.invoke(ctx, args, kwargs)
-        except CommandError as e:
-            await self._command_error(cmd, ctx, e)
-        except Exception as e:  # noqa: BLE001 - every failure in user code is reported, never raised into the loop
-            wrapped = CommandInvokeError(e)
-            wrapped.__cause__ = e
+        except CommandError as error:
+            await self._command_error(cmd, ctx, error)
+        except Exception as error:  # noqa: BLE001 - every failure in user code is reported, never raised into the loop
+            wrapped = CommandInvokeError(error)
+            wrapped.__cause__ = error
             await self._command_error(cmd, ctx, wrapped)
         finally:
             if metered:
                 self._metrics.observe("luna_command_duration_seconds", time.perf_counter() - started, labels)
+
         if metered:
             self._metrics.event(
                 "command_used",
@@ -1219,6 +1300,7 @@ class Bot:
         app_id = self.application_id
         scopes = build_payloads(self.tree, localize=self.tree.localize)
         _ = scopes.setdefault(None, [])
+
         for guild_id, payloads in scopes.items():
             route = (
                 Route.of("GET", "/applications/{application_id}/commands", application_id=app_id)
@@ -1234,6 +1316,7 @@ class Bot:
             remote = await self._rest.raw(route, query=query(with_localizations=True))
             if payloads_equal(payloads, remote):
                 continue
+
             _ = await self._rest.bulk_overwrite_commands(app_id, payloads, guild_id)
             _log.info(
                 "synced %d commands to %s (Discord had %d)",
@@ -1249,11 +1332,12 @@ class Bot:
             _log.exception("could not sync slash commands; run sync_commands() to retry")
 
     def _start_watchdog(self) -> None:
-        cfg = self._watchdog_config
-        if cfg is None or self._watchdog is not None:
+        config = self._watchdog_config
+        if config is None or self._watchdog is not None:
             return
+
         self._watchdog = LoopWatchdog(
-            self._on_block, threshold=cfg.threshold, interval=cfg.interval, ignore_paths=cfg.ignore_paths
+            self._on_block, threshold=config.threshold, interval=config.interval, ignore_paths=config.ignore_paths
         )
         self._watchdog.start()
 
@@ -1262,6 +1346,7 @@ class Bot:
         self._metrics.observe("luna_event_loop_blocked_seconds", report.duration)
         self._metrics.increment("luna_event_loop_blocks_total", labels={"location": report.location})
         self._metrics.event("event_loop_blocked", {"duration": report.duration, "location": report.location})
+
         event = LoopBlocked(-1, report.duration, report.location, report.stack)
         task = asyncio.ensure_future(self.dispatch(event))
         self._notices.add(task)
@@ -1271,84 +1356,105 @@ class Bot:
         while True:
             await asyncio.sleep(self._cache_policy.sweep_interval)
             # Native and GIL-free, so a worker thread keeps the loop serving while it walks the cache.
-            removed = await asyncio.to_thread(self._cache.sweep)
-            buckets = self._rest.native.sweep()
-            _log.debug("sweep removed %d cache entries and %d rate limit buckets", removed, buckets)
+            entry_count = await asyncio.to_thread(self._cache.sweep)
+            bucket_count = self._rest.native.sweep()
+            _log.debug("sweep removed %d cache entries and %d rate limit buckets", entry_count, bucket_count)
 
     async def _snapshot_loop(self) -> None:
-        cfg = self.snapshot_config
-        if cfg is None or not cfg.interval:
+        config = self.snapshot_config
+        if config is None or not config.interval:
             return
+
         while True:
-            await asyncio.sleep(cfg.interval)
+            await asyncio.sleep(config.interval)
             try:
                 await self.write_snapshot()
-            except (SnapshotError, OSError) as e:
-                _log.warning("snapshot failed: %s", e)
+            except (SnapshotError, OSError) as error:
+                _log.warning("snapshot failed: %s", error)
 
     def collect_stats(self) -> None:
         """Pushes REST, shard and cache figures to the metrics sink. Runs every 15 seconds."""
-        m = self._metrics
-        s = self._rest.stats()
-        seen = self._rest_seen
-        m.increment("luna_rest_requests_total", s.requests - seen.requests)
-        m.increment("luna_rest_rate_limited_total", s.rate_limited - seen.rate_limited)
-        m.increment("luna_rest_client_errors_total", s.client_errors - seen.client_errors)
-        m.increment("luna_rest_server_errors_total", s.server_errors - seen.server_errors)
-        m.increment("luna_rest_halted_total", s.halted - seen.halted)
-        self._rest_seen = _RestCounters(s.requests, s.rate_limited, s.client_errors, s.server_errors, s.halted)
-        for (route, status), count in self._rest.take_failures().items():
-            m.increment("luna_rest_failures_total", count, {"route": route, "status": str(status)})
-        for kind, value in (
-            ("unauthorized", s.invalid_unauthorized),
-            ("forbidden", s.invalid_forbidden),
-            ("too_many_requests", s.invalid_too_many_requests),
-        ):
-            m.gauge("luna_rest_invalid_requests_window", value, {"status": kind})
-        m.gauge("luna_rest_invalid_requests_limit", s.invalid_limit)
-        m.gauge("luna_rest_buckets", s.buckets)
-        if s.invalid_total >= s.invalid_limit // 2:
-            _log.warning("%d of %d invalid requests used in the last 10 minutes", s.invalid_total, s.invalid_limit)
+        self._collect_rest_stats()
         if self._manager is not None:
             self._collect_event_counts(self._manager)
-            for info in self._manager.shards():
-                labels = {"shard": str(info.shard_id)}
-                if info.latency is not None:
-                    m.gauge("luna_shard_latency_seconds", info.latency, labels)
-                m.gauge("luna_shard_up", 1.0 if info.status in {"ready", "resumed"} else 0.0, labels)
-        for resource, st in self._cache.stats().items():
+            self._collect_shard_stats(self._manager)
+
+        for resource, store in self._cache.stats().items():
             labels = {"resource": resource}
-            m.gauge("luna_cache_entries", st.len, labels)
-            m.gauge("luna_cache_evictions", st.evictions, labels)
-        m.gauge("luna_handlers_in_flight", len(self._tasks))
+            self._metrics.gauge("luna_cache_entries", store.len, labels)
+            self._metrics.gauge("luna_cache_evictions", store.evictions, labels)
+        self._metrics.gauge("luna_handlers_in_flight", len(self._tasks))
+
+    def _collect_rest_stats(self) -> None:
+        metrics = self._metrics
+        rest = self._rest.stats()
+        seen = self._rest_seen
+
+        metrics.increment("luna_rest_requests_total", rest.requests - seen.requests)
+        metrics.increment("luna_rest_rate_limited_total", rest.rate_limited - seen.rate_limited)
+        metrics.increment("luna_rest_client_errors_total", rest.client_errors - seen.client_errors)
+        metrics.increment("luna_rest_server_errors_total", rest.server_errors - seen.server_errors)
+        metrics.increment("luna_rest_halted_total", rest.halted - seen.halted)
+        self._rest_seen = _RestCounters(
+            requests=rest.requests,
+            rate_limited=rest.rate_limited,
+            client_errors=rest.client_errors,
+            server_errors=rest.server_errors,
+            halted=rest.halted,
+        )
+
+        for (route, status), count in self._rest.take_failures().items():
+            metrics.increment("luna_rest_failures_total", count, {"route": route, "status": str(status)})
+
+        for status, count in (
+            ("unauthorized", rest.invalid_unauthorized),
+            ("forbidden", rest.invalid_forbidden),
+            ("too_many_requests", rest.invalid_too_many_requests),
+        ):
+            metrics.gauge("luna_rest_invalid_requests_window", count, {"status": status})
+        metrics.gauge("luna_rest_invalid_requests_limit", rest.invalid_limit)
+        metrics.gauge("luna_rest_buckets", rest.buckets)
+
+        if rest.invalid_total >= rest.invalid_limit // 2:
+            _log.warning(
+                "%d of %d invalid requests used in the last 10 minutes", rest.invalid_total, rest.invalid_limit
+            )
 
     def _collect_event_counts(self, manager: ShardManager) -> None:
         """Counted in Rust, so events dropped before reaching Python still show up."""
-        m = self._metrics
-        seen = self._events_seen
         for name, received, forwarded in manager.event_counts():
             labels = {"event": name}
-            last_received, last_forwarded = seen.get(name, (0, 0))
-            m.increment("luna_gateway_events_total", received - last_received, labels)
-            m.increment("luna_gateway_events_forwarded_total", forwarded - last_forwarded, labels)
-            seen[name] = (received, forwarded)
+            last_received, last_forwarded = self._events_seen.get(name, (0, 0))
+            self._metrics.increment("luna_gateway_events_total", received - last_received, labels)
+            self._metrics.increment("luna_gateway_events_forwarded_total", forwarded - last_forwarded, labels)
+            self._events_seen[name] = (received, forwarded)
+
+    def _collect_shard_stats(self, manager: ShardManager) -> None:
+        for shard in manager.shards():
+            labels = {"shard": str(shard.shard_id)}
+            if shard.latency is not None:
+                self._metrics.gauge("luna_shard_latency_seconds", shard.latency, labels)
+            self._metrics.gauge("luna_shard_up", 1.0 if shard.status in {"ready", "resumed"} else 0.0, labels)
 
     async def _stats_loop(self) -> None:
         while True:
-            await asyncio.sleep(_STATS_INTERVAL)
+            await asyncio.sleep(15)
             self.collect_stats()
 
 
-def _ranges(ids: Sequence[int]) -> str:
-    if not ids:
+def _longest_first(prefixes: Iterable[str]) -> tuple[str, ...]:
+    return tuple(prefix for prefix in sorted(prefixes, key=len, reverse=True) if prefix)
+
+
+def _ranges(shard_ids: Sequence[int]) -> str:
+    if not shard_ids:
         return "[]"
-    out: list[str] = []
-    start = prev = ids[0]
-    for i in ids[1:]:
-        if i == prev + 1:
-            prev = i
-            continue
-        out.append(f"{start}-{prev}" if start != prev else str(start))
-        start = prev = i
-    out.append(f"{start}-{prev}" if start != prev else str(start))
-    return ",".join(out)
+
+    ranges: list[list[int]] = []
+    for shard_id in shard_ids:
+        if ranges and shard_id == ranges[-1][1] + 1:
+            ranges[-1][1] = shard_id
+        else:
+            ranges.append([shard_id, shard_id])
+
+    return ",".join(f"{first}-{last}" if first != last else str(first) for first, last in ranges)

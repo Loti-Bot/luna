@@ -1,5 +1,3 @@
-"""Response shapes reused by several endpoint modules."""
-
 from __future__ import annotations
 
 import msgspec

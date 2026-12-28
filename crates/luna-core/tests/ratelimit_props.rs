@@ -17,34 +17,35 @@ const NAMES: [&str; 6] = [
 
 proptest! {
     #[test]
-    fn parse_seconds_is_total_and_capped(s in any::<String>()) {
-        if let Some(d) = parse_seconds(&s) {
-            prop_assert!(d <= Duration::from_hours(24));
+    fn parse_seconds_is_total_and_capped(text in any::<String>()) {
+        if let Some(duration) = parse_seconds(&text) {
+            prop_assert!(duration <= Duration::from_hours(24));
         }
     }
 
     #[test]
     fn parse_seconds_round_trips_finite_values(secs in 0.0f64..86_400.0) {
-        let d = parse_seconds(&secs.to_string()).unwrap();
-        prop_assert!((d.as_secs_f64() - secs).abs() < 1e-6);
+        let duration = parse_seconds(&secs.to_string()).unwrap();
+        prop_assert!((duration.as_secs_f64() - secs).abs() < 1e-6);
     }
 
     #[test]
     fn parse_seconds_takes_any_float_spelling(secs in any::<f64>()) {
-        let d = parse_seconds(&format!("{secs:e}"));
-        prop_assert_eq!(d.is_some(), secs.is_finite() && secs >= 0.0);
+        let duration = parse_seconds(&format!("{secs:e}"));
+        prop_assert_eq!(duration.is_some(), secs.is_finite() && secs >= 0.0);
     }
 
     #[test]
     fn arbitrary_header_values_never_panic(values in proptest::collection::vec(proptest::collection::vec(any::<u8>(), 0..40), 6)) {
         let mut map = HeaderMap::new();
         for (name, value) in NAMES.iter().zip(&values) {
-            if let Ok(v) = HeaderValue::from_bytes(value) {
-                map.insert(HeaderName::from_static(name), v);
+            if let Ok(value) = HeaderValue::from_bytes(value) {
+                map.insert(HeaderName::from_static(name), value);
             }
         }
-        let h = BucketHeaders::parse(&map);
-        prop_assert!(h.reset_after.is_none_or(|d| d <= Duration::from_hours(24)));
+
+        let headers = BucketHeaders::parse(&map);
+        prop_assert!(headers.reset_after.is_none_or(|reset_after| reset_after <= Duration::from_hours(24)));
     }
 
     #[test]
@@ -54,12 +55,13 @@ proptest! {
         map.insert("x-ratelimit-remaining", remaining.into());
         map.insert("x-ratelimit-reset-after", HeaderValue::from_str(&format!("{reset:.3}")).unwrap());
         map.insert("x-ratelimit-bucket", HeaderValue::from_str(&bucket).unwrap());
-        let h = BucketHeaders::parse(&map);
-        prop_assert_eq!(h.limit, Some(limit));
-        prop_assert_eq!(h.remaining, Some(remaining));
-        prop_assert_eq!(h.bucket.as_deref(), Some(bucket.as_str()));
-        prop_assert!(h.reset_after.is_some());
-        prop_assert!(!h.global);
+
+        let headers = BucketHeaders::parse(&map);
+        prop_assert_eq!(headers.limit, Some(limit));
+        prop_assert_eq!(headers.remaining, Some(remaining));
+        prop_assert_eq!(headers.bucket.as_deref(), Some(bucket.as_str()));
+        prop_assert!(headers.reset_after.is_some());
+        prop_assert!(!headers.global);
     }
 }
 

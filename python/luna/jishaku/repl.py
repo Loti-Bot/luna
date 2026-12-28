@@ -1,9 +1,4 @@
-"""Runs ``jsk py`` code as the body of an async function.
-
-The code may ``await``, ``return``, and ``yield`` intermediate results; a trailing expression
-is the result. Names assigned at the top level are declared ``global``, so they land in the
-scope dict and survive into the next run when retention is on.
-"""
+"""Runs ``jsk py`` code as the body of an async function."""
 
 from __future__ import annotations
 
@@ -90,13 +85,16 @@ class _TopLevel(ast.NodeVisitor):
 def compile_repl(code: str) -> ast.Module:
     """Wraps ``code`` in ``async def __luna_jsk__()``. Raises :class:`SyntaxError` like :func:`compile`."""
     body = ast.parse(code, FILENAME, "exec").body
-    scan = _TopLevel()
-    for stmt in body:
-        scan.visit(stmt)
+    top_level = _TopLevel()
+    for statement in body:
+        top_level.visit(statement)
+
     if body and isinstance(last := body[-1], ast.Expr) and not isinstance(last.value, ast.Yield | ast.YieldFrom):
-        replacement = ast.Expr(ast.Yield(last.value)) if scan.yields else ast.Return(last.value)
+        replacement = ast.Expr(ast.Yield(last.value)) if top_level.yields else ast.Return(last.value)
         body[-1] = ast.copy_location(replacement, last)
-    prologue: list[ast.stmt] = [ast.Global(names=sorted(scan.names))] if scan.names else []
+
+    # ``global`` puts top-level names in the scope dict, where they survive into the next run under retention.
+    prologue: list[ast.stmt] = [ast.Global(names=sorted(top_level.names))] if top_level.names else []
     function = ast.AsyncFunctionDef(
         name=_FUNCTION,
         args=ast.arguments(posonlyargs=[], args=[], kwonlyargs=[], kw_defaults=[], defaults=[]),
@@ -111,14 +109,17 @@ def compile_repl(code: str) -> ast.Module:
 async def run(code: str, scope: Scope) -> AsyncIterator[object]:
     """Yields each result of ``code``: every ``yield``, or the one returned value."""
     compiled = compile(compile_repl(code), FILENAME, "exec")
+
     # Tracebacks read source lines through linecache; without this they show only line numbers.
     linecache.cache[FILENAME] = (len(code), None, code.splitlines(keepends=True), FILENAME)
+
     _ = scope.setdefault("__builtins__", builtins)
     _ = scope.setdefault("__name__", "__jsk__")
     exec(compiled, scope)  # noqa: S102 - jsk py exists to run owner-supplied code
     function = scope.pop(_FUNCTION)
-    if inspect.isasyncgenfunction(function):
-        async for value in cast("Callable[[], AsyncIterator[object]]", function)():
-            yield value
-    else:
+
+    if not inspect.isasyncgenfunction(function):
         yield await cast("Callable[[], Awaitable[object]]", function)()
+        return
+    async for result in cast("Callable[[], AsyncIterator[object]]", function)():
+        yield result

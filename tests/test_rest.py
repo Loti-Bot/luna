@@ -35,7 +35,7 @@ def test_counts_invalid_requests_and_ignores_shared_scope() -> None:
 
 def test_halts_before_the_ban_threshold() -> None:
     async def main() -> None:
-        async with FakeDiscord(lambda _m, _p: (403, {}, b"{}")) as fake:
+        async with FakeDiscord(lambda _method, _path: (403, {}, b"{}")) as fake:
             http = HTTPClient(
                 RestClient("t", base_url=fake.base_url, max_retries=0, invalid_limit=10, invalid_halt_ratio=0.5)
             )
@@ -52,7 +52,9 @@ def test_halts_before_the_ban_threshold() -> None:
 
 def test_unauthorized_disables_authenticated_requests() -> None:
     async def main() -> None:
-        async with FakeDiscord(lambda _m, _p: (401, {}, b'{"message": "401: Unauthorized", "code": 0}')) as fake:
+        async with FakeDiscord(
+            lambda _method, _path: (401, {}, b'{"message": "401: Unauthorized", "code": 0}')
+        ) as fake:
             http = HTTPClient(RestClient("t", base_url=fake.base_url, max_retries=0))
             with pytest.raises(Exception, match="401"):
                 _ = await http.raw(Route.of("GET", "/users/@me"))
@@ -65,7 +67,9 @@ def test_unauthorized_disables_authenticated_requests() -> None:
 
 def test_deleted_webhook_is_not_retried() -> None:
     async def main() -> None:
-        async with FakeDiscord(lambda _m, _p: (404, {}, b'{"code": 10015, "message": "Unknown Webhook"}')) as fake:
+        async with FakeDiscord(
+            lambda _method, _path: (404, {}, b'{"code": 10015, "message": "Unknown Webhook"}')
+        ) as fake:
             http = HTTPClient(RestClient("t", base_url=fake.base_url, max_retries=0))
             route = Route.of("POST", "/webhooks/{webhook_id}/{webhook_token}", webhook_id=123, webhook_token="abc")
             with pytest.raises(NotFound):
@@ -102,7 +106,7 @@ def test_rate_limit_retry_waits_and_succeeds() -> None:
 
 def test_sends_token_audit_reason_and_encoded_params() -> None:
     async def main() -> None:
-        async with FakeDiscord(lambda _m, _p: (204, {}, b"")) as fake:
+        async with FakeDiscord(lambda _method, _path: (204, {}, b"")) as fake:
             http = HTTPClient(RestClient("Bot secret", base_url=fake.base_url))
             route = Route.of(
                 "PUT",

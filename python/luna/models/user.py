@@ -1,6 +1,5 @@
 # pyright: reportImportCycles=false
-# Model methods return and build higher-level resources (User.send returns a Message);
-# those imports are type-only or deferred into the method, so nothing cycles at runtime.
+# Model methods return higher-level resources; those imports are type-only or deferred, so nothing cycles at runtime.
 from __future__ import annotations
 
 from collections.abc import Sequence
@@ -90,10 +89,11 @@ class User(Model, kw_only=True):
 
     def avatar_url(self, size: int = 1024) -> str:
         if self.avatar is None:
-            index = (self.id >> 22) % 6
-            return f"{CDN}/embed/avatars/{index}.png"
-        ext = "gif" if self.avatar.startswith("a_") else "png"
-        return f"{CDN}/avatars/{self.id}/{self.avatar}.{ext}?size={size}"
+            default_index = (self.id >> 22) % 6
+            return f"{CDN}/embed/avatars/{default_index}.png"
+
+        extension = "gif" if self.avatar.startswith("a_") else "png"
+        return f"{CDN}/avatars/{self.id}/{self.avatar}.{extension}?size={size}"
 
     async def fetch(self) -> User:
         return await client().get_user(self.id)
@@ -140,7 +140,7 @@ class User(Model, kw_only=True):
 
 
 class UserEditPayload(Payload, kw_only=True):
-    """Body of Modify Current User. Images are data URIs; see :func:`luna.models.data_uri`."""
+    """Images are data URIs; see :func:`luna.models.data_uri`."""
 
     username: str | UnsetType = UNSET
     avatar: str | UnsetType | None = UNSET

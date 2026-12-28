@@ -32,11 +32,13 @@ const EVENTS: [&str; 21] = [
 fuzz_target!(|data: &[u8]| {
     let [selector, json @ ..] = data else { return };
     let Ok(raw) = serde_json::from_slice::<&RawValue>(json) else { return };
+
     let cache = Cache::new(CachePolicy::default());
-    // Apply twice so update paths that merge over an existing entry run too.
     let event = EVENTS[usize::from(*selector) % EVENTS.len()];
+
+    // Applied twice so update paths that merge over an existing entry run too.
     cache.apply(event, raw);
     cache.apply(event, raw);
-    let dump = cache.dump();
-    Cache::new(CachePolicy::default()).restore(dump);
+
+    Cache::new(CachePolicy::default()).restore(cache.dump());
 });

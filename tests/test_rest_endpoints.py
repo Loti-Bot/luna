@@ -60,7 +60,7 @@ def test_oauth2_client_rejects_an_empty_token() -> None:
 
 def test_webhook_token_routes_never_carry_the_bot_token() -> None:
     async def main() -> None:
-        async with FakeDiscord(lambda _m, _p: (200, {}, MESSAGE)) as fake:
+        async with FakeDiscord(lambda _method, _path: (200, {}, MESSAGE)) as fake:
             http = _client(fake)
             message = await http.execute_webhook(5, "hook/token", WebhookMessagePayload(content="hi"), thread_id=9)
             assert message is not None
@@ -81,7 +81,7 @@ def test_webhook_token_routes_never_carry_the_bot_token() -> None:
 
 def test_interaction_follow_ups_are_unauthenticated() -> None:
     async def main() -> None:
-        async with FakeDiscord(lambda _m, _p: (204, {}, b"")) as fake:
+        async with FakeDiscord(lambda _method, _path: (204, {}, b"")) as fake:
             http = _client(fake)
             await http.delete_followup(1, "interaction-token", 2)
             await http.delete_original_response(1, "interaction-token")
@@ -99,7 +99,7 @@ def test_sticker_upload_uses_named_form_fields() -> None:
     sticker = b'{"id": "4", "name": "wave", "format_type": 1}'
 
     async def main() -> None:
-        async with FakeDiscord(lambda _m, _p: (200, {}, sticker)) as fake:
+        async with FakeDiscord(lambda _method, _path: (200, {}, sticker)) as fake:
             http = _client(fake)
             png = File("wave.png", b"\x89PNG\r\n\x1a\nrest", "image/png")
             created = await http.create_guild_sticker(1, name="wave", tags="wave", file=png, description="hi")
@@ -132,7 +132,7 @@ def test_invite_target_users_round_trip_as_csv() -> None:
 
 def test_reaction_emoji_accepts_custom_emoji() -> None:
     async def main() -> None:
-        async with FakeDiscord(lambda _m, _p: (204, {}, b"")) as fake:
+        async with FakeDiscord(lambda _method, _path: (204, {}, b"")) as fake:
             http = _client(fake)
             await http.delete_own_reaction(1, 2, PartialEmoji(id=99, name="blob"))
             assert fake.requests[0][1] == "/api/v10/channels/1/messages/2/reactions/blob%3A99/@me"
@@ -150,7 +150,7 @@ def test_message_search_repeats_list_filters_and_signals_indexing() -> None:
     indexing = b'{"message": "Index not yet available", "code": 110000, "retry_after": 2, "documents_indexed": 5}'
 
     async def main() -> None:
-        async with FakeDiscord(lambda _m, _p: (202, {}, indexing)) as fake:
+        async with FakeDiscord(lambda _method, _path: (202, {}, indexing)) as fake:
             http = _client(fake)
             search = MessageSearchQuery(content="hello world", author_id=[1, 2], pinned=False)
             with pytest.raises(SearchIndexing) as info:
@@ -165,7 +165,7 @@ def test_message_search_repeats_list_filters_and_signals_indexing() -> None:
 
 def test_add_member_returns_none_when_already_a_member() -> None:
     async def main() -> None:
-        async with FakeDiscord(lambda _m, _p: (204, {}, b"")) as fake:
+        async with FakeDiscord(lambda _method, _path: (204, {}, b"")) as fake:
             http = _client(fake)
             assert await http.add_member(1, 2, MemberAddPayload(access_token="user")) is None
             assert msgspec.json.decode(fake.bodies[0]) == {"access_token": "user"}
@@ -175,7 +175,7 @@ def test_add_member_returns_none_when_already_a_member() -> None:
 
 def test_edit_message_sends_only_set_fields() -> None:
     async def main() -> None:
-        async with FakeDiscord(lambda _m, _p: (200, {}, MESSAGE)) as fake:
+        async with FakeDiscord(lambda _method, _path: (200, {}, MESSAGE)) as fake:
             http = _client(fake)
             _ = await http.edit_message(1, 2, MessagePayload(content="new"))
             assert msgspec.json.decode(fake.bodies[0]) == {"content": "new"}

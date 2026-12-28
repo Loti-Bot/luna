@@ -21,9 +21,9 @@ from luna.events import DISPATCH_EVENTS, MessageCreate
 REPEAT = 7
 
 
-def best_ns(fn: Callable[[], object], ops: int, number: int) -> float:
+def best_ns(operation: Callable[[], object], ops: int, number: int) -> float:
     """Best of REPEAT runs, in nanoseconds per operation: the minimum is the least noisy estimate."""
-    return min(timeit.repeat(fn, number=number, repeat=REPEAT)) / (ops * number) * 1e9
+    return min(timeit.repeat(operation, number=number, repeat=REPEAT)) / (ops * number) * 1e9
 
 
 def main() -> None:
@@ -32,19 +32,19 @@ def main() -> None:
     raw = msgspec.json.Decoder(object)
 
     def decode_messages() -> None:
-        for m in messages:
-            _ = decoder.decode(m)
+        for message in messages:
+            _ = decoder.decode(message)
 
     def decode_messages_untyped() -> None:
-        for m in messages:
-            _ = raw.decode(m)
+        for message in messages:
+            _ = raw.decode(message)
 
     by_name = {name: msgspec.json.Decoder(cls, strict=False) for name, cls in DISPATCH_EVENTS.items()}
     mixed = [(by_name[name], data) for name, data in noise() if name in by_name]
 
     def decode_noise() -> None:
-        for dec, data in mixed:
-            _ = dec.decode(data)
+        for event_decoder, data in mixed:
+            _ = event_decoder.decode(data)
 
     rows = [
         ("MESSAGE_CREATE -> MessageCreate", best_ns(decode_messages, len(messages), 200)),

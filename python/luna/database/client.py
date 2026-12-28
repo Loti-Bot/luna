@@ -32,14 +32,14 @@ _encoder = msgspec.json.Encoder()
 
 
 def _all_of(parts: list[dict[str, object]]) -> dict[str, object]:
-    parts = [p for p in parts if p]
+    parts = [part for part in parts if part]
     if not parts:
         return {}
     return parts[0] if len(parts) == 1 else {"AND": parts}
 
 
 def _changes(changes: Mapping[str, object]) -> dict[str, object]:
-    return {k: v.encode(k) if isinstance(v, Change) else v for k, v in changes.items()}
+    return {field: change.encode(field) if isinstance(change, Change) else change for field, change in changes.items()}
 
 
 class _Runner(Protocol):
@@ -49,8 +49,8 @@ class _Runner(Protocol):
 async def _call[T](awaitable: Awaitable[T]) -> T:
     try:
         return await awaitable
-    except _NativeDatabaseError as e:
-        raise database_error(e) from None
+    except _NativeDatabaseError as error:
+        raise database_error(error) from None
 
 
 def _order(fields: Iterable[object]) -> list[dict[str, str]]:
@@ -65,24 +65,27 @@ def _order(fields: Iterable[object]) -> list[dict[str, str]]:
     return order
 
 
-def _include(model: type[Model], item: object) -> dict[str, object]:
+def _include(model: type[Model], relation: object) -> dict[str, object]:
     """Compiles ``Member.warnings`` or ``related(Member.warnings, ...)`` for the engine."""
-    spec = item if isinstance(item, Include) else related(item)
-    if not issubclass(model, spec.field.model):
-        raise QueryError(f"{spec.field!r} is not a relation of {model.__name__}")
-    target = relation_target(cast("type[Model]", spec.field.model), spec.field.name)
-    out: dict[str, object] = {"relation": spec.field.name}
-    if spec.conditions:
-        out["where"] = _all_of(conditions(spec.conditions, target))
-    if spec.order_by:
-        out["order_by"] = _order(spec.order_by)
-    if spec.limit is not None:
-        out["take"] = spec.limit
-    if spec.offset:
-        out["skip"] = spec.offset
-    if spec.include:
-        out["include"] = [_include(target, i) for i in spec.include]
-    return out
+    include = relation if isinstance(relation, Include) else related(relation)
+    if not issubclass(model, include.field.model):
+        raise QueryError(f"{include.field!r} is not a relation of {model.__name__}")
+
+    target = relation_target(cast("type[Model]", include.field.model), include.field.name)
+    request: dict[str, object] = {"relation": include.field.name}
+
+    if include.conditions:
+        request["where"] = _all_of(conditions(include.conditions, target))
+    if include.order_by:
+        request["order_by"] = _order(include.order_by)
+    if include.limit is not None:
+        request["take"] = include.limit
+    if include.offset:
+        request["skip"] = include.offset
+    if include.include:
+        request["include"] = [_include(target, nested) for nested in include.include]
+
+    return request
 
 
 @final
@@ -141,12 +144,11 @@ class Query[M: Model]:
     def where(self, *conditions_: Condition | bool, **equals: object) -> Query[M]:
         """Keeps records matching every condition (``Member.xp >= 10``) and every
         ``field=value`` pair. Combine conditions with ``&`` and ``|``."""
-        pairs = [{k: v} for k, v in equals.items()]
+        pairs = [{field: value} for field, value in equals.items()]
         return self._with(where=_all_of([self._where, *conditions(conditions_, self._table.model), *pairs]))
 
     def order_by(self, *fields: object) -> Query[M]:
-        """Sorts by these fields, ``desc(Member.xp)`` for largest first. Ties fall back to the
-        primary key, so pages never overlap."""
+        """Sorts by these fields. Ties fall back to the primary key, so pages never overlap."""
         return self._with(order=_order(fields))
 
     def limit(self, count: int) -> Query[M]:
@@ -159,7 +161,7 @@ class Query[M: Model]:
         """Loads relations onto each record: ``include(Member.guild, Member.warnings)``. Each
         relation costs one more query, however many records there are. Use :func:`related`
         to filter, sort, limit or nest one."""
-        return self._with(include=[*self._include, *(_include(self._table.model, r) for r in relations_)])
+        return self._with(include=[*self._include, *(_include(self._table.model, relation) for relation in relations_)])
 
     @override
     def __repr__(self) -> str:
@@ -241,8 +243,10 @@ class Table[M: Model]:
     async def run(self, op: str, **args: object) -> bytes:
         if self._db is None:
             raise UnsupportedOperation(f"{self!r} is not bound to a database; use it through a Database instance")
+
         request: dict[str, object] = {"model": self.model.__name__, "op": op}
-        request.update((k, v) for k, v in args.items() if v is not None)
+        request.update((name, argument) for name, argument in args.items() if argument is not None)
+
         return await _call(self._db.runner().run(_encoder.encode(request)))
 
     def decode_many(self, raw: bytes) -> list[M]:
@@ -263,14 +267,16 @@ class Table[M: Model]:
             return dict(fields)
         if fields:
             raise QueryError("give either a key or field=value pairs, not both")
+
         key = self._primary_key()
         if isinstance(target, self.model):
             return {name: cast("object", getattr(target, name)) for name in key}
+
         if isinstance(target, tuple):
-            values = target
-            if len(values) != len(key):
-                raise QueryError(f"{self.model.__name__}'s key is ({', '.join(key)}); got {len(values)} values")
-            return dict(zip(key, values, strict=True))
+            if len(target) != len(key):
+                raise QueryError(f"{self.model.__name__}'s key is ({', '.join(key)}); got {len(target)} values")
+            return dict(zip(key, target, strict=True))
+
         if len(key) != 1:
             raise QueryError(f"{self.model.__name__}'s key is ({', '.join(key)}); pass a tuple")
         return {key[0]: target}
@@ -306,8 +312,9 @@ class Table[M: Model]:
         where = self._key_of(key, fields)
         try:
             record = self.model(**where)
-        except TypeError as e:
-            raise QueryError(f"{self.model.__name__} needs more than its key to be created: {e}") from None
+        except TypeError as error:
+            raise QueryError(f"{self.model.__name__} needs more than its key to be created: {error}") from None
+
         return self._one.decode(await self.run("upsert", where=where, create=record, update={}))
 
     async def create(self, record: M) -> M:
@@ -326,8 +333,11 @@ class Table[M: Model]:
         key = self._primary_key()
         links = relations(self.model)
         fields = {
-            f: cast("object", getattr(record, f)) for f in record.__struct_fields__ if f not in key and f not in links
+            field: cast("object", getattr(record, field))
+            for field in record.__struct_fields__
+            if field not in key and field not in links
         }
+
         raw = await self.run("upsert", where=self._key_of(record, {}), create=record, update=fields)
         return self._one.decode(raw)
 
@@ -343,7 +353,7 @@ class Table[M: Model]:
         return self._one.decode(raw)
 
     async def delete(self, target: M | Key, /) -> bool:
-        """Deletes one record. Returns whether it existed."""
+        """Returns whether the record existed."""
         try:
             _ = await self.run("delete", where=self._key_of(target, {}))
         except RecordNotFound:
@@ -355,6 +365,7 @@ def _redact(url: str) -> str:
     parts = urlsplit(url)
     if parts.password is None:
         return url
+
     host = parts.netloc.rsplit("@", 1)[1]
     return urlunsplit(parts._replace(netloc=f"{parts.username or ''}:***@{host}"))
 
@@ -363,7 +374,6 @@ class Database:
     """A connection to one database.
 
     Subclass it with a :class:`Table` per model, or pass ``models=`` and use ``db[Model]``.
-    :meth:`push` creates missing tables, columns and indexes.
     """
 
     _url: str
@@ -413,34 +423,42 @@ class Database:
         return self._session or self._connected()
 
     def __getitem__[M: Model](self, model: type[M]) -> Table[M]:
-        if (table := self._tables.get(model)) is None:
-            if model not in self._models:
-                raise SchemaError(f"{model.__name__} is not registered; declare a Table for it or pass it in models=")
-            table = Table(model, self)
-            self._tables[model] = cast("Table[Model]", table)
-        return cast("Table[M]", table)
+        if (cached := self._tables.get(model)) is not None:
+            return cast("Table[M]", cached)
+        if model not in self._models:
+            raise SchemaError(f"{model.__name__} is not registered; declare a Table for it or pass it in models=")
+
+        table = Table(model, self)
+        self._tables[model] = cast("Table[Model]", table)
+        return table
 
     async def connect(self, *, push: bool = False) -> Self:
         """Connects, and with ``push=True`` also creates missing tables and columns."""
         if self._engine is None:
-            # Models reached through a relation are registered too, so declaring one Table is enough.
-            pending = list(self._models)
-            while pending:
-                for target in relations(pending.pop()).values():
-                    if target not in self._models:
-                        self._models[target] = None
-                        pending.append(target)
-            schema = _encoder.encode({"models": [model_schema(m) for m in self._models]})
+            self._register_related_models()
+            schema = _encoder.encode({"models": [model_schema(model) for model in self._models]})
             self._engine = await _call(DatabaseEngine.connect(self._url, schema))
+
         if push:
             _ = await self.push()
         return self
 
+    def _register_related_models(self) -> None:
+        """Adds models reached through a relation, so declaring one Table is enough."""
+        pending = list(self._models)
+        while pending:
+            for target in relations(pending.pop()).values():
+                if target not in self._models:
+                    self._models[target] = None
+                    pending.append(target)
+
     async def close(self) -> None:
         """Closes the connection pool. A JSON database writes any pending change first."""
-        if self._engine is not None:
-            engine, self._engine = self._engine, None
-            await engine.close()
+        if self._engine is None:
+            return
+
+        engine, self._engine = self._engine, None
+        await engine.close()
 
     async def push(self) -> list[str]:
         """Creates missing tables, columns and indexes, like ``prisma db push``. Nothing is
@@ -454,7 +472,7 @@ class Database:
         await self.close()
 
     async def save[M: Model](self, record: M) -> M:
-        """``db.save(guild)`` is ``db[Guild].save(guild)``."""
+        """Writes every field of the record, inserting it if its key is new."""
         return await self[type(record)].save(record)
 
     async def delete(self, record: Model) -> bool:
@@ -470,13 +488,16 @@ class Database:
         """
         if self._session is not None:
             raise UnsupportedOperation("transactions cannot be nested")
+
         session = await _call(self._connected().begin())
-        tx = copy.copy(self)
-        vars(tx).update(_session=session, _tables={})
+        scoped = copy.copy(self)
+        vars(scoped).update(_session=session, _tables={})
+
         try:
-            yield tx
+            yield scoped
         except BaseException:
             with contextlib.suppress(_NativeDatabaseError):
                 await session.rollback()
             raise
+
         await _call(session.commit())

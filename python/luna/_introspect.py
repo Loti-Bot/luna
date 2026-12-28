@@ -1,12 +1,8 @@
-"""The one place that reads runtime annotations.
-
-Command parameters are declared with ordinary annotations, so building a command means
-inspecting objects whose static type is unknowable. Everything that leaves this module is
-typed as ``object`` and narrowed by the caller.
-"""
+"""The one place that reads runtime annotations. Everything it returns is typed ``object`` for the caller to narrow."""
 
 from __future__ import annotations
 
+import inspect
 import types
 import typing
 from collections.abc import Callable
@@ -30,64 +26,70 @@ class RawParameter:
         return self.default is not _MISSING
 
 
-def parameters(fn: Callable[..., object]) -> list[RawParameter]:
+def parameters(function: Callable[..., object]) -> list[RawParameter]:
     """Parameters of a plain function, with string annotations resolved."""
-    if not isinstance(fn, types.FunctionType):
-        msg = f"commands must be plain async functions, got {type(fn).__name__}"
+    if not isinstance(function, types.FunctionType):
+        msg = f"commands must be plain async functions, got {type(function).__name__}"
         raise TypeError(msg)
-    code = fn.__code__
-    hints: dict[str, object] = typing.get_type_hints(fn, include_extras=True)
+
+    code = function.__code__
+    hints: dict[str, object] = typing.get_type_hints(function, include_extras=True)
+    named_count = code.co_argcount + code.co_kwonlyargcount
     positional = code.co_varnames[: code.co_argcount]
-    keyword_only = code.co_varnames[code.co_argcount : code.co_argcount + code.co_kwonlyargcount]
-    defaults: tuple[object, ...] = fn.__defaults__ or ()
-    kwdefaults: dict[str, object] = fn.__kwdefaults__ or {}
+    keyword_only = code.co_varnames[code.co_argcount : named_count]
+
+    defaults: tuple[object, ...] = function.__defaults__ or ()
+    keyword_defaults: dict[str, object] = function.__kwdefaults__ or {}
     first_default = len(positional) - len(defaults)
 
-    out: list[RawParameter] = []
-    for i, name in enumerate(positional):
-        default = defaults[i - first_default] if i >= first_default else _MISSING
-        out.append(RawParameter(name, "positional", hints.get(name, str), default))
-    if code.co_flags & 0x04:  # CO_VARARGS
-        name = code.co_varnames[code.co_argcount + code.co_kwonlyargcount]
-        out.append(RawParameter(name, "var_positional", hints.get(name, str), ()))
-    out.extend(
-        RawParameter(name, "keyword_only", hints.get(name, str), kwdefaults.get(name, _MISSING))
+    found: list[RawParameter] = []
+    for index, name in enumerate(positional):
+        default = defaults[index - first_default] if index >= first_default else _MISSING
+        found.append(RawParameter(name, "positional", hints.get(name, str), default))
+
+    if code.co_flags & inspect.CO_VARARGS:
+        name = code.co_varnames[named_count]
+        found.append(RawParameter(name, "var_positional", hints.get(name, str), ()))
+
+    found.extend(
+        RawParameter(name, "keyword_only", hints.get(name, str), keyword_defaults.get(name, _MISSING))
         for name in keyword_only
     )
-    return out
+    return found
 
 
-def _origin(tp: object) -> object:
-    origin: object = typing.get_origin(tp)
+def _origin(annotation: object) -> object:
+    origin: object = typing.get_origin(annotation)
     return origin
 
 
-def _args(tp: object) -> tuple[object, ...]:
-    args: tuple[object, ...] = typing.get_args(tp)
+def _args(annotation: object) -> tuple[object, ...]:
+    args: tuple[object, ...] = typing.get_args(annotation)
     return args
 
 
-def union_members(tp: object) -> tuple[object, ...] | None:
+def union_members(annotation: object) -> tuple[object, ...] | None:
     # `Annotated[T, ...] | None` builds a typing.Union rather than a types.UnionType.
-    if isinstance(tp, types.UnionType) or _origin(tp) is typing.Union:  # pyright: ignore[reportDeprecated]
-        return _args(tp)
+    if isinstance(annotation, types.UnionType) or _origin(annotation) is typing.Union:  # pyright: ignore[reportDeprecated]
+        return _args(annotation)
     return None
 
 
-def alias_value(tp: object) -> object | None:
-    """What a ``type Name = ...`` alias stands for, or ``None`` when ``tp`` is not one."""
-    if isinstance(tp, typing.TypeAliasType):
-        value: object = tp.__value__  # pyright: ignore[reportAny] - an alias's value is any annotation
+def alias_value(annotation: object) -> object | None:
+    """What a ``type Name = ...`` alias stands for, or ``None`` when ``annotation`` is not one."""
+    if isinstance(annotation, typing.TypeAliasType):
+        value: object = annotation.__value__  # pyright: ignore[reportAny] - an alias's value is any annotation
         return value
     return None
 
 
-def literal_values(tp: object) -> tuple[object, ...] | None:
-    return _args(tp) if _origin(tp) is Literal else None
+def literal_values(annotation: object) -> tuple[object, ...] | None:
+    return _args(annotation) if _origin(annotation) is Literal else None
 
 
-def annotated_parts(tp: object) -> tuple[object, tuple[object, ...]] | None:
-    if _origin(tp) is typing.Annotated:
-        args = _args(tp)
-        return args[0], args[1:]
-    return None
+def annotated_parts(annotation: object) -> tuple[object, tuple[object, ...]] | None:
+    if _origin(annotation) is not typing.Annotated:
+        return None
+
+    args = _args(annotation)
+    return args[0], args[1:]

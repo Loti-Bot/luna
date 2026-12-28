@@ -1,5 +1,4 @@
-//! Prisma's operations on top of an [`Executor`]. Requests and results are JSON, so the Python
-//! layer encodes and decodes them with msgspec in one call each.
+//! Prisma's operations on top of an [`Executor`], with JSON requests and results.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -91,18 +90,19 @@ enum Op {
     },
 }
 
-/// Runs one JSON request and returns the JSON result: a record or `null`, a list of records,
-/// or a count.
-pub async fn run(exec: &dyn Executor, schema: &Schema, request: &[u8]) -> Result<Vec<u8>> {
-    let request: Request = serde_json::from_slice(request).map_err(|e| DbError::query(e.to_string()))?;
+/// The JSON result is a record or `null`, a list of records, or a count.
+pub async fn run(executor: &dyn Executor, schema: &Schema, request: &[u8]) -> Result<Vec<u8>> {
+    let request: Request = serde_json::from_slice(request).map_err(|error| DbError::query(error.to_string()))?;
     let model = schema.model(&request.model)?;
+
     let result = match request.op {
         Op::FindUnique { filter, include } => {
-            let (filter, _) = unique(model, &filter)?;
+            let (filter, _) = parse_unique(model, &filter)?;
             let includes = Include::parse_all(schema, model, include.as_ref())?;
             let find = Find { filter, take: Some(1), ..Find::default() };
-            let rows = exec.find(model, &find).await?;
-            first(attach(exec, model, &rows, &includes).await?)
+
+            let rows = executor.find(model, &find).await?;
+            first(attach(executor, model, &rows, &includes).await?)
         }
         Op::FindFirst { filter, order_by, skip, include } => {
             let includes = Include::parse_all(schema, model, include.as_ref())?;
@@ -112,8 +112,9 @@ pub async fn run(exec: &dyn Executor, schema: &Schema, request: &[u8]) -> Result
                 skip,
                 take: Some(1),
             };
-            let rows = exec.find(model, &find).await?;
-            first(attach(exec, model, &rows, &includes).await?)
+
+            let rows = executor.find(model, &find).await?;
+            first(attach(executor, model, &rows, &includes).await?)
         }
         Op::FindMany { filter, order_by, skip, take, include } => {
             let includes = Include::parse_all(schema, model, include.as_ref())?;
@@ -123,82 +124,107 @@ pub async fn run(exec: &dyn Executor, schema: &Schema, request: &[u8]) -> Result
                 skip,
                 take,
             };
-            let rows = exec.find(model, &find).await?;
-            Json::Array(attach(exec, model, &rows, &includes).await?)
+
+            let rows = executor.find(model, &find).await?;
+            Json::Array(attach(executor, model, &rows, &includes).await?)
         }
-        Op::Count { filter } => Json::from(exec.count(model, &Filter::parse(model, filter.as_ref())?).await?),
-        Op::Create { data } => {
-            let row = decode(model, &data)?;
-            let mut rows = exec.insert(model, vec![row], false).await?;
-            encode(model, &rows.pop().ok_or_else(|| DbError::Backend("the insert returned no record".into()))?)
-        }
-        Op::CreateMany { data, skip_duplicates } => {
-            if data.is_empty() {
-                Json::from(0)
-            } else {
-                let rows = data.iter().map(|d| decode(model, d)).collect::<Result<Vec<_>>>()?;
-                Json::from(exec.insert(model, rows, skip_duplicates).await?.len())
-            }
-        }
-        Op::Update { filter, data } => {
-            let (filter, _) = unique(model, &filter)?;
-            let changes = Change::parse(model, &data)?;
-            let row = if changes.is_empty() {
-                exec.find(model, &Find { filter, take: Some(1), ..Find::default() }).await?.pop()
-            } else {
-                exec.update(model, &filter, &changes, Output::Rows).await?.rows.pop()
-            };
-            encode(model, &row.ok_or_else(|| not_found(model))?)
-        }
-        Op::UpdateMany { filter, data } => {
+        Op::Count { filter } => {
             let filter = Filter::parse(model, filter.as_ref())?;
-            let changes = Change::parse(model, &data)?;
-            let count = if changes.is_empty() {
-                exec.count(model, &filter).await?
-            } else {
-                exec.update(model, &filter, &changes, Output::Count).await?.count
-            };
-            Json::from(count)
+            Json::from(executor.count(model, &filter).await?)
         }
-        Op::Upsert { filter, create, update } => {
-            let (filter, key) = unique(model, &filter)?;
-            if conjuncts(&filter) != model.keys[key].len() {
-                return Err(DbError::query("upsert's where may only name the fields of one unique key"));
-            }
-            let mut row = decode(model, &create)?;
-            for (field, value) in filter.equalities() {
-                if row[field].is_null() && model.fields[field].auto {
-                    row[field] = value.clone();
-                } else if row[field] != *value {
-                    return Err(DbError::query(format!(
-                        "upsert: create has {} = {}, but where selects {}",
-                        model.fields[field].name,
-                        row[field].to_json(),
-                        value.to_json()
-                    )));
-                }
-            }
-            let changes = Change::parse(model, &update)?;
-            encode(model, &exec.upsert(model, key, row, &changes).await?)
+        Op::Create { data } => create(executor, model, &data).await?,
+        Op::CreateMany { data, skip_duplicates } => {
+            Json::from(create_many(executor, model, &data, skip_duplicates).await?)
         }
+        Op::Update { filter, data } => update(executor, model, &filter, &data).await?,
+        Op::UpdateMany { filter, data } => Json::from(update_many(executor, model, filter.as_ref(), &data).await?),
+        Op::Upsert { filter, create, update } => upsert(executor, model, &filter, &create, &update).await?,
         Op::Delete { filter } => {
-            let (filter, _) = unique(model, &filter)?;
-            let row = exec.delete(model, &filter, Output::Rows).await?.rows.pop();
-            encode(model, &row.ok_or_else(|| not_found(model))?)
+            let (filter, _) = parse_unique(model, &filter)?;
+            let deleted = executor.delete(model, &filter, Output::Rows).await?.rows.pop();
+            encode(model, &deleted.ok_or_else(|| not_found(model))?)
         }
         Op::DeleteMany { filter } => {
             let filter = Filter::parse(model, filter.as_ref())?;
-            Json::from(exec.delete(model, &filter, Output::Count).await?.count)
+            Json::from(executor.delete(model, &filter, Output::Count).await?.count)
         }
     };
-    serde_json::to_vec(&result).map_err(|e| DbError::Backend(e.to_string()))
+
+    serde_json::to_vec(&result).map_err(|error| DbError::Backend(error.to_string()))
+}
+
+async fn create(executor: &dyn Executor, model: &Model, data: &Json) -> Result<Json> {
+    let row = decode(model, data)?;
+    let created = executor.insert(model, vec![row], false).await?.pop();
+
+    Ok(encode(model, &created.ok_or_else(|| DbError::Backend("the insert returned no record".into()))?))
+}
+
+async fn create_many(executor: &dyn Executor, model: &Model, records: &[Json], skip_duplicates: bool) -> Result<usize> {
+    if records.is_empty() {
+        return Ok(0);
+    }
+
+    let rows = records.iter().map(|record| decode(model, record)).collect::<Result<Vec<_>>>()?;
+    Ok(executor.insert(model, rows, skip_duplicates).await?.len())
+}
+
+async fn update(executor: &dyn Executor, model: &Model, filter: &Json, data: &Json) -> Result<Json> {
+    let (filter, _) = parse_unique(model, filter)?;
+    let changes = Change::parse(model, data)?;
+
+    let updated = if changes.is_empty() {
+        executor.find(model, &Find { filter, take: Some(1), ..Find::default() }).await?.pop()
+    } else {
+        executor.update(model, &filter, &changes, Output::Rows).await?.rows.pop()
+    };
+
+    Ok(encode(model, &updated.ok_or_else(|| not_found(model))?))
+}
+
+async fn update_many(executor: &dyn Executor, model: &Model, filter: Option<&Json>, data: &Json) -> Result<u64> {
+    let filter = Filter::parse(model, filter)?;
+    let changes = Change::parse(model, data)?;
+
+    if changes.is_empty() {
+        return executor.count(model, &filter).await;
+    }
+
+    Ok(executor.update(model, &filter, &changes, Output::Count).await?.count)
+}
+
+async fn upsert(executor: &dyn Executor, model: &Model, filter: &Json, create: &Json, update: &Json) -> Result<Json> {
+    let (filter, key_index) = parse_unique(model, filter)?;
+    if conjunct_count(&filter) != model.keys[key_index].len() {
+        return Err(DbError::query("upsert's where may only name the fields of one unique key"));
+    }
+
+    let mut row = decode(model, create)?;
+    for (field, value) in filter.equalities() {
+        if row[field].is_null() && model.fields[field].auto {
+            row[field] = value.clone();
+            continue;
+        }
+
+        if row[field] != *value {
+            return Err(DbError::query(format!(
+                "upsert: create has {} = {}, but where selects {}",
+                model.fields[field].name,
+                row[field].to_json(),
+                value.to_json()
+            )));
+        }
+    }
+
+    let changes = Change::parse(model, update)?;
+    Ok(encode(model, &executor.upsert(model, key_index, row, &changes).await?))
 }
 
 fn not_found(model: &Model) -> DbError {
     DbError::NotFound { model: model.name.clone() }
 }
 
-fn conjuncts(filter: &Filter) -> usize {
+fn conjunct_count(filter: &Filter) -> usize {
     match filter {
         Filter::All => 0,
         Filter::And(parts) => parts.len(),
@@ -206,17 +232,18 @@ fn conjuncts(filter: &Filter) -> usize {
     }
 }
 
-/// Parses a `where` that must pin down at most one record: equality on every field of the
-/// primary key or of a unique constraint. Other conditions may be added alongside.
-fn unique(model: &Model, json: &Json) -> Result<(Filter, usize)> {
+/// Parses a `where` that must pin down at most one record, and returns the index in `model.keys`
+/// of the key it fixes. Conditions on other fields may be added alongside.
+fn parse_unique(model: &Model, json: &Json) -> Result<(Filter, usize)> {
     let filter = Filter::parse(model, Some(json))?;
-    let eq = filter.equalities();
-    for (i, key) in model.keys.iter().enumerate() {
-        if key.iter().all(|f| eq.iter().any(|(e, _)| e == f)) {
-            return Ok((filter, i));
-        }
+
+    let equalities = filter.equalities();
+    let is_fixed = |field: &usize| equalities.iter().any(|(fixed, _)| fixed == field);
+    if let Some(key_index) = model.keys.iter().position(|key| key.iter().all(is_fixed)) {
+        return Ok((filter, key_index));
     }
-    let keys: Vec<String> = model.keys.iter().map(|k| format!("({})", model.names(k).join(", "))).collect();
+
+    let keys: Vec<String> = model.keys.iter().map(|key| format!("({})", model.names(key).join(", "))).collect();
     Err(DbError::query(format!(
         "where must select one {} by equality on a unique key: {}",
         model.name,
@@ -225,34 +252,40 @@ fn unique(model: &Model, json: &Json) -> Result<(Filter, usize)> {
 }
 
 fn decode(model: &Model, json: &Json) -> Result<Row> {
-    let Json::Object(map) = json else {
+    let Json::Object(record) = json else {
         return Err(DbError::query(format!("{} data must be a record, got {json}", model.name)));
     };
+
     // Relation fields come along when a loaded record is written back; they are not stored.
-    let unknown = map.keys().find(|k| !model.fields.iter().any(|f| &f.column == *k) && !model.is_relation_column(k));
+    let unknown = record
+        .keys()
+        .find(|column| !model.fields.iter().any(|field| field.column == **column) && !model.is_relation_column(column));
     if let Some(unknown) = unknown {
         return Err(DbError::query(format!("{} has no column {unknown:?}", model.name)));
     }
+
     let mut row = Vec::with_capacity(model.fields.len());
-    for (i, f) in model.fields.iter().enumerate() {
-        let value = match map.get(&f.column) {
-            Some(v) => Value::from_json(f, v)?,
-            None if f.auto || f.nullable => Value::Null,
-            None => model.defaults[i]
+    for (field, default) in model.fields.iter().zip(&model.defaults) {
+        let value = match record.get(&field.column) {
+            Some(json) => Value::from_json(field, json)?,
+            None if field.auto || field.nullable => Value::Null,
+            None => default
                 .clone()
-                .ok_or_else(|| DbError::query(format!("{} is missing field {}", model.name, f.name)))?,
+                .ok_or_else(|| DbError::query(format!("{} is missing field {}", model.name, field.name)))?,
         };
-        row.push(if f.auto && value == Value::Int(0) { Value::Null } else { value });
+        row.push(if field.auto && value == Value::Int(0) { Value::Null } else { value });
     }
+
     Ok(row)
 }
 
 pub(crate) fn encode(model: &Model, row: &Row) -> Json {
-    let mut map = Map::with_capacity(row.len());
-    for (f, v) in model.fields.iter().zip(row) {
-        map.insert(f.column.clone(), v.to_json());
+    let mut record = Map::with_capacity(row.len());
+    for (field, value) in model.fields.iter().zip(row) {
+        record.insert(field.column.clone(), value.to_json());
     }
-    Json::Object(map)
+
+    Json::Object(record)
 }
 
 fn first(records: Vec<Json>) -> Json {
@@ -262,8 +295,7 @@ fn first(records: Vec<Json>) -> Json {
 /// Keys per `IN` query when loading a relation, to stay inside every backend's parameter limit.
 const INCLUDE_BATCH: usize = 500;
 
-/// One relation to load: which records, in what order, how many per parent, and what to load
-/// on them in turn.
+/// `skip` and `take` count per parent record.
 struct Include<'s> {
     relation: &'s Relation,
     target: &'s Model,
@@ -278,7 +310,7 @@ impl<'s> Include<'s> {
     fn parse_all(schema: &'s Schema, model: &'s Model, json: Option<&Json>) -> Result<Vec<Self>> {
         match json {
             None | Some(Json::Null) => Ok(Vec::new()),
-            Some(Json::Array(items)) => items.iter().map(|i| Self::parse(schema, model, i)).collect(),
+            Some(Json::Array(includes)) => includes.iter().map(|include| Self::parse(schema, model, include)).collect(),
             Some(other) => Err(DbError::query(format!("include must be a list, got {other}"))),
         }
     }
@@ -286,106 +318,123 @@ impl<'s> Include<'s> {
     fn parse(schema: &'s Schema, model: &'s Model, json: &Json) -> Result<Self> {
         let (name, options) = match json {
             Json::String(name) => (name.as_str(), None),
-            Json::Object(map) => match map.get("relation") {
-                Some(Json::String(name)) => (name.as_str(), Some(map)),
+            Json::Object(options) => match options.get("relation") {
+                Some(Json::String(name)) => (name.as_str(), Some(options)),
                 _ => return Err(DbError::query("an include needs a \"relation\" name")),
             },
             other => return Err(DbError::query(format!("an include is a relation name or a mapping, got {other}"))),
         };
+
         let relation = model.relation(name)?;
         let target = &schema.models[relation.target];
-        let get = |key: &str| options.and_then(|o| o.get(key));
-        let count = |key: &str| -> Result<Option<usize>> {
-            get(key)
-                .filter(|v| !v.is_null())
-                .map(|v| {
-                    v.as_u64()
-                        .and_then(|n| usize::try_from(n).ok())
-                        .ok_or_else(|| DbError::query(format!("{key} must be a count")))
-                })
-                .transpose()
+
+        let option = |key: &str| options.and_then(|options| options.get(key));
+        let count_option = |key: &str| -> Result<Option<usize>> {
+            let Some(json) = option(key).filter(|json| !json.is_null()) else { return Ok(None) };
+
+            json.as_u64()
+                .and_then(|count| usize::try_from(count).ok())
+                .map(Some)
+                .ok_or_else(|| DbError::query(format!("{key} must be a count")))
         };
+
         Ok(Self {
             relation,
             target,
-            filter: Filter::parse(target, get("where"))?,
-            order: Find::parse_order(target, get("order_by"))?,
-            skip: count("skip")?.unwrap_or(0),
-            take: if relation.many { count("take")? } else { Some(1) },
-            children: Self::parse_all(schema, target, get("include"))?,
+            filter: Filter::parse(target, option("where"))?,
+            order: Find::parse_order(target, option("order_by"))?,
+            skip: count_option("skip")?.unwrap_or(0),
+            take: if relation.many { count_option("take")? } else { Some(1) },
+            children: Self::parse_all(schema, target, option("include"))?,
         })
     }
 
-    /// Records of the target whose remote key is one of `keys`, and that pass the include's filter.
-    fn by_keys(&self, keys: &[Vec<Value>]) -> Find {
+    /// Selects target records whose remote key is one of `keys` and that pass the include's filter.
+    fn find_by_keys(&self, keys: &[Vec<Value>]) -> Find {
         let by_key = match self.relation.remote.as_slice() {
             [field] => {
-                Filter::In { field: *field, values: keys.iter().map(|k| k[0].clone()).collect(), negated: false }
+                Filter::In { field: *field, values: keys.iter().map(|key| key[0].clone()).collect(), negated: false }
             }
-            fields => Filter::Or(
-                keys.iter()
-                    .map(|k| {
-                        let parts = fields.iter().zip(k);
-                        Filter::and(
-                            parts
-                                .map(|(&f, v)| Filter::Compare { field: f, op: CmpOp::Eq, value: v.clone() })
-                                .collect(),
-                        )
-                    })
-                    .collect(),
-            ),
+            fields => Filter::Or(keys.iter().map(|key| key_filter(fields, key)).collect()),
         };
+
         Find { filter: Filter::and(vec![by_key, self.filter.clone()]), order: self.order.clone(), ..Find::default() }
     }
+
+    /// The target records related to any of `rows`, in the include's order.
+    async fn load(&self, executor: &dyn Executor, rows: &[Row]) -> Result<Vec<Row>> {
+        let local = &self.relation.local;
+        let mut seen = HashSet::new();
+        let keys: Vec<Vec<Value>> = rows
+            .iter()
+            .filter(|row| KeyPart::key(row, local).is_some_and(|key| seen.insert(key)))
+            .map(|row| local.iter().map(|&field| row[field].clone()).collect())
+            .collect();
+
+        let mut related = Vec::new();
+        for batch in keys.chunks(INCLUDE_BATCH) {
+            related.extend(executor.find(self.target, &self.find_by_keys(batch)).await?);
+        }
+
+        // Each batch is ordered on its own.
+        if keys.len() > INCLUDE_BATCH {
+            let order = Find { order: self.order.clone(), ..Find::default() }.full_order(self.target);
+            related.sort_by(|left, right| eval::compare_rows(&order, left, right));
+        }
+
+        Ok(related)
+    }
+}
+
+fn key_filter(fields: &[usize], key: &[Value]) -> Filter {
+    let conditions = fields.iter().zip(key);
+
+    Filter::and(
+        conditions.map(|(&field, value)| Filter::Compare { field, op: CmpOp::Eq, value: value.clone() }).collect(),
+    )
 }
 
 type Loading<'a> = Pin<Box<dyn Future<Output = Result<Vec<Json>>> + Send + 'a>>;
 
-/// Encodes `rows`, then loads each include with one query per batch of distinct keys and hands
-/// every record its related records. Boxed because includes nest.
-fn attach<'a>(exec: &'a dyn Executor, model: &'a Model, rows: &'a [Row], includes: &'a [Include<'a>]) -> Loading<'a> {
+/// Encodes `rows` and hands every record its related records. Boxed because includes nest.
+fn attach<'a>(
+    executor: &'a dyn Executor,
+    model: &'a Model,
+    rows: &'a [Row],
+    includes: &'a [Include<'a>],
+) -> Loading<'a> {
     Box::pin(async move {
-        let mut out: Vec<Json> = rows.iter().map(|r| encode(model, r)).collect();
-        for inc in includes {
-            let rel = inc.relation;
-            let mut seen = HashSet::new();
-            let keys: Vec<Vec<Value>> = rows
-                .iter()
-                .filter(|r| KeyPart::key(r, &rel.local).is_some_and(|k| seen.insert(k)))
-                .map(|r| rel.local.iter().map(|&f| r[f].clone()).collect())
-                .collect();
-            let mut related = Vec::new();
-            for batch in keys.chunks(INCLUDE_BATCH) {
-                related.extend(exec.find(inc.target, &inc.by_keys(batch)).await?);
-            }
-            if keys.len() > INCLUDE_BATCH {
-                let order = Find { order: inc.order.clone(), ..Find::default() }.full_order(inc.target);
-                related.sort_by(|a, b| eval::compare_rows(&order, a, b));
-            }
-            let encoded = attach(exec, inc.target, &related, &inc.children).await?;
-            let mut groups: HashMap<Vec<KeyPart>, Vec<usize>> = HashMap::new();
-            for (i, r) in related.iter().enumerate() {
-                if let Some(k) = KeyPart::key(r, &rel.remote) {
-                    groups.entry(k).or_default().push(i);
+        let mut records: Vec<Json> = rows.iter().map(|row| encode(model, row)).collect();
+
+        for include in includes {
+            let relation = include.relation;
+            let related = include.load(executor, rows).await?;
+            let encoded = attach(executor, include.target, &related, &include.children).await?;
+
+            let mut positions_by_key: HashMap<Vec<KeyPart>, Vec<usize>> = HashMap::new();
+            for (position, related_row) in related.iter().enumerate() {
+                if let Some(key) = KeyPart::key(related_row, &relation.remote) {
+                    positions_by_key.entry(key).or_default().push(position);
                 }
             }
-            for (row, record) in rows.iter().zip(out.iter_mut()) {
-                let mut items: Vec<Json> = KeyPart::key(row, &rel.local)
-                    .and_then(|k| groups.get(&k))
-                    .map(|idx| {
-                        idx.iter()
-                            .skip(inc.skip)
-                            .take(inc.take.unwrap_or(usize::MAX))
-                            .map(|&i| encoded[i].clone())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let value = if rel.many { Json::Array(items) } else { items.pop().unwrap_or(Json::Null) };
-                if let Json::Object(map) = record {
-                    map.insert(rel.column.clone(), value);
+
+            for (row, record) in rows.iter().zip(&mut records) {
+                let positions = KeyPart::key(row, &relation.local).and_then(|key| positions_by_key.get(&key));
+                let mut children: Vec<Json> = positions
+                    .into_iter()
+                    .flatten()
+                    .skip(include.skip)
+                    .take(include.take.unwrap_or(usize::MAX))
+                    .map(|&position| encoded[position].clone())
+                    .collect();
+
+                let attached = if relation.many { Json::Array(children) } else { children.pop().unwrap_or(Json::Null) };
+                if let Json::Object(fields) = record {
+                    fields.insert(relation.column.clone(), attached);
                 }
             }
         }
-        Ok(out)
+
+        Ok(records)
     })
 }

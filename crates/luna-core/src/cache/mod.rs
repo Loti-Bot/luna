@@ -1,7 +1,4 @@
-//! Gateway-fed cache with per-resource policies.
-//!
-//! Presences are never cached; they are the largest and fastest-changing payloads Discord
-//! sends and bots that need them can listen for `PRESENCE_UPDATE` directly.
+//! Gateway-fed cache with per-resource policies. Presences are never cached: they are large and change constantly.
 
 pub mod models;
 mod policy;
@@ -61,13 +58,12 @@ impl ResourceKind {
     }
 
     #[must_use]
-    pub fn parse(s: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|k| k.as_str() == s)
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.as_str() == name)
     }
 }
 
-/// Owned copy of the cache contents, written to snapshots. Each value carries its age in
-/// seconds so TTLs continue across restarts.
+/// Each value carries its age in seconds so TTLs continue across restarts.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct CacheDump {
     pub current_user: Option<User>,
@@ -86,8 +82,7 @@ pub struct Cache {
     clock: Clock,
     policy: RwLock<CachePolicy>,
     current_user: RwLock<Option<Arc<User>>>,
-    /// The current user's id, or 0 before READY. Its members are pinned so permission checks
-    /// for the bot keep working however full the member cache gets.
+    /// 0 before READY. The bot's own members are pinned so its permission checks survive a full member cache.
     self_id: AtomicU64,
     pub guilds: Store<u64, Guild>,
     pub channels: Store<u64, Channel>,
@@ -104,9 +99,9 @@ pub struct Cache {
 
 fn decode<'a, T: Deserialize<'a>>(event: &str, data: &'a RawValue) -> Option<T> {
     match serde_json::from_str(data.get()) {
-        Ok(v) => Some(v),
-        Err(e) => {
-            tracing::debug!(event, error = %e, "cache skipped an event it could not parse");
+        Ok(payload) => Some(payload),
+        Err(error) => {
+            tracing::debug!(event, %error, "cache skipped an event it could not parse");
             None
         }
     }
@@ -120,11 +115,11 @@ impl Cache {
             guilds: Store::new(policy.guilds),
             channels: Store::new(policy.channels),
             roles: Store::new(policy.roles),
-            emojis: Store::grouped(policy.emojis, |_, e| e.guild_id),
+            emojis: Store::grouped(policy.emojis, |_, emoji| emoji.guild_id),
             users: Store::new(policy.users),
-            members: Store::grouped(policy.members, |&(g, _), _| g),
+            members: Store::grouped(policy.members, |&(guild_id, _), _| guild_id),
             messages: Store::new(policy.messages),
-            voice_states: Store::grouped(policy.voice_states, |&(g, _), _| g),
+            voice_states: Store::grouped(policy.voice_states, |&(guild_id, _), _| guild_id),
             policy: RwLock::new(policy),
             current_user: RwLock::new(None),
             self_id: AtomicU64::new(0),
@@ -147,6 +142,7 @@ impl Cache {
     /// Applies a new policy immediately: disabled stores are cleared, shrunk ones evicted.
     pub fn set_policy(&self, policy: CachePolicy) {
         let now = self.now();
+
         self.guilds.set_policy(policy.guilds, now);
         self.channels.set_policy(policy.channels, now);
         self.roles.set_policy(policy.roles, now);
@@ -155,12 +151,14 @@ impl Cache {
         self.members.set_policy(policy.members, now);
         self.messages.set_policy(policy.messages, now);
         self.voice_states.set_policy(policy.voice_states, now);
+
         if let Some(allowed) = &policy.member_guilds {
-            self.members.retain(|(g, _), _| allowed.contains(g));
+            self.members.retain(|(guild_id, _), _| allowed.contains(guild_id));
         }
         if !policy.messages.enabled || policy.messages_per_channel.is_none() {
             self.channel_messages.lock().clear();
         }
+
         *self.policy.write() = policy;
     }
 
@@ -176,42 +174,44 @@ impl Cache {
 
     #[must_use]
     pub fn guild_channel_ids(&self, guild_id: u64) -> Vec<u64> {
-        self.guild_channels.lock().get(&guild_id).map(|s| s.iter().copied().collect()).unwrap_or_default()
+        self.guild_channels.lock().get(&guild_id).map(|ids| ids.iter().copied().collect()).unwrap_or_default()
     }
 
     #[must_use]
     pub fn guild_role_ids(&self, guild_id: u64) -> Vec<u64> {
-        self.guild_roles.lock().get(&guild_id).map(|s| s.iter().copied().collect()).unwrap_or_default()
+        self.guild_roles.lock().get(&guild_id).map(|ids| ids.iter().copied().collect()).unwrap_or_default()
     }
 
     #[must_use]
     pub fn guild_ids(&self) -> Vec<u64> {
-        self.guilds.filter_values(|_| true).iter().map(|g| g.id).collect()
+        self.guilds.filter_values(|_| true).iter().map(|guild| guild.id).collect()
     }
 
     fn put_channel(&self, channel: Channel, now: u32) {
         if !self.channels.enabled() {
             return;
         }
-        if let Some(g) = channel.guild_id.map(Id::get) {
-            self.guild_channels.lock().entry(g).or_default().insert(channel.id);
+
+        if let Some(guild_id) = channel.guild_id.map(Id::get) {
+            self.guild_channels.lock().entry(guild_id).or_default().insert(channel.id);
         }
         self.channels.insert(channel.id, channel, now);
     }
 
-    fn drop_channel(&self, id: u64) {
-        if let Some(c) = self.channels.remove(&id)
-            && let Some(g) = c.guild_id.map(Id::get)
-            && let Some(set) = self.guild_channels.lock().get_mut(&g)
+    fn drop_channel(&self, channel_id: u64) {
+        if let Some(channel) = self.channels.remove(&channel_id)
+            && let Some(guild_id) = channel.guild_id.map(Id::get)
+            && let Some(channel_ids) = self.guild_channels.lock().get_mut(&guild_id)
         {
-            set.remove(&id);
+            channel_ids.remove(&channel_id);
         }
-        if let Some(ids) = self.channel_messages.lock().remove(&id) {
-            for m in ids {
-                self.messages.remove(&m);
+
+        if let Some(message_ids) = self.channel_messages.lock().remove(&channel_id) {
+            for message_id in message_ids {
+                self.messages.remove(&message_id);
             }
         } else {
-            self.messages.retain(|_, m| m.channel_id != id);
+            self.messages.retain(|_, message| message.channel_id != channel_id);
         }
     }
 
@@ -219,23 +219,35 @@ impl Cache {
         if !self.roles.enabled() {
             return;
         }
+
         self.guild_roles.lock().entry(role.guild_id).or_default().insert(role.id);
         self.roles.insert(role.id, role, now);
     }
 
+    fn replace_emojis(&self, guild_id: u64, emojis: Vec<wire::WireEmoji>, now: u32) {
+        self.emojis.remove_group(guild_id);
+
+        for emoji in emojis.into_iter().filter_map(|emoji| emoji.into_model(guild_id)) {
+            self.emojis.insert(emoji.id, emoji, now);
+        }
+    }
+
     fn put_user(&self, user: User, now: u32) {
-        if self.users.peek(&user.id).is_some_and(|u| *u == user) {
+        if self.users.peek(&user.id).is_some_and(|cached| *cached == user) {
             return;
         }
+
         self.users.insert(user.id, user, now);
     }
 
     fn member_allowed(&self, guild_id: u64) -> bool {
-        self.members.enabled() && self.policy.read().member_guilds.as_ref().is_none_or(|g| g.contains(&guild_id))
+        self.members.enabled()
+            && self.policy.read().member_guilds.as_ref().is_none_or(|allowed| allowed.contains(&guild_id))
     }
 
-    fn put_member(&self, wire: wire::WireMember, guild_id: u64, user_id: Option<u64>, now: u32) {
-        let Some((member, user)) = wire.into_model(guild_id, user_id) else { return };
+    fn put_member(&self, payload: wire::WireMember, guild_id: u64, user_id: Option<u64>, now: u32) {
+        let Some((member, user)) = payload.into_model(guild_id, user_id) else { return };
+
         if let Some(user) = user {
             self.put_user(user, now);
         }
@@ -254,63 +266,70 @@ impl Cache {
     /// [`Cache::put_member`] for a whole member list, batching the store writes.
     fn put_members(&self, members: Vec<wire::WireMember>, guild_id: u64, now: u32) {
         let self_id = self.self_id.load(Ordering::Relaxed);
-        let allowed = self.member_allowed(guild_id);
+        let is_allowed = self.member_allowed(guild_id);
         let mut users = Vec::with_capacity(members.len());
-        let mut kept = Vec::with_capacity(if allowed { members.len() } else { 0 });
-        for wire in members {
-            let Some((member, user)) = wire.into_model(guild_id, None) else { continue };
-            users.extend(user.map(|u| (u.id, u)));
+        let mut kept_members = Vec::with_capacity(if is_allowed { members.len() } else { 0 });
+
+        for payload in members {
+            let Some((member, user)) = payload.into_model(guild_id, None) else { continue };
+            users.extend(user.map(|user| (user.id, user)));
+
             if member.user_id == self_id || member.guild_id != guild_id {
                 // Rare cases keep the per-member path: the pin, and a member naming another guild.
                 self.put_member_model(member, now);
-            } else if allowed {
-                kept.push(((member.guild_id, member.user_id), member));
+            } else if is_allowed {
+                kept_members.push(((member.guild_id, member.user_id), member));
             }
         }
+
         self.users.insert_many(users, now, |old, new| old == new);
-        self.members.insert_many(kept, now, |_, _| false);
+        self.members.insert_many(kept_members, now, |_, _| false);
     }
 
-    fn put_message(&self, msg: Message, now: u32) {
+    fn put_message(&self, message: Message, now: u32) {
         if !self.messages.enabled() {
             return;
         }
-        let per_channel = self.policy.read().messages_per_channel;
-        if let Some(cap) = per_channel {
-            let mut index = self.channel_messages.lock();
-            let ids = index.entry(msg.channel_id).or_default();
-            if !ids.contains(&msg.id) {
-                ids.push_back(msg.id);
+
+        let messages_per_channel = self.policy.read().messages_per_channel;
+        if let Some(message_cap) = messages_per_channel {
+            let mut channel_messages = self.channel_messages.lock();
+            let message_ids = channel_messages.entry(message.channel_id).or_default();
+            if !message_ids.contains(&message.id) {
+                message_ids.push_back(message.id);
             }
-            while ids.len() > cap {
-                if let Some(old) = ids.pop_front() {
-                    self.messages.remove(&old);
-                }
-            }
+            self.drop_oldest_messages(message_ids, message_cap);
         }
-        self.messages.insert(msg.id, msg, now);
+        self.messages.insert(message.id, message, now);
     }
 
-    fn remove_guild(&self, guild_id: u64) {
-        self.guilds.remove(&guild_id);
-        let channels = self.guild_channels.lock().remove(&guild_id).unwrap_or_default();
-        for c in channels {
-            self.drop_channel(c);
+    fn drop_oldest_messages(&self, message_ids: &mut VecDeque<u64>, message_cap: usize) {
+        while message_ids.len() > message_cap
+            && let Some(oldest_id) = message_ids.pop_front()
+        {
+            self.messages.remove(&oldest_id);
         }
-        self.channels.retain(|_, c| c.guild_id.map(Id::get) != Some(guild_id));
-        let roles = self.guild_roles.lock().remove(&guild_id).unwrap_or_default();
-        for r in roles {
-            self.roles.remove(&r);
-        }
-        self.emojis.remove_group(guild_id);
-        self.members.remove_group(guild_id);
-        self.voice_states.remove_group(guild_id);
-        self.messages.retain(|_, m| m.guild_id.map(Id::get) != Some(guild_id));
     }
 
     /// Drops everything belonging to a guild, for bots that only need some guilds cached.
     pub fn evict_guild(&self, guild_id: u64) {
-        self.remove_guild(guild_id);
+        self.guilds.remove(&guild_id);
+
+        let channel_ids = self.guild_channels.lock().remove(&guild_id).unwrap_or_default();
+        for channel_id in channel_ids {
+            self.drop_channel(channel_id);
+        }
+        self.channels.retain(|_, channel| channel.guild_id.map(Id::get) != Some(guild_id));
+
+        let role_ids = self.guild_roles.lock().remove(&guild_id).unwrap_or_default();
+        for role_id in role_ids {
+            self.roles.remove(&role_id);
+        }
+
+        self.emojis.remove_group(guild_id);
+        self.members.remove_group(guild_id);
+        self.voice_states.remove_group(guild_id);
+        self.messages.retain(|_, message| message.guild_id.map(Id::get) != Some(guild_id));
     }
 
     /// Computes a member's permissions from cached roles and overwrites, following
@@ -327,210 +346,233 @@ impl Cache {
         if guild.owner_id == user_id {
             return Some(u64::MAX);
         }
+
         let member = self.members.peek(&(guild_id, user_id))?;
-        let mut perms = self.roles.peek(&guild_id)?.permissions;
-        for role in member.roles.iter().filter_map(|r| self.roles.peek(r)) {
-            perms |= role.permissions;
+        // The `@everyone` role has the guild's own id.
+        let mut permissions = self.roles.peek(&guild_id)?.permissions;
+        for role in member.roles.iter().filter_map(|role_id| self.roles.peek(role_id)) {
+            permissions |= role.permissions;
         }
-        if perms & ADMINISTRATOR != 0 {
+        if permissions & ADMINISTRATOR != 0 {
             return Some(u64::MAX);
         }
+
         if let Some(channel_id) = channel_id {
             let mut channel = self.channels.peek(&channel_id)?;
             if THREAD_KINDS.contains(&channel.kind) {
                 channel = self.channels.peek(&channel.parent_id?.get())?;
             }
-            let find = |id: u64| channel.overwrites.iter().find(|o| o.id == id);
-            if let Some(o) = find(guild_id) {
-                perms = (perms & !o.deny) | o.allow;
-            }
-            let (mut allow, mut deny) = (0, 0);
-            for o in channel.overwrites.iter().filter(|o| o.kind == 0 && member.roles.contains(&o.id)) {
-                allow |= o.allow;
-                deny |= o.deny;
-            }
-            perms = (perms & !deny) | allow;
-            if let Some(o) = channel.overwrites.iter().find(|o| o.kind == 1 && o.id == user_id) {
-                perms = (perms & !o.deny) | o.allow;
-            }
+            permissions = apply_overwrites(permissions, &channel.overwrites, guild_id, user_id, &member.roles);
         }
+
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+            .map_or(0, |elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX));
         if member.communication_disabled_until.is_some_and(|until| until > now_ms) {
-            perms &= VIEW_CHANNEL | READ_MESSAGE_HISTORY;
+            permissions &= VIEW_CHANNEL | READ_MESSAGE_HISTORY;
         }
-        Some(perms)
+
+        Some(permissions)
     }
 
     /// Updates the cache from one dispatch. Unknown or malformed events are ignored.
-    #[expect(clippy::too_many_lines)]
     pub fn apply(&self, event: &str, data: &RawValue) {
         let now = self.now();
+
         match event {
             "READY" => {
-                if let Some(r) = decode::<wire::Ready>(event, data) {
-                    let user = r.user.into_model();
-                    self.set_current_user(user.clone());
-                    self.put_user(user, now);
-                }
+                let Some(ready) = decode::<wire::Ready>(event, data) else { return };
+                self.apply_current_user(ready.user, now);
             }
             "USER_UPDATE" => {
-                if let Some(u) = decode::<wire::WireUser>(event, data) {
-                    let user = u.into_model();
-                    self.set_current_user(user.clone());
-                    self.put_user(user, now);
-                }
+                let Some(user) = decode::<wire::WireUser>(event, data) else { return };
+                self.apply_current_user(user, now);
             }
             "GUILD_CREATE" | "GUILD_UPDATE" => {
-                let Some(mut g) = decode::<wire::WireGuild>(event, data) else { return };
-                let id = g.id.0;
-                let base = self.guilds.peek(&id);
-                self.guilds.insert(id, g.guild(base.as_deref()), now);
-                for c in g.channels.take().into_iter().flatten().chain(g.threads.take().into_iter().flatten()) {
-                    self.put_channel(c.into_model(Some(id)), now);
-                }
-                if let Some(roles) = g.roles.take() {
-                    for r in roles {
-                        self.put_role(r.into_model(id), now);
-                    }
-                }
-                if let Some(emojis) = g.emojis.take() {
-                    self.emojis.remove_group(id);
-                    for e in emojis.into_iter().filter_map(|e| e.into_model(id)) {
-                        self.emojis.insert(e.id, e, now);
-                    }
-                }
-                for vs in g.voice_states.take().into_iter().flatten() {
-                    if vs.channel_id.is_some() {
-                        let state = vs.to_model(id);
-                        self.voice_states.insert((id, state.user_id), state, now);
-                    }
-                }
-                if let Some(members) = g.members.take() {
-                    self.put_members(members, id, now);
-                }
+                let Some(guild) = decode::<wire::WireGuild>(event, data) else { return };
+                self.apply_guild(guild, now);
             }
             "GUILD_DELETE" => {
-                let Some(d) = decode::<wire::GuildDelete>(event, data) else { return };
-                if d.unavailable == Some(true) {
-                    self.guilds.update(&d.id.0, now, |g| Guild { unavailable: true, ..g.clone() });
-                } else {
-                    self.remove_guild(d.id.0);
-                }
+                let Some(deleted) = decode::<wire::GuildDelete>(event, data) else { return };
+                self.apply_guild_delete(&deleted, now);
             }
             "CHANNEL_CREATE" | "CHANNEL_UPDATE" | "THREAD_CREATE" | "THREAD_UPDATE" => {
-                if let Some(c) = decode::<wire::WireChannel>(event, data) {
-                    self.put_channel(c.into_model(None), now);
-                }
+                let Some(channel) = decode::<wire::WireChannel>(event, data) else { return };
+                self.put_channel(channel.into_model(None), now);
             }
             "CHANNEL_DELETE" | "THREAD_DELETE" => {
-                if let Some(c) = decode::<wire::IdOnly>(event, data) {
-                    self.drop_channel(c.id.0);
-                }
+                let Some(channel) = decode::<wire::IdOnly>(event, data) else { return };
+                self.drop_channel(channel.id.0);
             }
             "GUILD_ROLE_CREATE" | "GUILD_ROLE_UPDATE" => {
-                if let Some(r) = decode::<wire::RoleEvent>(event, data) {
-                    self.put_role(r.role.into_model(r.guild_id.0), now);
-                }
+                let Some(payload) = decode::<wire::RoleEvent>(event, data) else { return };
+                self.put_role(payload.role.into_model(payload.guild_id.0), now);
             }
             "GUILD_ROLE_DELETE" => {
-                if let Some(r) = decode::<wire::RoleDelete>(event, data) {
-                    self.roles.remove(&r.role_id.0);
-                    if let Some(set) = self.guild_roles.lock().get_mut(&r.guild_id.0) {
-                        set.remove(&r.role_id.0);
-                    }
-                }
+                let Some(deleted) = decode::<wire::RoleDelete>(event, data) else { return };
+                self.apply_role_delete(&deleted);
             }
             "GUILD_EMOJIS_UPDATE" => {
-                if let Some(e) = decode::<wire::EmojisUpdate>(event, data) {
-                    let g = e.guild_id.0;
-                    self.emojis.remove_group(g);
-                    for emoji in e.emojis.into_iter().filter_map(|x| x.into_model(g)) {
-                        self.emojis.insert(emoji.id, emoji, now);
-                    }
-                }
+                let Some(payload) = decode::<wire::EmojisUpdate>(event, data) else { return };
+                self.replace_emojis(payload.guild_id.0, payload.emojis, now);
             }
             "GUILD_MEMBER_ADD" | "GUILD_MEMBER_UPDATE" => {
-                let Some(m) = decode::<wire::WireMember>(event, data) else { return };
-                let Some(g) = m.guild_id.map(|g| g.0) else { return };
+                let Some(member) = decode::<wire::WireMember>(event, data) else { return };
+                let Some(guild_id) = member.guild_id.map(|id| id.0) else { return };
+
                 if event == "GUILD_MEMBER_ADD" {
-                    self.guilds
-                        .update(&g, now, |x| Guild { member_count: x.member_count.saturating_add(1), ..x.clone() });
+                    self.update_member_count(guild_id, now, |member_count| member_count.saturating_add(1));
                 }
-                self.put_member(m, g, None, now);
+                self.put_member(member, guild_id, None, now);
             }
             "GUILD_MEMBER_REMOVE" => {
-                if let Some(r) = decode::<wire::MemberRemove>(event, data) {
-                    let g = r.guild_id.0;
-                    self.members.remove(&(g, r.user.id.0));
-                    self.guilds
-                        .update(&g, now, |x| Guild { member_count: x.member_count.saturating_sub(1), ..x.clone() });
-                }
+                let Some(removed) = decode::<wire::MemberRemove>(event, data) else { return };
+                let guild_id = removed.guild_id.0;
+
+                self.members.remove(&(guild_id, removed.user.id.0));
+                self.update_member_count(guild_id, now, |member_count| member_count.saturating_sub(1));
             }
             "GUILD_MEMBERS_CHUNK" => {
-                if let Some(c) = decode::<wire::MembersChunk>(event, data) {
-                    self.put_members(c.members, c.guild_id.0, now);
-                }
+                let Some(chunk) = decode::<wire::MembersChunk>(event, data) else { return };
+                self.put_members(chunk.members, chunk.guild_id.0, now);
             }
             "MESSAGE_CREATE" | "MESSAGE_UPDATE" => {
-                let Some(mut m) = decode::<wire::WireMessage>(event, data) else { return };
-                let keep_content = self.policy.read().message_content;
-                let base = self.messages.peek(&m.id.0);
-                if event == "MESSAGE_UPDATE" && base.is_none() && m.author.is_none() {
-                    return;
-                }
-                if let Some(msg) = m.merge(base.as_deref(), keep_content) {
-                    self.put_message(msg, now);
-                }
-                let author_id = m.author.as_ref().map(|a| a.id.0);
-                if let (Some(member), Some(g)) = (m.member.take(), m.guild_id) {
-                    self.put_member(member, g.0, author_id, now);
-                }
-                if let Some(author) = m.author.take() {
-                    self.put_user(author.into_model(), now);
-                }
+                let Some(message) = decode::<wire::WireMessage>(event, data) else { return };
+                self.apply_message(event, message, now);
             }
             "MESSAGE_DELETE" => {
-                if let Some(d) = decode::<wire::MessageDelete>(event, data) {
-                    self.messages.remove(&d.id.0);
-                    if let Some(ids) = self.channel_messages.lock().get_mut(&d.channel_id.0) {
-                        ids.retain(|i| *i != d.id.0);
-                    }
-                }
+                let Some(deleted) = decode::<wire::MessageDelete>(event, data) else { return };
+                self.apply_message_delete(&deleted);
             }
             "MESSAGE_DELETE_BULK" => {
-                if let Some(d) = decode::<wire::MessageDeleteBulk>(event, data) {
-                    let ids: HashSet<u64> = d.ids.iter().map(|i| i.0).collect();
-                    for id in &ids {
-                        self.messages.remove(id);
-                    }
-                    if let Some(index) = self.channel_messages.lock().get_mut(&d.channel_id.0) {
-                        index.retain(|i| !ids.contains(i));
-                    }
-                }
+                let Some(deleted) = decode::<wire::MessageDeleteBulk>(event, data) else { return };
+                self.apply_message_delete_bulk(&deleted);
             }
             "VOICE_STATE_UPDATE" => {
-                let Some(vs) = decode::<wire::WireVoiceState>(event, data) else { return };
-                let Some(g) = vs.guild_id.map(|g| g.0) else { return };
-                if vs.channel_id.is_some() {
-                    let state = vs.to_model(g);
-                    self.voice_states.insert((g, state.user_id), state, now);
-                } else {
-                    self.voice_states.remove(&(g, vs.user_id.0));
-                }
-                if let Some(member) = vs.member {
-                    self.put_member(member, g, Some(vs.user_id.0), now);
-                }
+                let Some(voice_state) = decode::<wire::WireVoiceState>(event, data) else { return };
+                self.apply_voice_state(voice_state, now);
             }
             _ => {}
+        }
+    }
+
+    fn apply_current_user(&self, payload: wire::WireUser, now: u32) {
+        let user = payload.into_model();
+        self.set_current_user(user.clone());
+        self.put_user(user, now);
+    }
+
+    fn apply_guild(&self, payload: wire::WireGuild, now: u32) {
+        let guild_id = payload.id.0;
+        let cached = self.guilds.peek(&guild_id);
+        self.guilds.insert(guild_id, payload.guild(cached.as_deref()), now);
+
+        let channels = payload.channels.into_iter().flatten();
+        let threads = payload.threads.into_iter().flatten();
+        for channel in channels.chain(threads) {
+            self.put_channel(channel.into_model(Some(guild_id)), now);
+        }
+
+        for role in payload.roles.into_iter().flatten() {
+            self.put_role(role.into_model(guild_id), now);
+        }
+
+        if let Some(emojis) = payload.emojis {
+            self.replace_emojis(guild_id, emojis, now);
+        }
+
+        let voice_states = payload.voice_states.into_iter().flatten();
+        for voice_state in voice_states.filter(|voice_state| voice_state.channel_id.is_some()) {
+            let voice_state = voice_state.to_model(guild_id);
+            self.voice_states.insert((guild_id, voice_state.user_id), voice_state, now);
+        }
+
+        if let Some(members) = payload.members {
+            self.put_members(members, guild_id, now);
+        }
+    }
+
+    fn apply_guild_delete(&self, deleted: &wire::GuildDelete, now: u32) {
+        let guild_id = deleted.id.0;
+        if deleted.unavailable == Some(true) {
+            self.guilds.update(&guild_id, now, |guild| Guild { unavailable: true, ..guild.clone() });
+        } else {
+            self.evict_guild(guild_id);
+        }
+    }
+
+    fn apply_role_delete(&self, deleted: &wire::RoleDelete) {
+        let role_id = deleted.role_id.0;
+        self.roles.remove(&role_id);
+
+        if let Some(role_ids) = self.guild_roles.lock().get_mut(&deleted.guild_id.0) {
+            role_ids.remove(&role_id);
+        }
+    }
+
+    fn update_member_count(&self, guild_id: u64, now: u32, change: impl FnOnce(u32) -> u32) {
+        self.guilds.update(&guild_id, now, |guild| Guild { member_count: change(guild.member_count), ..guild.clone() });
+    }
+
+    fn apply_message(&self, event: &str, payload: wire::WireMessage, now: u32) {
+        let keep_content = self.policy.read().message_content;
+        let cached = self.messages.peek(&payload.id.0);
+        if event == "MESSAGE_UPDATE" && cached.is_none() && payload.author.is_none() {
+            return;
+        }
+
+        if let Some(message) = payload.merge(cached.as_deref(), keep_content) {
+            self.put_message(message, now);
+        }
+
+        let author_id = payload.author.as_ref().map(|author| author.id.0);
+        if let (Some(member), Some(guild_id)) = (payload.member, payload.guild_id) {
+            self.put_member(member, guild_id.0, author_id, now);
+        }
+        if let Some(author) = payload.author {
+            self.put_user(author.into_model(), now);
+        }
+    }
+
+    fn apply_message_delete(&self, deleted: &wire::MessageDelete) {
+        let deleted_id = deleted.id.0;
+        self.messages.remove(&deleted_id);
+
+        if let Some(message_ids) = self.channel_messages.lock().get_mut(&deleted.channel_id.0) {
+            message_ids.retain(|message_id| *message_id != deleted_id);
+        }
+    }
+
+    fn apply_message_delete_bulk(&self, deleted: &wire::MessageDeleteBulk) {
+        let deleted_ids: HashSet<u64> = deleted.ids.iter().map(|id| id.0).collect();
+        for message_id in &deleted_ids {
+            self.messages.remove(message_id);
+        }
+
+        if let Some(message_ids) = self.channel_messages.lock().get_mut(&deleted.channel_id.0) {
+            message_ids.retain(|message_id| !deleted_ids.contains(message_id));
+        }
+    }
+
+    fn apply_voice_state(&self, payload: wire::WireVoiceState, now: u32) {
+        let Some(guild_id) = payload.guild_id.map(|id| id.0) else { return };
+        let user_id = payload.user_id.0;
+
+        if payload.channel_id.is_some() {
+            self.voice_states.insert((guild_id, user_id), payload.to_model(guild_id), now);
+        } else {
+            self.voice_states.remove(&(guild_id, user_id));
+        }
+
+        if let Some(member) = payload.member {
+            self.put_member(member, guild_id, Some(user_id), now);
         }
     }
 
     /// Drops expired entries everywhere and releases spare memory.
     pub fn sweep(&self) -> usize {
         let now = self.now();
-        let removed = self.guilds.sweep(now)
+        let removed_count = self.guilds.sweep(now)
             + self.channels.sweep(now)
             + self.roles.sweep(now)
             + self.emojis.sweep(now)
@@ -538,13 +580,15 @@ impl Cache {
             + self.members.sweep(now)
             + self.messages.sweep(now)
             + self.voice_states.sweep(now);
-        let mut index = self.channel_messages.lock();
-        index.retain(|_, ids| {
-            ids.retain(|id| self.messages.peek(id).is_some());
-            !ids.is_empty()
+
+        let mut channel_messages = self.channel_messages.lock();
+        channel_messages.retain(|_, message_ids| {
+            message_ids.retain(|message_id| self.messages.peek(message_id).is_some());
+            !message_ids.is_empty()
         });
-        index.shrink_to_fit();
-        removed
+        channel_messages.shrink_to_fit();
+
+        removed_count
     }
 
     pub fn clear(&self, kind: ResourceKind) {
@@ -577,32 +621,31 @@ impl Cache {
 
     #[must_use]
     pub fn stats(&self) -> Vec<(ResourceKind, StoreStats)> {
-        ResourceKind::ALL
-            .into_iter()
-            .map(|k| {
-                let s = match k {
-                    ResourceKind::Guilds => self.guilds.stats(),
-                    ResourceKind::Channels => self.channels.stats(),
-                    ResourceKind::Roles => self.roles.stats(),
-                    ResourceKind::Emojis => self.emojis.stats(),
-                    ResourceKind::Users => self.users.stats(),
-                    ResourceKind::Members => self.members.stats(),
-                    ResourceKind::Messages => self.messages.stats(),
-                    ResourceKind::VoiceStates => self.voice_states.stats(),
-                };
-                (k, s)
-            })
-            .collect()
+        ResourceKind::ALL.into_iter().map(|kind| (kind, self.store_stats(kind))).collect()
+    }
+
+    fn store_stats(&self, kind: ResourceKind) -> StoreStats {
+        match kind {
+            ResourceKind::Guilds => self.guilds.stats(),
+            ResourceKind::Channels => self.channels.stats(),
+            ResourceKind::Roles => self.roles.stats(),
+            ResourceKind::Emojis => self.emojis.stats(),
+            ResourceKind::Users => self.users.stats(),
+            ResourceKind::Members => self.members.stats(),
+            ResourceKind::Messages => self.messages.stats(),
+            ResourceKind::VoiceStates => self.voice_states.stats(),
+        }
     }
 
     #[must_use]
     pub fn dump(&self) -> CacheDump {
-        fn owned<V: Clone>(v: Vec<(Arc<V>, u32)>) -> Vec<(V, u32)> {
-            v.into_iter().map(|(v, age)| ((*v).clone(), age)).collect()
+        fn owned<V: Clone>(entries: Vec<(Arc<V>, u32)>) -> Vec<(V, u32)> {
+            entries.into_iter().map(|(resource, age)| ((*resource).clone(), age)).collect()
         }
+
         let now = self.now();
         CacheDump {
-            current_user: self.current_user().map(|u| (*u).clone()),
+            current_user: self.current_user().map(|user| (*user).clone()),
             guilds: owned(self.guilds.export(now)),
             channels: owned(self.channels.export(now)),
             roles: owned(self.roles.export(now)),
@@ -617,48 +660,58 @@ impl Cache {
     /// Loads a dump under the current policy: disabled kinds and expired entries are skipped.
     pub fn restore(&self, dump: CacheDump) {
         let now = self.now();
-        if let Some(u) = dump.current_user {
-            self.set_current_user(u);
+        if let Some(user) = dump.current_user {
+            self.set_current_user(user);
         }
-        for (g, age) in dump.guilds {
-            self.guilds.insert_aged(g.id, g, now, age);
+
+        for (guild, age) in dump.guilds {
+            self.guilds.insert_aged(guild.id, guild, now, age);
         }
-        for (c, age) in dump.channels {
-            if let Some(g) = c.guild_id.map(Id::get) {
-                self.guild_channels.lock().entry(g).or_default().insert(c.id);
+
+        for (channel, age) in dump.channels {
+            if let Some(guild_id) = channel.guild_id.map(Id::get) {
+                self.guild_channels.lock().entry(guild_id).or_default().insert(channel.id);
             }
-            self.channels.insert_aged(c.id, c, now, age);
+            self.channels.insert_aged(channel.id, channel, now, age);
         }
-        for (r, age) in dump.roles {
-            self.guild_roles.lock().entry(r.guild_id).or_default().insert(r.id);
-            self.roles.insert_aged(r.id, r, now, age);
+
+        for (role, age) in dump.roles {
+            self.guild_roles.lock().entry(role.guild_id).or_default().insert(role.id);
+            self.roles.insert_aged(role.id, role, now, age);
         }
-        for (e, age) in dump.emojis {
-            self.emojis.insert_aged(e.id, e, now, age);
+
+        for (emoji, age) in dump.emojis {
+            self.emojis.insert_aged(emoji.id, emoji, now, age);
         }
-        for (u, age) in dump.users {
-            self.users.insert_aged(u.id, u, now, age);
+
+        for (user, age) in dump.users {
+            self.users.insert_aged(user.id, user, now, age);
         }
+
         let self_id = self.self_id.load(Ordering::Relaxed);
-        for (m, age) in dump.members {
-            if m.user_id == self_id {
-                self.members.insert_pinned((m.guild_id, m.user_id), m, now);
-            } else if self.member_allowed(m.guild_id) {
-                self.members.insert_aged((m.guild_id, m.user_id), m, now, age);
+        for (member, age) in dump.members {
+            let key = (member.guild_id, member.user_id);
+            if member.user_id == self_id {
+                self.members.insert_pinned(key, member, now);
+            } else if self.member_allowed(member.guild_id) {
+                self.members.insert_aged(key, member, now, age);
             }
         }
-        let per_channel = self.policy.read().messages_per_channel;
+
+        let messages_per_channel = self.policy.read().messages_per_channel;
         let mut messages = dump.messages;
-        messages.sort_unstable_by_key(|(m, _)| m.id);
-        for (m, age) in messages {
-            if per_channel.is_some() {
-                self.channel_messages.lock().entry(m.channel_id).or_default().push_back(m.id);
+        messages.sort_unstable_by_key(|(message, _)| message.id);
+        for (message, age) in messages {
+            if messages_per_channel.is_some() {
+                self.channel_messages.lock().entry(message.channel_id).or_default().push_back(message.id);
             }
-            self.messages.insert_aged(m.id, m, now, age);
+            self.messages.insert_aged(message.id, message, now, age);
         }
-        for (v, age) in dump.voice_states {
-            self.voice_states.insert_aged((v.guild_id, v.user_id), v, now, age);
+
+        for (voice_state, age) in dump.voice_states {
+            self.voice_states.insert_aged((voice_state.guild_id, voice_state.user_id), voice_state, now, age);
         }
+
         self.guilds.finish_import();
         self.channels.finish_import();
         self.roles.finish_import();
@@ -667,25 +720,47 @@ impl Cache {
         self.members.finish_import();
         self.messages.finish_import();
         self.voice_states.finish_import();
-        if let Some(cap) = per_channel {
-            let mut index = self.channel_messages.lock();
-            for ids in index.values_mut() {
-                while ids.len() > cap {
-                    if let Some(old) = ids.pop_front() {
-                        self.messages.remove(&old);
-                    }
-                }
-            }
+
+        let Some(message_cap) = messages_per_channel else { return };
+        for message_ids in self.channel_messages.lock().values_mut() {
+            self.drop_oldest_messages(message_ids, message_cap);
         }
     }
+}
+
+/// Discord's order: `@everyone`, then all of the member's roles at once, then the member.
+fn apply_overwrites(
+    mut permissions: u64,
+    overwrites: &[Overwrite],
+    guild_id: u64,
+    user_id: u64,
+    role_ids: &[u64],
+) -> u64 {
+    if let Some(everyone) = overwrites.iter().find(|overwrite| overwrite.id == guild_id) {
+        permissions = (permissions & !everyone.deny) | everyone.allow;
+    }
+
+    let mut allow = 0;
+    let mut deny = 0;
+    for overwrite in overwrites.iter().filter(|overwrite| overwrite.kind == 0 && role_ids.contains(&overwrite.id)) {
+        allow |= overwrite.allow;
+        deny |= overwrite.deny;
+    }
+    permissions = (permissions & !deny) | allow;
+
+    if let Some(own) = overwrites.iter().find(|overwrite| overwrite.kind == 1 && overwrite.id == user_id) {
+        permissions = (permissions & !own.deny) | own.allow;
+    }
+
+    permissions
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn raw(s: &str) -> Box<RawValue> {
-        RawValue::from_string(s.to_owned()).unwrap()
+    fn raw(json: &str) -> Box<RawValue> {
+        RawValue::from_string(json.to_owned()).unwrap()
     }
 
     const GUILD: &str = r#"{
@@ -733,10 +808,10 @@ mod tests {
         let policy = CachePolicy { messages_per_channel: Some(2), ..CachePolicy::default() };
         let cache = Cache::new(policy);
         for id in 1..=3 {
-            let m = format!(
+            let payload = format!(
                 r#"{{"id":"{id}","channel_id":"9","author":{{"id":"5","username":"u"}},"content":"m{id}","type":0}}"#
             );
-            cache.apply("MESSAGE_CREATE", &raw(&m));
+            cache.apply("MESSAGE_CREATE", &raw(&payload));
         }
         assert!(cache.messages.peek(&1).is_none());
         assert!(cache.messages.peek(&3).is_some());
@@ -744,9 +819,9 @@ mod tests {
             "MESSAGE_UPDATE",
             &raw(r#"{"id":"3","channel_id":"9","edited_timestamp":"2021-01-01T00:00:00+00:00"}"#),
         );
-        let m = cache.messages.peek(&3).unwrap();
-        assert_eq!(&*m.content, "m3");
-        assert_eq!(m.edited_at, Some(1_609_459_200_000));
+        let message = cache.messages.peek(&3).unwrap();
+        assert_eq!(&*message.content, "m3");
+        assert_eq!(message.edited_at, Some(1_609_459_200_000));
         cache.apply("MESSAGE_DELETE_BULK", &raw(r#"{"ids":["2","3"],"channel_id":"9"}"#));
         assert!(cache.messages.is_empty());
     }
@@ -805,8 +880,8 @@ mod tests {
         cache.apply("READY", &raw(r#"{"user":{"id":"1","username":"bot"}}"#));
         cache.apply("GUILD_CREATE", &raw(GUILD));
         for id in 2..200 {
-            let m = format!(r#"{{"guild_id":"7","user":{{"id":"{id}","username":"m"}},"roles":[]}}"#);
-            cache.apply("GUILD_MEMBER_ADD", &raw(&m));
+            let payload = format!(r#"{{"guild_id":"7","user":{{"id":"{id}","username":"m"}},"roles":[]}}"#);
+            cache.apply("GUILD_MEMBER_ADD", &raw(&payload));
         }
         assert!(cache.members.len() <= 16);
         assert!(cache.members.peek(&(100, 1)).is_some(), "kept despite member_guilds and the cap");
@@ -817,17 +892,20 @@ mod tests {
         assert!(restored.members.peek(&(100, 1)).is_some(), "still pinned after a snapshot restore");
     }
 
-    fn member_json(guild: Option<u64>, id: u64) -> String {
-        let guild = guild.map(|g| format!(r#""guild_id":"{g}","#)).unwrap_or_default();
-        format!(r#"{{{guild}"user":{{"id":"{id}","username":"u{id}"}},"roles":["{}"],"nick":"n{id}"}}"#, id % 3 + 1)
+    fn member_json(guild_id: Option<u64>, id: u64) -> String {
+        let guild_field = guild_id.map(|guild_id| format!(r#""guild_id":"{guild_id}","#)).unwrap_or_default();
+        format!(
+            r#"{{{guild_field}"user":{{"id":"{id}","username":"u{id}"}},"roles":["{}"],"nick":"n{id}"}}"#,
+            id % 3 + 1
+        )
     }
 
     fn sorted_dump(cache: &Cache) -> (Vec<Member>, Vec<User>) {
         let dump = cache.dump();
-        let mut members: Vec<Member> = dump.members.into_iter().map(|(m, _)| m).collect();
-        let mut users: Vec<User> = dump.users.into_iter().map(|(u, _)| u).collect();
-        members.sort_unstable_by_key(|m| (m.guild_id, m.user_id));
-        users.sort_unstable_by_key(|u| u.id);
+        let mut members: Vec<Member> = dump.members.into_iter().map(|(member, _)| member).collect();
+        let mut users: Vec<User> = dump.users.into_iter().map(|(user, _)| user).collect();
+        members.sort_unstable_by_key(|member| (member.guild_id, member.user_id));
+        users.sort_unstable_by_key(|user| user.id);
         (members, users)
     }
 
@@ -836,14 +914,16 @@ mod tests {
         for member_guilds in [None, Some(HashSet::from([7])), Some(HashSet::from([100]))] {
             let policy = CachePolicy { member_guilds, ..CachePolicy::default() };
             let ids = (1..=300).chain([5]);
-            let list: Vec<String> = ids.clone().map(|id| member_json(None, id)).collect();
+            let members: Vec<String> = ids.clone().map(|id| member_json(None, id)).collect();
             let batched = Cache::new(policy.clone());
             let single = Cache::new(policy);
-            for c in [&batched, &single] {
-                c.apply("READY", &raw(r#"{"user":{"id":"2","username":"bot"}}"#));
+            for cache in [&batched, &single] {
+                cache.apply("READY", &raw(r#"{"user":{"id":"2","username":"bot"}}"#));
             }
-            batched
-                .apply("GUILD_MEMBERS_CHUNK", &raw(&format!(r#"{{"guild_id":"100","members":[{}]}}"#, list.join(","))));
+            batched.apply(
+                "GUILD_MEMBERS_CHUNK",
+                &raw(&format!(r#"{{"guild_id":"100","members":[{}]}}"#, members.join(","))),
+            );
             for id in ids {
                 single.apply("GUILD_MEMBER_ADD", &raw(&member_json(Some(100), id)));
             }
@@ -860,15 +940,15 @@ mod tests {
             ..CachePolicy::default()
         };
         let cache = Cache::new(policy);
-        let list: Vec<String> = (1..=40).map(|id| member_json(None, id)).collect();
-        let chunk = raw(&format!(r#"{{"guild_id":"100","members":[{}]}}"#, list.join(",")));
+        let members: Vec<String> = (1..=40).map(|id| member_json(None, id)).collect();
+        let chunk = raw(&format!(r#"{{"guild_id":"100","members":[{}]}}"#, members.join(",")));
         cache.apply("GUILD_MEMBERS_CHUNK", &chunk);
         let before = cache.users.peek(&1).unwrap();
         cache.apply("GUILD_MEMBERS_CHUNK", &chunk);
         assert!(Arc::ptr_eq(&before, &cache.users.peek(&1).unwrap()), "an identical user is not replaced");
 
-        let list: Vec<String> = (1..=5000).map(|id| member_json(None, id)).collect();
-        cache.apply("GUILD_MEMBERS_CHUNK", &raw(&format!(r#"{{"guild_id":"100","members":[{}]}}"#, list.join(","))));
+        let members: Vec<String> = (1..=5000).map(|id| member_json(None, id)).collect();
+        cache.apply("GUILD_MEMBERS_CHUNK", &raw(&format!(r#"{{"guild_id":"100","members":[{}]}}"#, members.join(","))));
         assert!(cache.members.len() <= 64 && cache.users.len() <= 64);
         assert!(cache.members.stats().evictions > 0);
         assert_eq!(cache.members.group_values(100).len(), cache.members.len(), "group index matches after eviction");

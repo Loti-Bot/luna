@@ -18,7 +18,7 @@ def test_quiet_clusters_lend_their_budget_to_a_busy_one() -> None:
     shares = allocate(50, range(7), {0: 1.0, 1: 1.0, 2: 30.0, 3: 0.5, 4: 1.0, 5: 0.0, 6: 2.0})
     assert sum(shares.values()) <= 50
     assert shares[2] >= 2 * 7, shares
-    assert all(shares[c] >= 4 for c in shares), "a quiet cluster keeps room for a burst"
+    assert all(shares[cluster] >= 4 for cluster in shares), "a quiet cluster keeps room for a burst"
 
 
 def test_spare_budget_is_spread_so_nothing_is_stranded() -> None:
@@ -69,14 +69,16 @@ class _Clusters(ClusterClient):
     ) -> Mapping[int, Report | ClusterRequestError]:
         del topic, payload
         return {
-            c: Report(d) if d is not None else ClusterRequestError(c, "no handler for 'luna:rest-budget'")
-            for c, d in self.replies.items()
+            cluster: Report(demand)
+            if demand is not None
+            else ClusterRequestError(cluster, "no handler for 'luna:rest-budget'")
+            for cluster, demand in self.replies.items()
         }
 
 
 def test_a_busy_cluster_raises_its_own_share_after_a_round() -> None:
     async def main() -> None:
-        async with FakeDiscord(lambda _m, _p: (200, {}, OK)) as fake:
+        async with FakeDiscord(lambda _method, _path: (200, {}, OK)) as fake:
             native = RestClient("t", base_url=fake.base_url, global_per_second=7)
             http = HTTPClient(native)
             # Cluster 6 still runs an older release and answers with an error.
@@ -84,7 +86,7 @@ def test_a_busy_cluster_raises_its_own_share_after_a_round() -> None:
             budget = RestBudget(clusters, native, 49)
             _ = budget.measure()
             _ = await asyncio.gather(
-                *(http.raw(Route.of("GET", "/channels/{channel_id}", channel_id=i)) for i in range(7))
+                *(http.raw(Route.of("GET", "/channels/{channel_id}", channel_id=channel_id)) for channel_id in range(7))
             )
             await asyncio.sleep(0.1)
             await budget.exchange()

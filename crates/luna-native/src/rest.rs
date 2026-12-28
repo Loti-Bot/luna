@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use pyo3::IntoPyObjectExt;
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
 use pyo3::types::PyBytes;
@@ -74,6 +75,18 @@ pub struct RestClient {
     completer: Completer,
 }
 
+fn authorize(mut request: RestRequest, bearer: Option<&str>, authenticated: bool) -> PyResult<RestRequest> {
+    match (bearer, authenticated) {
+        (Some(token), true) => request.with_bearer(token).map_err(errors::rest),
+        (Some(_), false) => Err(PyValueError::new_err("a bearer request is authenticated by definition")),
+        (None, true) => Ok(request),
+        (None, false) => {
+            request.auth = Auth::None;
+            Ok(request)
+        }
+    }
+}
+
 #[pymethods]
 impl RestClient {
     #[new]
@@ -95,17 +108,18 @@ impl RestClient {
         halt_on_unauthorized: bool,
     ) -> PyResult<Self> {
         if !(0.0..=1.0).contains(&invalid_halt_ratio) || !(0.0..=1.0).contains(&invalid_warn_ratio) {
-            return Err(pyo3::exceptions::PyValueError::new_err("ratios must be between 0 and 1"));
+            return Err(PyValueError::new_err("ratios must be between 0 and 1"));
         }
         if !timeout.is_finite() || timeout <= 0.0 {
-            return Err(pyo3::exceptions::PyValueError::new_err("timeout must be positive"));
+            return Err(PyValueError::new_err("timeout must be positive"));
         }
+
         let mut config = RestConfig::new(token);
-        if let Some(url) = base_url {
-            config.base_url = url;
+        if let Some(base_url) = base_url {
+            config.base_url = base_url;
         }
-        if let Some(ua) = user_agent {
-            config.user_agent = ua;
+        if let Some(user_agent) = user_agent {
+            config.user_agent = user_agent;
         }
         config.global_per_second = global_per_second;
         config.invalid = InvalidRequestConfig {
@@ -117,6 +131,7 @@ impl RestClient {
         config.max_retries = max_retries;
         config.timeout = Duration::from_secs_f64(timeout);
         config.halt_on_unauthorized = halt_on_unauthorized;
+
         let _guard = pyo3_async_runtimes::tokio::get_runtime().enter();
         let inner = CoreClient::new(config).map_err(errors::rest)?;
         Ok(Self { inner, completer: Completer::default() })
@@ -146,16 +161,17 @@ impl RestClient {
         headers: Vec<(String, String)>,
         urgent: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let refs: Vec<(&str, &str)> = params.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-        let route = Route::new(method, template, &refs).map_err(|e| errors::InvalidRoute::new_err(e.to_string()))?;
-        let mut req = RestRequest::new(route);
-        req.query = query;
-        req.json = json.map(Bytes::from);
-        req.form = form;
-        req.files = files
+        let params: Vec<(&str, &str)> = params.iter().map(|(name, value)| (name.as_str(), value.as_str())).collect();
+        let route =
+            Route::new(method, template, &params).map_err(|error| errors::InvalidRoute::new_err(error.to_string()))?;
+
+        let mut request = RestRequest::new(route);
+        request.query = query;
+        request.json = json.map(Bytes::from);
+        request.form = form;
+        request.files = files
             .into_iter()
-            // Borrows the Python bytes object instead of copying it: attachments run to many
-            // megabytes, and retries reuse the same buffer.
+            // Borrows the Python bytes object: attachments run to many megabytes, and retries reuse the buffer.
             .map(|(field, filename, data, content_type)| Attachment {
                 field,
                 filename,
@@ -163,62 +179,55 @@ impl RestClient {
                 data: Bytes::from_owner(data),
             })
             .collect();
-        req.reason = reason;
-        req.lane = if urgent { Lane::Urgent } else { Lane::Normal };
-        req = match (bearer, authenticated) {
-            (Some(token), true) => req.with_bearer(&token).map_err(errors::rest)?,
-            (Some(_), false) => {
-                return Err(pyo3::exceptions::PyValueError::new_err("a bearer request is authenticated by definition"));
-            }
-            (None, true) => req,
-            (None, false) => {
-                req.auth = Auth::None;
-                req
-            }
-        };
+        request.reason = reason;
+        request.lane = if urgent { Lane::Urgent } else { Lane::Normal };
+        request = authorize(request, bearer.as_deref(), authenticated)?;
         for (name, value) in &headers {
-            req = req.with_header(name, value).map_err(errors::rest)?;
+            request = request.with_header(name, value).map_err(errors::rest)?;
         }
-        let route_key = req.route.route_key().to_owned();
+
+        let route_key = request.route.route_key().to_owned();
         let client = Arc::clone(&self.inner);
-        self.completer.spawn(py, async move { client.execute(req).await }, move |py, result| {
-            let r = result.map_err(|e| errors::rest_on(e, &route_key))?;
+        self.completer.spawn(py, async move { client.execute(request).await }, move |py, result| {
+            let response = result.map_err(|error| errors::rest_on(error, &route_key))?;
+
             RestResponse {
-                status: r.status,
-                body: r.body,
-                retry_after: r.retry_after.map(|d| d.as_secs_f64()),
-                request_id: r.request_id,
+                status: response.status,
+                body: response.body,
+                retry_after: response.retry_after.map(|delay| delay.as_secs_f64()),
+                request_id: response.request_id,
             }
             .into_py_any(py)
         })
     }
 
     fn stats(&self) -> RestStats {
-        let s = self.inner.stats();
+        let stats = self.inner.stats();
+
         RestStats {
-            requests: s.requests,
-            success: s.success,
-            client_errors: s.client_errors,
-            server_errors: s.server_errors,
-            rate_limited: s.rate_limited,
-            global_rate_limited: s.global_rate_limited,
-            shared_rate_limited: s.shared_rate_limited,
-            transport_errors: s.transport_errors,
-            halted: s.halted,
-            invalid_unauthorized: s.invalid_window.unauthorized,
-            invalid_forbidden: s.invalid_window.forbidden,
-            invalid_too_many_requests: s.invalid_window.too_many_requests,
-            invalid_total: s.invalid_window.total(),
-            invalid_limit: s.invalid_limit,
-            buckets: s.buckets,
-            token_rejected: s.token_rejected,
-            global_per_second: s.global.per_second,
-            urgent_requests: s.global.urgent.requests,
-            urgent_queued: s.global.urgent.queued,
-            urgent_waited: s.global.urgent.waited.as_secs_f64(),
-            normal_requests: s.global.normal.requests,
-            normal_queued: s.global.normal.queued,
-            normal_waited: s.global.normal.waited.as_secs_f64(),
+            requests: stats.requests,
+            success: stats.success,
+            client_errors: stats.client_errors,
+            server_errors: stats.server_errors,
+            rate_limited: stats.rate_limited,
+            global_rate_limited: stats.global_rate_limited,
+            shared_rate_limited: stats.shared_rate_limited,
+            transport_errors: stats.transport_errors,
+            halted: stats.halted,
+            invalid_unauthorized: stats.invalid_window.unauthorized,
+            invalid_forbidden: stats.invalid_window.forbidden,
+            invalid_too_many_requests: stats.invalid_window.too_many_requests,
+            invalid_total: stats.invalid_window.total(),
+            invalid_limit: stats.invalid_limit,
+            buckets: stats.buckets,
+            token_rejected: stats.token_rejected,
+            global_per_second: stats.global.per_second,
+            urgent_requests: stats.global.urgent.requests,
+            urgent_queued: stats.global.urgent.queued,
+            urgent_waited: stats.global.urgent.waited.as_secs_f64(),
+            normal_requests: stats.global.normal.requests,
+            normal_queued: stats.global.normal.queued,
+            normal_waited: stats.global.normal.waited.as_secs_f64(),
         }
     }
 

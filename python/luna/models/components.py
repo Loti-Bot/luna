@@ -1,11 +1,4 @@
-"""Message and modal components, including the Components v2 layout components.
-
-Layout components (:class:`Container`, :class:`Section`, :class:`TextDisplay`,
-:class:`MediaGallery`, :class:`FileDisplay`, :class:`Separator`) and :class:`OverflowMenu` need the
-``IS_COMPONENTS_V2`` message flag, and a message with that flag can carry no ``content``,
-``embeds``, ``poll`` or stickers; :func:`needs_components_v2` tells whether a list of
-components requires it. Media refer to uploads as ``attachment://<filename>``.
-"""
+"""Message and modal components, including the Components v2 layout components."""
 
 from __future__ import annotations
 
@@ -54,7 +47,7 @@ __all__ = (
 )
 
 IS_COMPONENTS_V2 = 1 << 15
-"""Message flag that switches a message to layout components."""
+"""Message flag for layout components. A message with it has no ``content``, ``embeds``, ``poll`` or stickers."""
 
 
 class Button(Payload, tag_field="type", tag=2, kw_only=True):
@@ -304,10 +297,9 @@ _V2_LAYOUT = (Container, Section, TextDisplay, MediaGallery, FileDisplay, Separa
 
 
 def needs_components_v2(components: Sequence[Component]) -> bool:
-    """Whether a message with these components must set :data:`IS_COMPONENTS_V2`: any layout
-    component, or an action row holding an :class:`OverflowMenu`."""
+    """Whether a message with these components must set :data:`IS_COMPONENTS_V2`."""
     return any(
-        isinstance(c, _V2_LAYOUT)
-        or (isinstance(c, ActionRow) and any(isinstance(i, OverflowMenu) for i in c.components))
-        for c in components
+        isinstance(component, _V2_LAYOUT)
+        or (isinstance(component, ActionRow) and any(isinstance(child, OverflowMenu) for child in component.components))
+        for component in components
     )

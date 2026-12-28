@@ -59,7 +59,9 @@ class NotOwner(CheckFailure):
 class MissingPermissions(CheckFailure):
     def __init__(self, missing: Permissions) -> None:
         self.missing: Permissions = missing
-        names = ", ".join(p.name or str(p.value) for p in Permissions if p in missing)
+        names = ", ".join(
+            permission.name or str(permission.value) for permission in Permissions if permission in missing
+        )
         super().__init__(f"missing permissions: {names}")
 
 

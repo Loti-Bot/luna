@@ -40,7 +40,7 @@ def test_values_round_trip_under_their_prefix() -> None:
 
         await redis.save_sessions([SessionState(0, 2, "s0", "wss://g", 5), SessionState(1, 2, "s1", "wss://g", 6)])
         taken = await redis.take_sessions([1], 2)
-        assert [(s.shard_id, s.sequence) for s in taken] == [(1, 6)]
+        assert [(session.shard_id, session.sequence) for session in taken] == [(1, 6)]
         assert await redis.take_sessions([1], 2) == [], "taken sessions are not handed out twice"
 
     asyncio.run(main())

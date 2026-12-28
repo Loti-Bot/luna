@@ -69,7 +69,7 @@ class LobbyEditPayload(LobbyCreatePayload, kw_only=True):
 
 
 class LobbyJoinPayload(Payload, kw_only=True):
-    """Body of Create or Join Lobby. Lobbies with the same ``secret`` are the same lobby."""
+    """Lobbies with the same ``secret`` are the same lobby."""
 
     secret: str
     idle_timeout_seconds: int | UnsetType = UNSET

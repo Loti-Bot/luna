@@ -1,5 +1,4 @@
-"""Worker side of the supervisor protocol. ``Bot.run()`` switches to this automatically when
-``LUNA_SUPERVISED=1`` is set, so the same bot file runs standalone or under a supervisor."""
+"""Worker side of the supervisor protocol, which ``Bot.run()`` switches to when ``LUNA_SUPERVISED=1``."""
 
 from __future__ import annotations
 
@@ -40,10 +39,9 @@ from luna.cluster.protocol import (
 __all__ = ("WorkerBot", "WorkerChannel", "run_worker", "stdin_lines", "supervised")
 
 _log = logging.getLogger("luna.cluster")
-_READY_STATUSES = frozenset({"ready", "resumed"})
 # A shard refused by the daily session-start limit retries on its own; restarting the worker
 # would only drop its other shards, so it counts as settled for reporting Ready.
-_SETTLED_STATUSES = _READY_STATUSES | {"identify_refused"}
+_SETTLED_STATUSES = frozenset({"ready", "resumed", "identify_refused"})
 
 
 class WorkerBot(Protocol):
@@ -116,6 +114,7 @@ class WorkerChannel:
         out = os.fdopen(os.dup(1), "wb", buffering=0)
         _ = os.dup2(2, 1)
         sys.stdout = sys.stderr
+
         loop = asyncio.get_running_loop()
         inbox: asyncio.Queue[SupervisorMessage | None] = asyncio.Queue()
 
@@ -143,8 +142,8 @@ class WorkerChannel:
 async def _report_ready(bot: WorkerBot, channel: WorkerChannel) -> None:
     while True:
         shards = bot.shards.shards()
-        if shards and all(s.status in _SETTLED_STATUSES for s in shards):
-            channel.send(Ready([s.shard_id for s in shards]))
+        if shards and all(shard.status in _SETTLED_STATUSES for shard in shards):
+            channel.send(Ready([shard.shard_id for shard in shards]))
             return
         await asyncio.sleep(0.5)
 
@@ -152,16 +151,16 @@ async def _report_ready(bot: WorkerBot, channel: WorkerChannel) -> None:
 async def _answer(bot: WorkerBot, command: Command) -> Reply:
     try:
         text = await bot.on_supervisor_command(command.name, command.args)
-    except Exception as e:  # noqa: BLE001 - a failed command is reported, never fatal to the worker
-        return Reply(command.id, ok=False, text=str(e) or type(e).__name__)
+    except Exception as error:  # noqa: BLE001 - a failed command is reported, never fatal to the worker
+        return Reply(command.id, ok=False, text=str(error) or type(error).__name__)
     return Reply(command.id, ok=True, text=text)
 
 
 async def _load_handoff(bot: WorkerBot, path: Path) -> None:
     try:
         _ = await load_snapshot(path, bot.cache, key=bot.snapshot_key)
-    except SnapshotError as e:
-        _log.warning("handoff snapshot unusable, starting with an empty cache: %s", e)
+    except SnapshotError as error:
+        _log.warning("handoff snapshot unusable, starting with an empty cache: %s", error)
     await asyncio.to_thread(path.unlink, missing_ok=True)
 
 
@@ -172,12 +171,14 @@ async def _start(bot: WorkerBot, channel: WorkerChannel) -> bool:
     # The peer table arrives before Start so the mesh routes from the first event on.
     while isinstance(first := await channel.receive(), Peers):
         bot.cluster.set_peers(first)
+
     if not isinstance(first, Start):
         await bot.close(keep_sessions=False)
         return False
+
     if first.snapshot is not None:
         await _load_handoff(bot, Path(first.snapshot))
-    sessions = [SessionState.from_json(s) for s in first.sessions]
+    sessions = [SessionState.from_json(session) for session in first.sessions]
     await bot.connect(sessions, dispatch=first.dispatch)
     channel.send(Started())
     return True
@@ -201,7 +202,7 @@ async def run_worker(bot: WorkerBot) -> None:
             case Freeze(snapshot=snapshot):
                 _ = ready.cancel()
                 frozen = await bot.handoff(Path(snapshot) if snapshot else None)
-                channel.send(Frozen([s.to_json() for s in frozen]))
+                channel.send(Frozen([session.to_json() for session in frozen]))
                 await bot.close()
                 return
             case Shutdown() | None:

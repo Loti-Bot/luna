@@ -97,16 +97,19 @@ impl ZstdInflater {
             self.output = Vec::new();
         }
         self.output.clear();
+
         let mut offset = 0;
         loop {
             let mut chunk = [0u8; 8192];
             let room = self.max_size.saturating_sub(self.output.len()).saturating_add(1).min(chunk.len());
             let status = self.decoder.run_on_buffers(&message[offset..], &mut chunk[..room])?;
             offset += status.bytes_read;
+
             if self.output.len() + status.bytes_written > self.max_size {
                 return Err(InflateError::TooLarge(self.max_size));
             }
             self.output.extend_from_slice(&chunk[..status.bytes_written]);
+
             if offset == message.len() && status.bytes_written < room {
                 break;
             }
@@ -114,12 +117,13 @@ impl ZstdInflater {
                 return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "stalled zstd stream").into());
             }
         }
+
         Ok(&self.output)
     }
 }
 
 pub struct Inflater {
-    z: Decompress,
+    decoder: Decompress,
     input: Vec<u8>,
     output: Vec<u8>,
     max_size: usize,
@@ -134,7 +138,7 @@ impl std::fmt::Debug for Inflater {
 impl Inflater {
     #[must_use]
     pub fn new(max_size: usize) -> Self {
-        Self { z: Decompress::new(true), input: Vec::new(), output: Vec::new(), max_size }
+        Self { decoder: Decompress::new(true), input: Vec::new(), output: Vec::new(), max_size }
     }
 
     /// Feeds one websocket frame. Returns the decompressed message once it is complete.
@@ -151,33 +155,13 @@ impl Inflater {
             self.output = Vec::new();
         }
         self.output.clear();
-        let mut offset = 0;
-        loop {
-            if self.output.len() == self.output.capacity() {
-                if self.output.len() >= self.max_size {
-                    self.input.clear();
-                    return Err(InflateError::TooLarge(self.max_size));
-                }
-                let want = (self.input.len() * 4).max(4096);
-                self.output.reserve_exact(want.min(self.max_size - self.output.len()));
-            }
-            let (in_before, out_before) = (self.z.total_in(), self.z.total_out());
-            let status = match self.z.decompress_vec(&self.input[offset..], &mut self.output, FlushDecompress::Sync) {
-                Ok(status) => status,
-                Err(e) => {
-                    // Otherwise the bad bytes stay buffered and every later frame fails on them too.
-                    self.input.clear();
-                    return Err(e.into());
-                }
-            };
-            let read = usize::try_from(self.z.total_in() - in_before).unwrap_or(usize::MAX);
-            offset += read;
-            let has_room = self.output.len() < self.output.capacity();
-            let stalled = read == 0 && self.z.total_out() == out_before && has_room;
-            if (offset >= self.input.len() && has_room) || stalled || status == Status::StreamEnd {
-                break;
-            }
+
+        if let Err(error) = self.inflate_input() {
+            // Otherwise the bad bytes stay buffered and every later frame fails on them too.
+            self.input.clear();
+            return Err(error);
         }
+
         if self.input.capacity() > RETAIN_CAPACITY {
             self.input = Vec::new();
         } else {
@@ -187,7 +171,33 @@ impl Inflater {
         if self.output.len() > self.max_size {
             return Err(InflateError::TooLarge(self.max_size));
         }
+
         Ok(Some(&self.output))
+    }
+
+    fn inflate_input(&mut self) -> Result<(), InflateError> {
+        let mut offset = 0;
+        loop {
+            if self.output.len() == self.output.capacity() {
+                if self.output.len() >= self.max_size {
+                    return Err(InflateError::TooLarge(self.max_size));
+                }
+                let wanted = (self.input.len() * 4).max(4096);
+                self.output.reserve_exact(wanted.min(self.max_size - self.output.len()));
+            }
+
+            let read_before = self.decoder.total_in();
+            let written_before = self.decoder.total_out();
+            let status = self.decoder.decompress_vec(&self.input[offset..], &mut self.output, FlushDecompress::Sync)?;
+            let read = usize::try_from(self.decoder.total_in() - read_before).unwrap_or(usize::MAX);
+            offset += read;
+
+            let has_room = self.output.len() < self.output.capacity();
+            let is_stalled = read == 0 && self.decoder.total_out() == written_before && has_room;
+            if (offset >= self.input.len() && has_room) || is_stalled || status == Status::StreamEnd {
+                return Ok(());
+            }
+        }
     }
 }
 
@@ -197,35 +207,35 @@ mod tests {
     use flate2::{Compress, Compression, FlushCompress};
 
     fn compress_stream(messages: &[&[u8]]) -> Vec<Vec<u8>> {
-        let mut c = Compress::new(Compression::default(), true);
+        let mut encoder = Compress::new(Compression::default(), true);
         messages
             .iter()
-            .map(|m| {
-                let mut out = Vec::with_capacity(m.len() + 64);
-                c.compress_vec(m, &mut out, FlushCompress::Sync).unwrap();
-                out
+            .map(|message| {
+                let mut compressed = Vec::with_capacity(message.len() + 64);
+                encoder.compress_vec(message, &mut compressed, FlushCompress::Sync).unwrap();
+                compressed
             })
             .collect()
     }
 
     #[test]
     fn shares_context_across_messages_and_frames() {
-        let a = br#"{"op":10,"d":{"heartbeat_interval":41250}}"#;
-        let b = br#"{"op":11}"#;
-        let frames = compress_stream(&[a, b]);
-        let mut inf = Inflater::new(1 << 20);
+        let hello = br#"{"op":10,"d":{"heartbeat_interval":41250}}"#;
+        let ack = br#"{"op":11}"#;
+        let frames = compress_stream(&[hello, ack]);
+        let mut inflater = Inflater::new(1 << 20);
 
         let (first, second) = frames[0].split_at(frames[0].len() / 2);
-        assert!(inf.push(first).unwrap().is_none());
-        assert_eq!(inf.push(second).unwrap().unwrap(), a);
-        assert_eq!(inf.push(&frames[1]).unwrap().unwrap(), b);
+        assert!(inflater.push(first).unwrap().is_none());
+        assert_eq!(inflater.push(second).unwrap().unwrap(), hello);
+        assert_eq!(inflater.push(&frames[1]).unwrap().unwrap(), ack);
     }
 
     #[test]
     fn enforces_size_limit() {
         let big = vec![b'a'; 100_000];
         let frames = compress_stream(&[&big]);
-        let mut inf = Inflater::new(10_000);
-        assert!(matches!(inf.push(&frames[0]), Err(InflateError::TooLarge(_))));
+        let mut inflater = Inflater::new(10_000);
+        assert!(matches!(inflater.push(&frames[0]), Err(InflateError::TooLarge(_))));
     }
 }

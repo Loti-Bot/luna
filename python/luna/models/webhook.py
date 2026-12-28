@@ -122,7 +122,7 @@ class WebhookEditPayload(Payload, kw_only=True):
 
 
 class WebhookMessagePayload(MessagePayload, kw_only=True):
-    """Body of Execute Webhook. ``thread_name`` and ``applied_tags`` create a forum post."""
+    """``thread_name`` and ``applied_tags`` create a forum post."""
 
     username: str | UnsetType = UNSET
     avatar_url: str | UnsetType = UNSET

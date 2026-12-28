@@ -48,7 +48,8 @@ luna-supervisor --clusters 4 -- python bot.py
 - **Resharding**: `reshard 32`. A full new generation identifies with delivery off and fills its
   cache, then delivery switches over and the old generation shuts down. Events that arrive
   between the two switches (a few milliseconds) are dropped, not duplicated.
-- `status` shows each cluster, its shards and where it runs.
+- `status` shows each cluster, its shards and where it runs. `health` prints the same picture as
+  one line of JSON, for scripts.
 
 Each worker learns its cluster from `LUNA_*` environment variables set by the supervisor.
 

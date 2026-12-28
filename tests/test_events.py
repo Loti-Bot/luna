@@ -43,7 +43,7 @@ def test_events_default_to_an_unknown_shard_until_the_runtime_fills_it() -> None
 def test_ready_decodes_without_optional_fields() -> None:
     ready = decode(Ready, {"user": USER, "guilds": [{"id": "9", "unavailable": True}]})
     assert ready.user.id == 5
-    assert [g.id for g in ready.guilds] == [9]
+    assert [guild.id for guild in ready.guilds] == [9]
     assert ready.session_id == ""
     assert ready.application is None
 

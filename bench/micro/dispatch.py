@@ -1,10 +1,7 @@
 # ruff: noqa: SLF001
 # pyright: reportPrivateUsage=false
-# Drives Bot internals directly: the point is to time _on_dispatch without a gateway.
+# Drives Bot internals to time _on_dispatch without a gateway.
 """Python-side cost of one gateway dispatch: decode, listener fan-out, prefix check, tasks.
-
-Feeds Bot._on_dispatch the events the Rust core would hand it and lets every spawned task run
-to completion, in batches like the real dispatch loop. Nothing touches the network.
 
 uv run python bench/micro/dispatch.py
 """
@@ -60,13 +57,13 @@ def make_bot(*, listen: bool, prefix: str | None) -> Bot:
 async def run(bot: Bot, events: list[FakeEvent]) -> float:
     """Best nanoseconds per event over REPEAT runs of ROUNDS batches."""
     best = float("inf")
-    batches = [events[i : i + BATCH] for i in range(0, len(events), BATCH)]
+    batches = [events[start_index : start_index + BATCH] for start_index in range(0, len(events), BATCH)]
     for _ in range(REPEAT):
         start = time.perf_counter()
-        for _r in range(ROUNDS):
+        for _round in range(ROUNDS):
             for batch in batches:
-                for ev in batch:
-                    await bot._on_dispatch(ev)  # pyright: ignore[reportArgumentType]
+                for event in batch:
+                    await bot._on_dispatch(event)  # pyright: ignore[reportArgumentType]
                 # The real loop awaits the next batch here, which lets spawned handlers run.
                 await asyncio.sleep(0)
         while bot._tasks:
@@ -77,11 +74,12 @@ async def run(bot: Bot, events: list[FakeEvent]) -> float:
 
 
 async def main() -> None:
-    messages = [FakeEvent("MESSAGE_CREATE", m) for m in message_create(BATCH)]
+    messages = [FakeEvent("MESSAGE_CREATE", payload) for payload in message_create(BATCH)]
     commands = [
-        FakeEvent("MESSAGE_CREATE", m.replace(b'"content":"', b'"content":"!ping ', 1)) for m in message_create(BATCH)
+        FakeEvent("MESSAGE_CREATE", payload.replace(b'"content":"', b'"content":"!ping ', 1))
+        for payload in message_create(BATCH)
     ]
-    noisy = [FakeEvent(name, d) for name, d in noise(BATCH) if name != "PRESENCE_UPDATE"]
+    noisy = [FakeEvent(name, payload) for name, payload in noise(BATCH) if name != "PRESENCE_UPDATE"]
     cases = [
         ("messages, 1 listener, prefix '!'", make_bot(listen=True, prefix="!"), messages),
         ("messages, no listener, prefix '!'", make_bot(listen=False, prefix="!"), messages),

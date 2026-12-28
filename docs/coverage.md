@@ -36,9 +36,9 @@ reference, or the source link to inspect the exact mirrored page used for this r
 | --- | --- | --- | --- |
 | yes | `DELETE` | `/applications/{}/commands/{}` | [`_command_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/commands.py#L100) |
 | yes | `DELETE` | `/applications/{}/guilds/{}/commands/{}` | [`_command_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/commands.py#L100) |
-| yes | `GET` | `/applications/{}/commands` | [`_commands_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/commands.py#L89) |
+| yes | `GET` | `/applications/{}/commands` | [`_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/cli/sync.py#L47) |
 | yes | `GET` | `/applications/{}/commands/{}` | [`_command_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/commands.py#L100) |
-| yes | `GET` | `/applications/{}/guilds/{}/commands` | [`_commands_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/commands.py#L89) |
+| yes | `GET` | `/applications/{}/guilds/{}/commands` | [`_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/cli/sync.py#L47) |
 | yes | `GET` | `/applications/{}/guilds/{}/commands/permissions` | [`get_guild_command_permissions`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/commands.py#L61) |
 | yes | `GET` | `/applications/{}/guilds/{}/commands/{}` | [`_command_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/commands.py#L100) |
 | yes | `GET` | `/applications/{}/guilds/{}/commands/{}/permissions` | [`_permissions_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/commands.py#L117) |
@@ -56,14 +56,14 @@ reference, or the source link to inspect the exact mirrored page used for this r
 
 | Supported | Method | Endpoint | Luna implementation |
 | --- | --- | --- | --- |
-| yes | `DELETE` | `/webhooks/{}/{}/messages/@original` | [`_original_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/interactions.py#L94) |
-| yes | `DELETE` | `/webhooks/{}/{}/messages/{}` | [`_followup_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/interactions.py#L103) |
-| yes | `GET` | `/webhooks/{}/{}/messages/@original` | [`_original_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/interactions.py#L94) |
-| yes | `GET` | `/webhooks/{}/{}/messages/{}` | [`_followup_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/interactions.py#L103) |
-| yes | `PATCH` | `/webhooks/{}/{}/messages/@original` | [`_original_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/interactions.py#L94) |
-| yes | `PATCH` | `/webhooks/{}/{}/messages/{}` | [`_followup_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/interactions.py#L103) |
-| yes | `POST` | `/interactions/{}/{}/callback` | [`create_interaction_response`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/interactions.py#L35) |
-| yes | `POST` | `/webhooks/{}/{}` | [`create_followup`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/interactions.py#L69) |
+| yes | `DELETE` | `/webhooks/{}/{}/messages/@original` | [`_original_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/interactions.py#L91) |
+| yes | `DELETE` | `/webhooks/{}/{}/messages/{}` | [`_followup_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/interactions.py#L100) |
+| yes | `GET` | `/webhooks/{}/{}/messages/@original` | [`_original_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/interactions.py#L91) |
+| yes | `GET` | `/webhooks/{}/{}/messages/{}` | [`_followup_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/interactions.py#L100) |
+| yes | `PATCH` | `/webhooks/{}/{}/messages/@original` | [`_original_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/interactions.py#L91) |
+| yes | `PATCH` | `/webhooks/{}/{}/messages/{}` | [`_followup_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/interactions.py#L100) |
+| yes | `POST` | `/interactions/{}/{}/callback` | [`create_interaction_response`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/interactions.py#L32) |
+| yes | `POST` | `/webhooks/{}/{}` | [`create_followup`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/interactions.py#L66) |
 
 ## [Application Identity Profile](https://docs.discord.com/developers/resources/application-identity-profile)
 
@@ -102,7 +102,7 @@ reference, or the source link to inspect the exact mirrored page used for this r
 
 | Supported | Method | Endpoint | Luna implementation |
 | --- | --- | --- | --- |
-| yes | `GET` | `/guilds/{}/audit-logs` | [`get_audit_log`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/moderation.py#L91) |
+| yes | `GET` | `/guilds/{}/audit-logs` | [`get_audit_log`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/moderation.py#L90) |
 
 ## [Auto Moderation](https://docs.discord.com/developers/resources/auto-moderation)
 
@@ -110,11 +110,11 @@ reference, or the source link to inspect the exact mirrored page used for this r
 
 | Supported | Method | Endpoint | Luna implementation |
 | --- | --- | --- | --- |
-| yes | `DELETE` | `/guilds/{}/auto-moderation/rules/{}` | [`_rule_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/moderation.py#L133) |
-| yes | `GET` | `/guilds/{}/auto-moderation/rules` | [`get_automod_rules`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/moderation.py#L106) |
-| yes | `GET` | `/guilds/{}/auto-moderation/rules/{}` | [`_rule_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/moderation.py#L133) |
-| yes | `PATCH` | `/guilds/{}/auto-moderation/rules/{}` | [`_rule_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/moderation.py#L133) |
-| yes | `POST` | `/guilds/{}/auto-moderation/rules` | [`create_automod_rule`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/moderation.py#L113) |
+| yes | `DELETE` | `/guilds/{}/auto-moderation/rules/{}` | [`_rule_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/moderation.py#L132) |
+| yes | `GET` | `/guilds/{}/auto-moderation/rules` | [`get_automod_rules`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/moderation.py#L105) |
+| yes | `GET` | `/guilds/{}/auto-moderation/rules/{}` | [`_rule_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/moderation.py#L132) |
+| yes | `PATCH` | `/guilds/{}/auto-moderation/rules/{}` | [`_rule_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/moderation.py#L132) |
+| yes | `POST` | `/guilds/{}/auto-moderation/rules` | [`create_automod_rule`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/moderation.py#L112) |
 
 ## [Channel](https://docs.discord.com/developers/resources/channel)
 
@@ -154,13 +154,13 @@ reference, or the source link to inspect the exact mirrored page used for this r
 
 | Supported | Method | Endpoint | Luna implementation |
 | --- | --- | --- | --- |
-| yes | `DELETE` | `/applications/{}/emojis/{}` | [`_app_emoji_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/expressions.py#L165) |
+| yes | `DELETE` | `/applications/{}/emojis/{}` | [`_application_emoji_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/expressions.py#L165) |
 | yes | `DELETE` | `/guilds/{}/emojis/{}` | [`_guild_emoji_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/expressions.py#L161) |
 | yes | `GET` | `/applications/{}/emojis` | [`get_application_emojis`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/expressions.py#L74) |
-| yes | `GET` | `/applications/{}/emojis/{}` | [`_app_emoji_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/expressions.py#L165) |
+| yes | `GET` | `/applications/{}/emojis/{}` | [`_application_emoji_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/expressions.py#L165) |
 | yes | `GET` | `/guilds/{}/emojis` | [`get_guild_emojis`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/expressions.py#L51) |
 | yes | `GET` | `/guilds/{}/emojis/{}` | [`_guild_emoji_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/expressions.py#L161) |
-| yes | `PATCH` | `/applications/{}/emojis/{}` | [`_app_emoji_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/expressions.py#L165) |
+| yes | `PATCH` | `/applications/{}/emojis/{}` | [`_application_emoji_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/expressions.py#L165) |
 | yes | `PATCH` | `/guilds/{}/emojis/{}` | [`_guild_emoji_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/expressions.py#L161) |
 | yes | `POST` | `/applications/{}/emojis` | [`create_application_emoji`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/expressions.py#L81) |
 | yes | `POST` | `/guilds/{}/emojis` | [`create_guild_emoji`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/expressions.py#L58) |
@@ -209,31 +209,31 @@ reference, or the source link to inspect the exact mirrored page used for this r
 
 | Supported | Method | Endpoint | Luna implementation |
 | --- | --- | --- | --- |
-| yes | `DELETE` | `/guilds/{}/bans/{}` | [`_ban_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/moderation.py#L129) |
+| yes | `DELETE` | `/guilds/{}/bans/{}` | [`_ban_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/moderation.py#L128) |
 | yes | `DELETE` | `/guilds/{}/integrations/{}` | [`delete_integration`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/guilds.py#L77) |
 | yes | `DELETE` | `/guilds/{}/members/{}` | [`_member_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/members.py#L97) |
 | yes | `DELETE` | `/guilds/{}/members/{}/roles/{}` | [`_member_role_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/members.py#L101) |
-| yes | `DELETE` | `/guilds/{}/roles/{}` | [`_role_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/roles.py#L59) |
+| yes | `DELETE` | `/guilds/{}/roles/{}` | [`_role_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/roles.py#L57) |
 | yes | `GET` | `/guilds/{}` | [`get_guild`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/guilds.py#L45) |
 | yes | `GET` | `/guilds/{}/bans` | [`get_bans`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/moderation.py#L44) |
-| yes | `GET` | `/guilds/{}/bans/{}` | [`_ban_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/moderation.py#L129) |
+| yes | `GET` | `/guilds/{}/bans/{}` | [`_ban_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/moderation.py#L128) |
 | yes | `GET` | `/guilds/{}/channels` | [`get_guild_channels`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/guilds.py#L56) |
 | yes | `GET` | `/guilds/{}/integrations` | [`get_integrations`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/guilds.py#L72) |
-| yes | `GET` | `/guilds/{}/invites` | [`get_guild_invites`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/invites.py#L62) |
+| yes | `GET` | `/guilds/{}/invites` | [`get_guild_invites`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/invites.py#L61) |
 | yes | `GET` | `/guilds/{}/members` | [`list_members`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/members.py#L37) |
-| yes | `GET` | `/guilds/{}/members/search` | [`search_members`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/members.py#L44) |
+| yes | `GET` | `/guilds/{}/members/search` | [`search_members`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/members.py#L43) |
 | yes | `GET` | `/guilds/{}/members/{}` | [`_member_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/members.py#L97) |
 | yes | `GET` | `/guilds/{}/onboarding` | [`get_onboarding`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/guilds.py#L117) |
 | yes | `GET` | `/guilds/{}/permissions/member/{}` | [`get_member_permissions`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/members.py#L82) |
-| yes | `GET` | `/guilds/{}/permissions/role/{}` | [`get_role_permissions`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/roles.py#L53) |
+| yes | `GET` | `/guilds/{}/permissions/role/{}` | [`get_role_permissions`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/roles.py#L51) |
 | yes | `GET` | `/guilds/{}/preview` | [`get_guild_preview`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/guilds.py#L49) |
 | yes | `GET` | `/guilds/{}/prune` | [`get_prune_count`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/moderation.py#L71) |
 | yes | `GET` | `/guilds/{}/regions` | [`get_guild_voice_regions`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/voice.py#L39) |
 | yes | `GET` | `/guilds/{}/roles` | [`get_roles`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/roles.py#L21) |
-| yes | `GET` | `/guilds/{}/roles/member-counts` | [`get_role_member_counts`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/roles.py#L48) |
-| yes | `GET` | `/guilds/{}/roles/{}` | [`_role_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/roles.py#L59) |
+| yes | `GET` | `/guilds/{}/roles/member-counts` | [`get_role_member_counts`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/roles.py#L46) |
+| yes | `GET` | `/guilds/{}/roles/{}` | [`_role_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/roles.py#L57) |
 | yes | `GET` | `/guilds/{}/threads/active` | [`list_active_guild_threads`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/threads.py#L110) |
-| yes | `GET` | `/guilds/{}/vanity-url` | [`get_vanity_invite`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/invites.py#L66) |
+| yes | `GET` | `/guilds/{}/vanity-url` | [`get_vanity_invite`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/invites.py#L65) |
 | yes | `GET` | `/guilds/{}/welcome-screen` | [`get_welcome_screen`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/guilds.py#L107) |
 | yes | `GET` | `/guilds/{}/widget` | [`get_widget_settings`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/guilds.py#L87) |
 | yes | `GET` | `/guilds/{}/widget.json` | [`get_widget`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/guilds.py#L97) |
@@ -243,16 +243,16 @@ reference, or the source link to inspect the exact mirrored page used for this r
 | yes | `PATCH` | `/guilds/{}/members/@me` | [`edit_current_member`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/members.py#L62) |
 | yes | `PATCH` | `/guilds/{}/members/@me/nick` | [`edit_current_nick`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/members.py#L68) |
 | yes | `PATCH` | `/guilds/{}/members/{}` | [`_member_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/members.py#L97) |
-| yes | `PATCH` | `/guilds/{}/roles` | [`edit_role_positions`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/roles.py#L38) |
-| yes | `PATCH` | `/guilds/{}/roles/{}` | [`_role_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/roles.py#L59) |
+| yes | `PATCH` | `/guilds/{}/roles` | [`edit_role_positions`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/roles.py#L36) |
+| yes | `PATCH` | `/guilds/{}/roles/{}` | [`_role_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/roles.py#L57) |
 | yes | `PATCH` | `/guilds/{}/welcome-screen` | [`edit_welcome_screen`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/guilds.py#L111) |
 | yes | `PATCH` | `/guilds/{}/widget` | [`edit_widget`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/guilds.py#L91) |
 | yes | `POST` | `/guilds/{}/bulk-ban` | [`bulk_ban`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/moderation.py#L67) |
 | yes | `POST` | `/guilds/{}/channels` | [`create_guild_channel`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/guilds.py#L60) |
-| yes | `POST` | `/guilds/{}/prune` | [`begin_prune`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/moderation.py#L80) |
-| yes | `POST` | `/guilds/{}/roles` | [`create_role`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/roles.py#L29) |
-| yes | `PUT` | `/guilds/{}/bans/{}` | [`_ban_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/moderation.py#L129) |
-| yes | `PUT` | `/guilds/{}/incident-actions` | [`edit_incident_actions`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/moderation.py#L85) |
+| yes | `POST` | `/guilds/{}/prune` | [`begin_prune`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/moderation.py#L79) |
+| yes | `POST` | `/guilds/{}/roles` | [`create_role`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/roles.py#L28) |
+| yes | `PUT` | `/guilds/{}/bans/{}` | [`_ban_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/moderation.py#L128) |
+| yes | `PUT` | `/guilds/{}/incident-actions` | [`edit_incident_actions`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/moderation.py#L84) |
 | yes | `PUT` | `/guilds/{}/members/{}` | [`_member_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/members.py#L97) |
 | yes | `PUT` | `/guilds/{}/members/{}/roles/{}` | [`_member_role_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/members.py#L101) |
 | yes | `PUT` | `/guilds/{}/onboarding` | [`edit_onboarding`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/guilds.py#L121) |
@@ -264,14 +264,14 @@ reference, or the source link to inspect the exact mirrored page used for this r
 | Supported | Method | Endpoint | Luna implementation |
 | --- | --- | --- | --- |
 | yes | `DELETE` | `/invites/{}` | [`delete_invite`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/invites.py#L39) |
-| yes | `DELETE` | `/invites/{}/target-users/{}` | [`_target_user_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/invites.py#L100) |
+| yes | `DELETE` | `/invites/{}/target-users/{}` | [`_target_user_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/invites.py#L99) |
 | yes | `GET` | `/invites/{}` | [`get_invite`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/invites.py#L28) |
-| yes | `GET` | `/invites/{}/target-users` | [`get_invite_target_users`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/invites.py#L70) |
-| yes | `GET` | `/invites/{}/target-users/job-status` | [`get_invite_target_users_job`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/invites.py#L95) |
-| yes | `POST` | `/invites/{}/target-users/bulk-add` | [`bulk_add_invite_target_users`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/invites.py#L85) |
-| yes | `POST` | `/invites/{}/target-users/bulk-delete` | [`bulk_remove_invite_target_users`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/invites.py#L90) |
-| yes | `PUT` | `/invites/{}/target-users` | [`set_invite_target_users`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/invites.py#L74) |
-| yes | `PUT` | `/invites/{}/target-users/{}` | [`_target_user_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/invites.py#L100) |
+| yes | `GET` | `/invites/{}/target-users` | [`get_invite_target_users`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/invites.py#L69) |
+| yes | `GET` | `/invites/{}/target-users/job-status` | [`get_invite_target_users_job`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/invites.py#L94) |
+| yes | `POST` | `/invites/{}/target-users/bulk-add` | [`bulk_add_invite_target_users`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/invites.py#L84) |
+| yes | `POST` | `/invites/{}/target-users/bulk-delete` | [`bulk_remove_invite_target_users`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/invites.py#L89) |
+| yes | `PUT` | `/invites/{}/target-users` | [`set_invite_target_users`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/invites.py#L73) |
+| yes | `PUT` | `/invites/{}/target-users/{}` | [`_target_user_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/invites.py#L99) |
 
 ## [Lobby](https://docs.discord.com/developers/resources/lobby)
 
@@ -418,17 +418,17 @@ reference, or the source link to inspect the exact mirrored page used for this r
 
 | Supported | Method | Endpoint | Luna implementation |
 | --- | --- | --- | --- |
-| yes | `DELETE` | `/webhooks/{}` | [`delete_webhook`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/webhooks.py#L66) |
-| yes | `DELETE` | `/webhooks/{}/{}` | [`_token_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/webhooks.py#L146) |
-| yes | `GET` | `/channels/{}/webhooks` | [`get_channel_webhooks`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/webhooks.py#L39) |
-| yes | `GET` | `/guilds/{}/webhooks` | [`get_guild_webhooks`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/webhooks.py#L43) |
-| yes | `GET` | `/webhooks/{}` | [`get_webhook`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/webhooks.py#L47) |
-| yes | `GET` | `/webhooks/{}/{}` | [`_token_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/webhooks.py#L146) |
-| yes | `PATCH` | `/webhooks/{}` | [`edit_webhook`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/webhooks.py#L55) |
-| yes | `PATCH` | `/webhooks/{}/{}` | [`_token_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/webhooks.py#L146) |
-| yes | `POST` | `/channels/{}/webhooks` | [`create_webhook`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/webhooks.py#L33) |
-| yes | `POST` | `/webhooks/{}/{}/github` | [`execute_github_webhook`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/webhooks.py#L99) |
-| yes | `POST` | `/webhooks/{}/{}/slack` | [`execute_slack_webhook`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/webhooks.py#L89) |
+| yes | `DELETE` | `/webhooks/{}` | [`delete_webhook`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/webhooks.py#L62) |
+| yes | `DELETE` | `/webhooks/{}/{}` | [`_token_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/webhooks.py#L142) |
+| yes | `GET` | `/channels/{}/webhooks` | [`get_channel_webhooks`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/webhooks.py#L35) |
+| yes | `GET` | `/guilds/{}/webhooks` | [`get_guild_webhooks`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/webhooks.py#L39) |
+| yes | `GET` | `/webhooks/{}` | [`get_webhook`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/webhooks.py#L43) |
+| yes | `GET` | `/webhooks/{}/{}` | [`_token_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/webhooks.py#L142) |
+| yes | `PATCH` | `/webhooks/{}` | [`edit_webhook`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/webhooks.py#L51) |
+| yes | `PATCH` | `/webhooks/{}/{}` | [`_token_route`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/webhooks.py#L142) |
+| yes | `POST` | `/channels/{}/webhooks` | [`create_webhook`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/webhooks.py#L29) |
+| yes | `POST` | `/webhooks/{}/{}/github` | [`execute_github_webhook`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/webhooks.py#L95) |
+| yes | `POST` | `/webhooks/{}/{}/slack` | [`execute_slack_webhook`](https://github.com/Loti-Bot/luna/blob/main/python/luna/rest/endpoints/webhooks.py#L85) |
 
 ## [Oauth2](https://docs.discord.com/developers/topics/oauth2)
 

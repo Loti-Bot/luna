@@ -70,7 +70,7 @@ def test_message_member_inherits_the_author_and_guild() -> None:
 
 def test_reply_references_the_message_and_does_not_ping_by_default() -> None:
     async def main() -> None:
-        async with FakeDiscord(lambda _m, _p: _ok()) as fake:
+        async with FakeDiscord(lambda _method, _path: _ok()) as fake:
             _ = bind(_client(fake))
             message = msgspec.json.decode(GUILD_MESSAGE, type=Message, strict=False)
             _ = await message.reply("pong")
@@ -88,7 +88,7 @@ def test_reply_references_the_message_and_does_not_ping_by_default() -> None:
 
 def test_message_actions_hit_their_routes() -> None:
     async def main() -> None:
-        async with FakeDiscord(lambda _m, _p: _ok()) as fake:
+        async with FakeDiscord(lambda _method, _path: _ok()) as fake:
             _ = bind(_client(fake))
             message = msgspec.json.decode(GUILD_MESSAGE, type=Message, strict=False)
             _ = await message.edit("new")
@@ -97,7 +97,7 @@ def test_message_actions_hit_their_routes() -> None:
             await message.pin(reason="good")
             await message.delete()
             _ = await message.channel.send("hello", reply_to=message)
-            assert [(m, p) for m, p, _ in fake.requests] == [
+            assert [(method, path) for method, path, _ in fake.requests] == [
                 ("PATCH", "/api/v10/channels/20/messages/10"),
                 ("PUT", "/api/v10/channels/20/messages/10/reactions/%F0%9F%91%8D/@me"),
                 ("DELETE", "/api/v10/channels/20/messages/10/reactions/%F0%9F%91%8D/7"),
@@ -113,7 +113,7 @@ def test_message_actions_hit_their_routes() -> None:
 
 def test_member_moderation_uses_the_guild_it_came_from() -> None:
     async def main() -> None:
-        async with FakeDiscord(lambda _m, _p: _ok(b'{"roles": []}')) as fake:
+        async with FakeDiscord(lambda _method, _path: _ok(b'{"roles": []}')) as fake:
             _ = bind(_client(fake))
             message = msgspec.json.decode(GUILD_MESSAGE, type=Message, strict=False)
             member = message.member
@@ -122,7 +122,7 @@ def test_member_moderation_uses_the_guild_it_came_from() -> None:
             await member.kick(reason="spam")
             await member.ban(delete_message_seconds=60)
             _ = await member.timeout(timedelta(minutes=5))
-            assert [(m, p) for m, p, _ in fake.requests] == [
+            assert [(method, path) for method, path, _ in fake.requests] == [
                 ("PUT", "/api/v10/guilds/30/members/40/roles/60"),
                 ("DELETE", "/api/v10/guilds/30/members/40"),
                 ("PUT", "/api/v10/guilds/30/bans/40"),
@@ -153,7 +153,7 @@ def test_rest_members_and_roles_carry_their_guild() -> None:
         async with FakeDiscord(handler) as fake:
             http = _client(fake)
             assert (await http.get_member(3, 9)).guild_id == 3
-            assert [r.guild_id for r in await http.get_roles(3)] == [3]
+            assert [role.guild_id for role in await http.get_roles(3)] == [3]
 
     asyncio.run(main())
 
@@ -172,7 +172,7 @@ def test_interaction_respond_and_followup() -> None:
     )
 
     async def main() -> None:
-        async with FakeDiscord(lambda _m, _p: _ok(b"")) as fake:
+        async with FakeDiscord(lambda _method, _path: _ok(b"")) as fake:
             _ = bind(_client(fake))
             interaction = msgspec.json.decode(raw, type=Interaction, strict=False)
             assert interaction.member is not None
@@ -194,7 +194,7 @@ def test_interaction_respond_and_followup() -> None:
 
 def test_layout_components_switch_the_message_to_components_v2() -> None:
     async def main() -> None:
-        async with FakeDiscord(lambda _m, _p: _ok()) as fake:
+        async with FakeDiscord(lambda _method, _path: _ok()) as fake:
             _ = bind(_client(fake))
             channel = PartialChannel(id=20)
             layout = [TextDisplay(content="hi")]
@@ -220,7 +220,7 @@ def test_show_modal_sends_a_modal_and_modal_values_read_the_submission() -> None
     )
 
     async def main() -> None:
-        async with FakeDiscord(lambda _m, _p: (204, {}, b"")) as fake:
+        async with FakeDiscord(lambda _method, _path: (204, {}, b"")) as fake:
             _ = bind(_client(fake))
             field = Label(label="Title", component=TextInput(custom_id="title", style=1))
             await interaction.show_modal("editor:7", "Edit embed", [field])
@@ -257,7 +257,7 @@ def test_a_message_keeps_its_components_as_sent() -> None:
         b' "components": [{"type": 17, "components": [{"type": 10, "content": "Hello"}]}]}'
     )
     message = msgspec.json.decode(raw, type=Message, strict=False)
-    assert [msgspec.json.decode(c) for c in message.components] == [
+    assert [msgspec.json.decode(component) for component in message.components] == [
         {"type": 17, "components": [{"type": 10, "content": "Hello"}]}
     ]
 

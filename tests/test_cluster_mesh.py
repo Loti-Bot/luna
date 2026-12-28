@@ -44,33 +44,33 @@ def client(cluster_id: int, shards: tuple[list[int], int], *, mesh: bool = True)
 
 @contextlib.asynccontextmanager
 async def mesh_pair() -> AsyncGenerator[tuple[ClusterClient, ClusterClient]]:
-    a, b = client(0, ([0, 1], 4)), client(1, ([2, 3], 4))
-    await a.start()
-    await b.start()
-    assert a.address is not None
-    assert b.address is not None
-    table = peers_from([(0, a.address, [0, 1]), (1, b.address, [2, 3])], 4)
-    a.set_peers(table)
-    b.set_peers(table)
+    first, second = client(0, ([0, 1], 4)), client(1, ([2, 3], 4))
+    await first.start()
+    await second.start()
+    assert first.address is not None
+    assert second.address is not None
+    table = peers_from([(0, first.address, [0, 1]), (1, second.address, [2, 3])], 4)
+    first.set_peers(table)
+    second.set_peers(table)
     try:
-        yield a, b
+        yield first, second
     finally:
-        await a.close()
-        await b.close()
+        await first.close()
+        await second.close()
 
 
-def serve_info(c: ClusterClient) -> None:
-    @c.handler("info")
+def serve_info(cluster: ClusterClient) -> None:
+    @cluster.handler("info")
     async def info(message: ClusterMessage) -> Info:
-        return Info(c.id, message.decode(list[int]))
+        return Info(cluster.id, message.decode(list[int]))
 
-    @c.handler("boom")
+    @cluster.handler("boom")
     async def boom(message: ClusterMessage) -> None:
         del message
         msg = "handler exploded"
         raise RuntimeError(msg)
 
-    @c.handler("slow")
+    @cluster.handler("slow")
     async def slow(message: ClusterMessage) -> None:
         del message
         await asyncio.sleep(5)
@@ -78,72 +78,73 @@ def serve_info(c: ClusterClient) -> None:
 
 def test_standalone_bot_is_a_single_cluster() -> None:
     async def main() -> None:
-        c = client(0, ([0, 1], 2), mesh=False)
-        serve_info(c)
-        got = await c.request(0, "info", [7], type=Info)
+        cluster = client(0, ([0, 1], 2), mesh=False)
+        serve_info(cluster)
+        got = await cluster.request(0, "info", [7], type=Info)
         assert got == Info(0, [7])
-        assert c.clusters == [0]
-        assert c.cluster_for_guild(123 << 22) == 0
-        assert await c.broadcast("info", [1], type=Info) == {0: Info(0, [1])}
+        assert cluster.clusters == [0]
+        assert cluster.cluster_for_guild(123 << 22) == 0
+        assert await cluster.broadcast("info", [1], type=Info) == {0: Info(0, [1])}
         with pytest.raises(ClusterRequestError, match="handler exploded"):
-            _ = await c.request(0, "boom")
+            _ = await cluster.request(0, "boom")
         with pytest.raises(ClusterRequestError, match="no handler"):
-            _ = await c.request(0, "missing")
+            _ = await cluster.request(0, "missing")
         with pytest.raises(ClusterRequestError, match="no mesh"):
-            _ = await c.request(3, "info")
+            _ = await cluster.request(3, "info")
         with pytest.raises(ClusterTimeout):
-            _ = await c.request(0, "slow", within=0.05)
-        await c.close()
+            _ = await cluster.request(0, "slow", within=0.05)
+        await cluster.close()
 
     run(main())
 
 
 def test_requests_broadcasts_and_routing_over_the_mesh() -> None:
     async def main() -> None:
-        async with mesh_pair() as (a, b):
-            serve_info(a)
-            serve_info(b)
-            assert await a.request(1, "info", [1, 2], type=Info) == Info(1, [1, 2])
-            assert await b.request(0, "info", [], type=Info) == Info(0, [])
-            assert await a.request(0, "info", [5], type=Info) == Info(0, [5])
+        async with mesh_pair() as (first, second):
+            serve_info(first)
+            serve_info(second)
+            assert await first.request(1, "info", [1, 2], type=Info) == Info(1, [1, 2])
+            assert await second.request(0, "info", [], type=Info) == Info(0, [])
+            assert await first.request(0, "info", [5], type=Info) == Info(0, [5])
 
-            # Pipelined: many requests in flight on one link at once.
-            replies = await asyncio.gather(*(a.request(1, "info", [i], type=Info) for i in range(300)))
-            assert [r.guilds for r in replies] == [[i] for i in range(300)]
+            replies = await asyncio.gather(*(first.request(1, "info", [index], type=Info) for index in range(300)))
+            assert [reply.guilds for reply in replies] == [[index] for index in range(300)]
 
-            everyone = await a.broadcast("info", [9], type=Info)
+            everyone = await first.broadcast("info", [9], type=Info)
             assert everyone == {0: Info(0, [9]), 1: Info(1, [9])}
-            others = await a.broadcast("info", [9], type=Info, include_self=False)
+            others = await first.broadcast("info", [9], type=Info, include_self=False)
             assert list(others) == [1]
 
-            failed = await a.broadcast("boom")
-            assert all(isinstance(v, ClusterRequestError) and "exploded" in v.text for v in failed.values())
+            failed = await first.broadcast("boom")
+            assert all(
+                isinstance(failure, ClusterRequestError) and "exploded" in failure.text for failure in failed.values()
+            )
 
             with pytest.raises(ClusterTimeout):
-                _ = await a.request(1, "slow", within=0.1)
+                _ = await first.request(1, "slow", within=0.1)
 
-            guild = next(g << 22 for g in range(100) if shard_for_guild(g << 22, 4) == 3)
-            assert a.cluster_for_guild(guild) == 1
-            assert await a.request_guild(guild, "info", [], type=Info) == Info(1, [])
+            guild = next(number << 22 for number in range(100) if shard_for_guild(number << 22, 4) == 3)
+            assert first.cluster_for_guild(guild) == 1
+            assert await first.request_guild(guild, "info", [], type=Info) == Info(1, [])
 
     run(main())
 
 
 def test_messages_and_publish() -> None:
     async def main() -> None:
-        async with mesh_pair() as (a, b):
+        async with mesh_pair() as (first, second):
             seen: list[tuple[int, int]] = []
             done = asyncio.Event()
-            for c in (a, b):
+            for cluster in (first, second):
 
-                async def note(message: ClusterMessage, c: ClusterClient = c) -> None:
-                    seen.append((c.id, message.decode(int)))
+                async def note(message: ClusterMessage, cluster: ClusterClient = cluster) -> None:
+                    seen.append((cluster.id, message.decode(int)))
                     if len(seen) == 3:
                         done.set()
 
-                c.add_handler("note", note)
-            await a.send(1, "note", 1)
-            assert await a.publish("note", 2) == []
+                cluster.add_handler("note", note)
+            await first.send(1, "note", 1)
+            assert await first.publish("note", 2) == []
             async with asyncio.timeout(5):
                 _ = await done.wait()
             assert sorted(seen) == [(0, 2), (1, 1), (1, 2)]
@@ -153,22 +154,22 @@ def test_messages_and_publish() -> None:
 
 def test_unreachable_peer_and_wrong_secret() -> None:
     async def main() -> None:
-        a = client(0, ([0], 2))
-        await a.start()
+        first = client(0, ([0], 2))
+        await first.start()
         intruder = ClusterClient(lambda: ([1], 2), cluster_id=1, settings=MeshSettings(secret=b"x" * 32))
         await intruder.start()
-        assert a.address is not None
+        assert first.address is not None
         assert intruder.address is not None
-        table = peers_from([(0, a.address, [0]), (1, intruder.address, [1])], 2)
-        a.set_peers(table)
+        table = peers_from([(0, first.address, [0]), (1, intruder.address, [1])], 2)
+        first.set_peers(table)
         intruder.set_peers(table)
         with pytest.raises(ClusterRequestError, match="unreachable"):
             _ = await intruder.request(0, "info", within=5)
-        a.set_peers(peers_from([(0, a.address, [0]), (1, "127.0.0.1:9", [1])], 2))
+        first.set_peers(peers_from([(0, first.address, [0]), (1, "127.0.0.1:9", [1])], 2))
         with pytest.raises(ClusterRequestError) as caught:
-            _ = await a.request(1, "info", within=5)
+            _ = await first.request(1, "info", within=5)
         assert caught.value.cluster == 1
-        await a.close()
+        await first.close()
         await intruder.close()
 
     run(main())
@@ -188,8 +189,8 @@ def test_control_link_authenticates_both_ways() -> None:
         async def on_connect(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
             try:
                 link = await accept_link(reader, writer, SECRET)
-            except LinkError as e:
-                accepted.append(f"refused: {e}")
+            except LinkError as error:
+                accepted.append(f"refused: {error}")
                 writer.close()
                 return
             hello = await link.recv(5)
@@ -224,10 +225,10 @@ def test_clusters_across_nodes_talk_and_fail_over(monkeypatch: pytest.MonkeyPatc
     command = [sys.executable, str(WORKER)]
 
     async def main() -> None:
-        sup = Supervisor(
+        supervisor = Supervisor(
             command, clusters=2, shard_count=4, secret=SECRET, local_capacity=0, node_grace=0.2, handoff_dir=tmp_path
         )
-        _, port = await sup.listen("127.0.0.1", 0)
+        _, port = await supervisor.listen("127.0.0.1", 0)
         agents = {
             name: NodeAgent(
                 "127.0.0.1",
@@ -245,28 +246,24 @@ def test_clusters_across_nodes_talk_and_fail_over(monkeypatch: pytest.MonkeyPatc
         watcher: asyncio.Task[None] | None = None
         try:
             async with asyncio.timeout(60):
-                await sup.start()
-            # One cluster per host, as capacity dictates.
-            assert sorted(w.node for w in sup.workers.values()) == ["east", "west"]
+                await supervisor.start()
+            assert sorted(worker.node for worker in supervisor.workers.values()) == ["east", "west"]
 
-            # Cluster 0 reaches cluster 1 directly over the mesh, on the other "host".
-            reply = (await sup.forward("ask", ["1"], cluster=0))[0]
+            reply = (await supervisor.forward("ask", ["1"], cluster=0))[0]
             assert reply.ok, reply.text
             assert reply.text.startswith("[1, '1',"), reply.text
-            census = (await sup.forward("census", cluster=1))[1]
+            census = (await supervisor.forward("census", cluster=1))[1]
             assert census.ok, census.text
             assert census.text == "[0, 1]"
 
-            # Rolling restart keeps each cluster on its host and the mesh follows the new ports.
-            assert await sup.rolling_restart()
-            assert sorted(w.node for w in sup.workers.values()) == ["east", "west"]
-            reply = (await sup.forward("ask", ["0"], cluster=1))[1]
+            assert await supervisor.rolling_restart()
+            assert sorted(worker.node for worker in supervisor.workers.values()) == ["east", "west"]
+            reply = (await supervisor.forward("ask", ["0"], cluster=1))[1]
             assert reply.ok, reply.text
             assert reply.text.startswith("[0, '2',"), reply.text
 
-            # Lose a host: its cluster moves to the remaining one and the mesh is rewired.
-            watcher = asyncio.create_task(sup.watch())
-            lost = next(cid for cid, w in sup.workers.items() if w.node == "west")
+            watcher = asyncio.create_task(supervisor.watch())
+            lost = next(cluster_id for cluster_id, worker in supervisor.workers.items() if worker.node == "west")
             agents["west"].stop()
             _ = runs["west"].cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -274,23 +271,23 @@ def test_clusters_across_nodes_talk_and_fail_over(monkeypatch: pytest.MonkeyPatc
             await agents["west"].release_workers()
 
             async def moved() -> bool | None:
-                w = sup.workers[lost]
-                return True if w.node == "east" and w.returncode is None and w.mesh is not None else None
+                worker = supervisor.workers[lost]
+                return True if worker.node == "east" and worker.returncode is None and worker.mesh is not None else None
 
             _ = await _until(moved)
             survivor = 1 - lost
 
             async def answered() -> str | None:
-                r = (await sup.forward("ask", [str(lost)], cluster=survivor, within=10))[survivor]
-                return r.text if r.ok else None
+                answer = (await supervisor.forward("ask", [str(lost)], cluster=survivor, within=10))[survivor]
+                return answer.text if answer.ok else None
 
             text = await _until(answered)
             assert text.startswith(f"[{lost},"), text
-            assert any("node east" in line for line in sup.status())
+            assert any("node east" in line for line in supervisor.status())
         finally:
             if watcher is not None:
                 _ = watcher.cancel()
-            await sup.stop()
+            await supervisor.stop()
             for name, agent in agents.items():
                 agent.stop()
                 _ = runs[name].cancel()
@@ -336,34 +333,32 @@ def test_tls_mesh_and_link_with_ip_certificates(monkeypatch: pytest.MonkeyPatch,
     tls = MeshSettings(secret=b"", host="127.0.0.1", tls_cert=cert, tls_key=key, tls_ca=ca)
 
     async def main() -> None:
-        # Mesh over TLS between two clients, plus one that trusts a different CA.
-        a = ClusterClient(lambda: ([0], 2), cluster_id=0, settings=replace(tls, secret=mesh_secret(SECRET)))
-        b = ClusterClient(lambda: ([1], 2), cluster_id=1, settings=replace(tls, secret=mesh_secret(SECRET)))
+        first = ClusterClient(lambda: ([0], 2), cluster_id=0, settings=replace(tls, secret=mesh_secret(SECRET)))
+        second = ClusterClient(lambda: ([1], 2), cluster_id=1, settings=replace(tls, secret=mesh_secret(SECRET)))
         stranger = ClusterClient(
             lambda: ([1], 2), cluster_id=1, settings=replace(tls, secret=mesh_secret(SECRET), tls_ca=other_ca)
         )
-        for c in (a, b, stranger):
-            await c.start()
-            serve_info(c)
-        assert a.address is not None
-        assert b.address is not None
-        table = peers_from([(0, a.address, [0]), (1, b.address, [1])], 2)
-        for c in (a, b, stranger):
-            c.set_peers(table)
-        assert await b.request(0, "info", [3], type=Info) == Info(0, [3])
+        for cluster in (first, second, stranger):
+            await cluster.start()
+            serve_info(cluster)
+        assert first.address is not None
+        assert second.address is not None
+        table = peers_from([(0, first.address, [0]), (1, second.address, [1])], 2)
+        for cluster in (first, second, stranger):
+            cluster.set_peers(table)
+        assert await second.request(0, "info", [3], type=Info) == Info(0, [3])
         with pytest.raises(ClusterRequestError, match="unreachable"):
             _ = await stranger.request(0, "info", within=5)
-        for c in (a, b, stranger):
-            await c.close()
+        for cluster in (first, second, stranger):
+            await cluster.close()
 
-        # Supervisor link over TLS, verified by IP address, driving a TLS-meshed worker.
         server = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
         server.load_cert_chain(cert, key)
-        sup = Supervisor(
+        supervisor = Supervisor(
             [sys.executable, str(WORKER)], clusters=1, shard_count=1, secret=SECRET, local_capacity=0,
             handoff_dir=tmp_path / "handoff",
         )  # fmt: skip
-        _, port = await sup.listen("127.0.0.1", 0, ssl=server)
+        _, port = await supervisor.listen("127.0.0.1", 0, ssl=server)
         agent = NodeAgent(
             "127.0.0.1", port, SECRET, [sys.executable, str(WORKER)], name="tls", capacity=1, mesh=tls,
             ssl=client_tls(str(ca), None, None), handoff_dir=tmp_path / "node",
@@ -371,15 +366,14 @@ def test_tls_mesh_and_link_with_ip_certificates(monkeypatch: pytest.MonkeyPatch,
         running = asyncio.create_task(agent.run())
         try:
             async with asyncio.timeout(60):
-                await sup.start()
-            reply = (await sup.forward("whoami", cluster=0))[0]
+                await supervisor.start()
+            reply = (await supervisor.forward("whoami", cluster=0))[0]
             assert reply.ok, reply.text
             assert reply.text.startswith("[0, '1',"), reply.text
-            # A node that trusts another CA never gets in.
             with pytest.raises(ssl.SSLError):
                 _ = await open_link("127.0.0.1", port, SECRET, ssl=client_tls(str(other_ca), None, None))
         finally:
-            await sup.stop()
+            await supervisor.stop()
             agent.stop()
             _ = running.cancel()
             with contextlib.suppress(asyncio.CancelledError):

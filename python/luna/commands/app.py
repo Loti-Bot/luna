@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 
 import msgspec
 from msgspec import UNSET, UnsetType
@@ -82,56 +82,58 @@ def _localized(localize: Localize | None, text: str) -> dict[str, str] | None:
 def _choices(choices: tuple[Choice, ...], localize: Localize | None) -> list[ChoicePayload] | UnsetType:
     if not choices:
         return UNSET
-    return [ChoicePayload(c.name[:100], c.value, _localized(localize, c.name)) for c in choices[:25]]
+    return [
+        ChoicePayload(choice.name[:100], choice.value, _localized(localize, choice.name)) for choice in choices[:25]
+    ]
 
 
-def _number(v: float | None) -> float | UnsetType:
+def _number(limit: float | None) -> float | UnsetType:
     # Always a float, so the local copy encodes the same as Discord's after decoding.
-    return float(v) if v is not None else UNSET
+    return float(limit) if limit is not None else UNSET
 
 
-def _int(v: int | None) -> int | UnsetType:
-    return v if v is not None else UNSET
+def _int(limit: int | None) -> int | UnsetType:
+    return limit if limit is not None else UNSET
 
 
-def _parameter(cmd: Command, p: Parameter, localize: Localize | None) -> CommandOptionPayload:
-    o = p.option
+def _parameter(cmd: Command, parameter: Parameter, localize: Localize | None) -> CommandOptionPayload:
+    option = parameter.option
+
     return CommandOptionPayload(
-        type=int(p.option_type),
-        name=p.display_name,
-        description=(o.description or p.display_name)[:100],
-        description_localizations=_localized(localize, o.description or ""),
-        required=p.required,
-        choices=_choices(p.choices, localize),
-        min_value=_number(o.min_value),
-        max_value=_number(o.max_value),
-        min_length=_int(o.min_length),
-        max_length=_int(o.max_length),
-        autocomplete=cmd.completes(p),
-        channel_types=list(o.channel_types) if o.channel_types else UNSET,
+        type=int(parameter.option_type),
+        name=parameter.display_name,
+        description=(option.description or parameter.display_name)[:100],
+        description_localizations=_localized(localize, option.description or ""),
+        required=parameter.required,
+        choices=_choices(parameter.choices, localize),
+        min_value=_number(option.min_value),
+        max_value=_number(option.max_value),
+        min_length=_int(option.min_length),
+        max_length=_int(option.max_length),
+        autocomplete=cmd.completes(parameter),
+        channel_types=list(option.channel_types) if option.channel_types else UNSET,
+    )
+
+
+def _subcommand(cmd: Command, localize: Localize | None) -> CommandOptionPayload:
+    kind = OptionType.SUB_COMMAND_GROUP if isinstance(cmd, Group) else OptionType.SUB_COMMAND
+
+    return CommandOptionPayload(
+        type=int(kind),
+        name=cmd.name,
+        description=cmd.slash_description,
+        description_localizations=_localized(localize, cmd.description),
+        options=_options(cmd, localize),
     )
 
 
 def _options(cmd: Command, localize: Localize | None) -> list[CommandOptionPayload]:
     if isinstance(cmd, Group):
-        out: list[CommandOptionPayload] = []
-        for child in cmd.unique_children():
-            if not child.slash:
-                continue
-            kind = OptionType.SUB_COMMAND_GROUP if isinstance(child, Group) else OptionType.SUB_COMMAND
-            out.append(
-                CommandOptionPayload(
-                    type=int(kind),
-                    name=child.name,
-                    description=child.slash_description,
-                    description_localizations=_localized(localize, child.description),
-                    options=_options(child, localize),
-                )
-            )
-        return out
-    params = [_parameter(cmd, p, localize) for p in cmd.parameters]
+        return [_subcommand(child, localize) for child in cmd.unique_children() if child.slash]
+
+    options = [_parameter(cmd, parameter, localize) for parameter in cmd.parameters]
     # Discord rejects optional options placed before required ones.
-    return sorted(params, key=lambda o: not o.required)
+    return sorted(options, key=lambda option: not option.required)
 
 
 def _visible_to(cmd: Command) -> Permissions | None:
@@ -143,6 +145,7 @@ def _visible_to(cmd: Command) -> Permissions | None:
     """
     if cmd.default_member_permissions is not None or not isinstance(cmd, Group):
         return cmd.default_member_permissions
+
     shared: Permissions | None = None
     for child in cmd.unique_children():
         if not child.slash:
@@ -151,31 +154,37 @@ def _visible_to(cmd: Command) -> Permissions | None:
         if needed is None:
             return None
         shared = needed if shared is None else Permissions(shared & needed)
+
     return shared or None
 
 
-#: Discord's limit for one command: every name, description and choice value in it, counting the
-#: longest wording of each where there are several languages.
+#: Discord's limit for one command: characters across every name, description and choice value, in the longest wording.
 LARGEST_COMMAND = 8000
 
 type _Field = tuple[int, dict[str, str] | None]
 """How long a field is in the default language, and its wording in others."""
 
 
-def _fields(payload: ApplicationCommandPayload) -> list[_Field]:
-    found: list[_Field] = [(len(payload.name) + len(payload.description), payload.description_localizations)]
+def _walk_options(payload: ApplicationCommandPayload) -> Iterator[CommandOptionPayload]:
     pending = list(payload.options)
     while pending:
         option = pending.pop()
-        found.append((len(option.name), None))
-        found.append((len(option.description), option.description_localizations))
-        if isinstance(option.choices, list):
-            for choice in option.choices:
-                found.append((len(str(choice.value)), None))
-                found.append((len(choice.name), choice.name_localizations))
-        if isinstance(option.options, list):
-            pending += option.options
-    return found
+        yield option
+        pending += option.options or ()
+
+
+def _fields(payload: ApplicationCommandPayload) -> list[_Field]:
+    fields: list[_Field] = [(len(payload.name) + len(payload.description), payload.description_localizations)]
+
+    for option in _walk_options(payload):
+        fields.append((len(option.name), None))
+        fields.append((len(option.description), option.description_localizations))
+
+        for choice in option.choices or ():
+            fields.append((len(str(choice.value)), None))
+            fields.append((len(choice.name), choice.name_localizations))
+
+    return fields
 
 
 def _size(fields: list[_Field], without: frozenset[str]) -> int:
@@ -190,10 +199,10 @@ def payload_size(payload: ApplicationCommandPayload) -> int:
     return _size(_fields(payload), frozenset())
 
 
-def _without(found: dict[str, str] | None, dropped: frozenset[str]) -> dict[str, str] | None:
-    if not found:
-        return found
-    return {locale: text for locale, text in found.items() if locale not in dropped} or None
+def _without(wordings: dict[str, str] | None, dropped: frozenset[str]) -> dict[str, str] | None:
+    if not wordings:
+        return wordings
+    return {locale: text for locale, text in wordings.items() if locale not in dropped} or None
 
 
 def _fitted(payload: ApplicationCommandPayload) -> ApplicationCommandPayload:
@@ -205,39 +214,39 @@ def _fitted(payload: ApplicationCommandPayload) -> ApplicationCommandPayload:
     fields = _fields(payload)
     dropped: frozenset[str] = frozenset()
     locales = {locale for _, others in fields for locale in others or {}}
+
     while _size(fields, dropped) > LARGEST_COMMAND and locales - dropped:
         dropped |= {min(sorted(locales - dropped), key=lambda locale: _size(fields, dropped | {locale}))}
     if not dropped:
         return payload
+
     _log.warning(
         "/%s is too large for Discord with its wording in %s, which is left out",
         payload.name,
         ", ".join(sorted(dropped)),
     )
+
     payload.description_localizations = _without(payload.description_localizations, dropped)
-    pending = list(payload.options)
-    while pending:
-        option = pending.pop()
+    for option in _walk_options(payload):
         option.description_localizations = _without(option.description_localizations, dropped)
-        if isinstance(option.choices, list):
-            for choice in option.choices:
-                choice.name_localizations = _without(choice.name_localizations, dropped)
-        if isinstance(option.options, list):
-            pending += option.options
+        for choice in option.choices or ():
+            choice.name_localizations = _without(choice.name_localizations, dropped)
+
     return payload
 
 
 def to_payload(cmd: Command, localize: Localize | None = None) -> ApplicationCommandPayload:
-    perms = _visible_to(cmd)
-    menu = isinstance(cmd, ContextMenu)
+    permissions = _visible_to(cmd)
+    is_menu = isinstance(cmd, ContextMenu)
+
     payload = ApplicationCommandPayload(
         name=cmd.name,
         # Discord requires an empty description on menus.
-        description="" if menu else cmd.slash_description,
-        type=cmd.type if menu else 1,
-        options=[] if menu else _options(cmd, localize),
-        description_localizations=None if menu else _localized(localize, cmd.description),
-        default_member_permissions=str(perms.value) if perms is not None else None,
+        description="" if is_menu else cmd.slash_description,
+        type=cmd.type if is_menu else 1,
+        options=[] if is_menu else _options(cmd, localize),
+        description_localizations=None if is_menu else _localized(localize, cmd.description),
+        default_member_permissions=str(permissions.value) if permissions is not None else None,
         nsfw=cmd.nsfw,
         contexts=_GUILD_ONLY_CONTEXTS if cmd.guild_only else _ALL_CONTEXTS,
         integration_types=_GUILD_AND_USER_INSTALL if cmd.user_install else _GUILD_INSTALL,
@@ -257,6 +266,7 @@ def build_payloads(
     for cmd in commands:
         if not (cmd.slash or isinstance(cmd, ContextMenu)) or cmd.parent is not None:
             continue
+
         payload = to_payload(cmd, localize)
         for scope in cmd.guild_ids or (None,):
             scopes.setdefault(scope, []).append(payload)
@@ -274,7 +284,7 @@ def payloads_equal(local: list[ApplicationCommandPayload], remote_json: bytes) -
     except msgspec.DecodeError:
         return False
 
-    def canonical(items: list[ApplicationCommandPayload]) -> bytes:
-        return _encoder.encode(sorted(items, key=lambda c: (c.type, c.name)))
+    def canonical(payloads: list[ApplicationCommandPayload]) -> bytes:
+        return _encoder.encode(sorted(payloads, key=lambda payload: (payload.type, payload.name)))
 
     return canonical(local) == canonical(remote)

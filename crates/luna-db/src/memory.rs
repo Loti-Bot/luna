@@ -1,10 +1,8 @@
-//! `memory://` and `json://path`: every table lives in memory, and the JSON backend writes
-//! the whole file after each committed change.
-//!
-//! Transactions work on copy-on-write snapshots of the tables they touch. Commit fails with
-//! `DbError::Conflict` if another write changed one of those tables in the meantime.
+//! `memory://` and `json://path`: every table lives in memory, and the JSON backend rewrites its
+//! file after each committed change.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -21,6 +19,7 @@ use crate::store::{Affected, Executor, Output, Store, Transaction};
 use crate::value::{KeyPart, Row, Value};
 
 type Key = Vec<KeyPart>;
+type UniqueIndex = HashMap<Key, Key>;
 
 const FORMAT: &str = "luna.database";
 const FORMAT_VERSION: u64 = 1;
@@ -29,7 +28,7 @@ const FORMAT_VERSION: u64 = 1;
 struct Table {
     rows: BTreeMap<Key, Row>,
     /// One map per unique constraint after the primary key, from its values to the row's key.
-    unique: Vec<HashMap<Key, Key>>,
+    unique: Vec<UniqueIndex>,
     next_id: i64,
     version: u64,
 }
@@ -39,146 +38,182 @@ impl Table {
         Self { unique: vec![HashMap::new(); model.keys.len() - 1], next_id: 1, ..Self::default() }
     }
 
-    fn pk(model: &Model, row: &Row) -> Result<Key> {
+    fn primary_key(model: &Model, row: &Row) -> Result<Key> {
         KeyPart::key(row, model.primary_key())
             .ok_or_else(|| DbError::query(format!("{}: the primary key cannot be None", model.name)))
     }
 
-    fn violation(model: &Model, key: usize) -> DbError {
-        DbError::UniqueViolation { model: model.name.clone(), fields: model.names(&model.keys[key]) }
+    fn violation(model: &Model, key_index: usize) -> DbError {
+        DbError::UniqueViolation { model: model.name.clone(), fields: model.names(&model.keys[key_index]) }
     }
 
-    /// Rows the filter can match, narrowed by a primary or unique key when it pins one down.
-    fn candidates<'a>(&'a self, model: &Model, filter: &Filter) -> Vec<&'a Row> {
-        let eq = filter.equalities();
-        for (k, fields) in model.keys.iter().enumerate() {
-            let values: Option<Key> =
-                fields.iter().map(|f| eq.iter().find(|(e, _)| e == f).and_then(|(_, v)| KeyPart::of(v))).collect();
-            if let Some(values) = values {
-                let pk = if k == 0 { Some(&values) } else { self.unique[k - 1].get(&values) };
-                return pk.and_then(|pk| self.rows.get(pk)).filter(|r| eval::matches(filter, r)).into_iter().collect();
-            }
+    /// The rows the filter matches, looked up by key when it pins one down.
+    fn matching_rows<'a>(&'a self, model: &Model, filter: &Filter) -> Vec<&'a Row> {
+        let equalities = filter.equalities();
+        let fixed_part = |field: &usize| {
+            let (_, value) = equalities.iter().find(|(fixed, _)| fixed == field)?;
+            KeyPart::of(value)
+        };
+
+        for (key_index, fields) in model.keys.iter().enumerate() {
+            let Some(key) = fields.iter().map(fixed_part).collect::<Option<Key>>() else { continue };
+
+            let primary_key = if key_index == 0 { Some(&key) } else { self.unique[key_index - 1].get(&key) };
+            return primary_key
+                .and_then(|primary_key| self.rows.get(primary_key))
+                .filter(|row| eval::matches(filter, row))
+                .into_iter()
+                .collect();
         }
-        self.rows.values().filter(|r| eval::matches(filter, r)).collect()
+
+        self.rows.values().filter(|row| eval::matches(filter, row)).collect()
     }
 
     fn matching_keys(&self, model: &Model, filter: &Filter) -> Result<Vec<Key>> {
-        self.candidates(model, filter).into_iter().map(|r| Self::pk(model, r)).collect()
+        self.matching_rows(model, filter).into_iter().map(|row| Self::primary_key(model, row)).collect()
     }
 
     /// All-or-nothing unless `skip_duplicates`, in which case conflicting rows are left out.
     fn insert(&mut self, model: &Model, rows: Vec<Row>, skip_duplicates: bool) -> Result<Vec<Row>> {
-        let auto = model.auto_field();
+        let auto_field = model.auto_field();
         let mut next_id = self.next_id;
-        let mut seen: Vec<HashSet<Key>> = vec![HashSet::new(); model.keys.len()];
+        let mut claimed: Vec<HashSet<Key>> = vec![HashSet::new(); model.keys.len()];
         let mut accepted = Vec::with_capacity(rows.len());
-        'rows: for mut row in rows {
-            if let Some(a) = auto {
-                if row[a].is_null() {
-                    row[a] = Value::Int(next_id);
+
+        for mut row in rows {
+            if let Some(field) = auto_field {
+                if row[field].is_null() {
+                    row[field] = Value::Int(next_id);
                 }
-                if let Value::Int(id) = row[a] {
+                if let Value::Int(id) = row[field] {
                     next_id = next_id.max(id.saturating_add(1));
                 }
             }
-            for (k, fields) in model.keys.iter().enumerate() {
-                let Some(values) = KeyPart::key(&row, fields) else { continue };
-                let taken =
-                    if k == 0 { self.rows.contains_key(&values) } else { self.unique[k - 1].contains_key(&values) };
-                if taken || !seen[k].insert(values) {
-                    if skip_duplicates {
-                        continue 'rows;
-                    }
-                    return Err(Self::violation(model, k));
-                }
+
+            match self.claim_keys(model, &row, &mut claimed) {
+                None => accepted.push(row),
+                Some(_) if skip_duplicates => {}
+                Some(taken_key) => return Err(Self::violation(model, taken_key)),
             }
-            accepted.push(row);
         }
+
         self.next_id = next_id;
         for row in &accepted {
-            let pk = Self::pk(model, row)?;
-            for (k, fields) in model.keys.iter().enumerate().skip(1) {
-                if let Some(values) = KeyPart::key(row, fields) {
-                    self.unique[k - 1].insert(values, pk.clone());
-                }
-            }
-            self.rows.insert(pk, row.clone());
+            let primary_key = Self::primary_key(model, row)?;
+            add_to_unique(&mut self.unique, model, row, &primary_key);
+            self.rows.insert(primary_key, row.clone());
         }
+
         Ok(accepted)
     }
 
-    /// Replaces the rows at `keys` with `new`. Unique keys are checked before anything changes.
-    fn replace(&mut self, model: &Model, keys: &[Key], new: &[Row]) -> Result<()> {
-        let updating: HashSet<&Key> = keys.iter().collect();
-        for (k, fields) in model.keys.iter().enumerate().skip(1) {
-            let mut seen = HashSet::new();
-            for row in new {
-                let Some(values) = KeyPart::key(row, fields) else { continue };
-                let held_elsewhere = self.unique[k - 1].get(&values).is_some_and(|owner| !updating.contains(owner));
-                if held_elsewhere || !seen.insert(values) {
-                    return Err(Self::violation(model, k));
+    /// Reserves the row's keys in `claimed`, or returns the index of the first one that a stored
+    /// row or an earlier row of the batch already holds.
+    fn claim_keys(&self, model: &Model, row: &Row, claimed: &mut [HashSet<Key>]) -> Option<usize> {
+        for (key_index, fields) in model.keys.iter().enumerate() {
+            let Some(key) = KeyPart::key(row, fields) else { continue };
+
+            let is_stored = if key_index == 0 {
+                self.rows.contains_key(&key)
+            } else {
+                self.unique[key_index - 1].contains_key(&key)
+            };
+            if is_stored || !claimed[key_index].insert(key) {
+                return Some(key_index);
+            }
+        }
+
+        None
+    }
+
+    /// Unique keys are checked before anything changes.
+    fn replace(&mut self, model: &Model, primary_keys: &[Key], new_rows: &[Row]) -> Result<()> {
+        let updating: HashSet<&Key> = primary_keys.iter().collect();
+        for (key_index, fields) in model.keys.iter().enumerate().skip(1) {
+            let mut claimed = HashSet::new();
+            for row in new_rows {
+                let Some(key) = KeyPart::key(row, fields) else { continue };
+
+                let is_held_elsewhere =
+                    self.unique[key_index - 1].get(&key).is_some_and(|owner| !updating.contains(owner));
+                if is_held_elsewhere || !claimed.insert(key) {
+                    return Err(Self::violation(model, key_index));
                 }
             }
         }
-        for pk in keys {
-            if let Some(old) = self.rows.get(pk) {
-                for (k, fields) in model.keys.iter().enumerate().skip(1) {
-                    if let Some(values) = KeyPart::key(old, fields) {
-                        self.unique[k - 1].remove(&values);
-                    }
-                }
-            }
+
+        // Every old key goes before any new one is added, since rows may trade keys.
+        for old_row in primary_keys.iter().filter_map(|primary_key| self.rows.get(primary_key)) {
+            remove_from_unique(&mut self.unique, model, old_row);
         }
-        for (pk, row) in keys.iter().zip(new) {
-            for (k, fields) in model.keys.iter().enumerate().skip(1) {
-                if let Some(values) = KeyPart::key(row, fields) {
-                    self.unique[k - 1].insert(values, pk.clone());
-                }
-            }
-            self.rows.insert(pk.clone(), row.clone());
+
+        for (primary_key, row) in primary_keys.iter().zip(new_rows) {
+            add_to_unique(&mut self.unique, model, row, primary_key);
+            self.rows.insert(primary_key.clone(), row.clone());
         }
+
         Ok(())
     }
 
     fn update(&mut self, model: &Model, filter: &Filter, changes: &[Change], output: Output) -> Result<Affected> {
-        let keys = self.matching_keys(model, filter)?;
-        let new = keys.iter().map(|k| eval::apply(model, &self.rows[k], changes)).collect::<Result<Vec<_>>>()?;
-        self.replace(model, &keys, &new)?;
-        Ok(Affected { count: keys.len() as u64, rows: if output == Output::Rows { new } else { Vec::new() } })
+        let primary_keys = self.matching_keys(model, filter)?;
+        let new_rows = primary_keys
+            .iter()
+            .map(|primary_key| eval::apply(model, &self.rows[primary_key], changes))
+            .collect::<Result<Vec<_>>>()?;
+        self.replace(model, &primary_keys, &new_rows)?;
+
+        let rows = if output == Output::Rows { new_rows } else { Vec::new() };
+        Ok(Affected { count: primary_keys.len() as u64, rows })
     }
 
     fn delete(&mut self, model: &Model, filter: &Filter, output: Output) -> Result<Affected> {
-        let keys = self.matching_keys(model, filter)?;
-        let mut rows = Vec::new();
-        for pk in &keys {
-            if let Some(old) = self.rows.remove(pk) {
-                for (k, fields) in model.keys.iter().enumerate().skip(1) {
-                    if let Some(values) = KeyPart::key(&old, fields) {
-                        self.unique[k - 1].remove(&values);
-                    }
-                }
-                if output == Output::Rows {
-                    rows.push(old);
-                }
+        let primary_keys = self.matching_keys(model, filter)?;
+        let mut deleted = Vec::new();
+
+        for primary_key in &primary_keys {
+            let Some(row) = self.rows.remove(primary_key) else { continue };
+
+            remove_from_unique(&mut self.unique, model, &row);
+            if output == Output::Rows {
+                deleted.push(row);
             }
         }
-        Ok(Affected { count: keys.len() as u64, rows })
+
+        Ok(Affected { count: primary_keys.len() as u64, rows: deleted })
     }
 
-    fn upsert(&mut self, model: &Model, key: usize, create: Row, changes: &[Change]) -> Result<Row> {
-        let filter = Filter::key(&model.keys[key], &create);
-        if let Some(pk) = self.matching_keys(model, &filter)?.pop() {
-            let row = eval::apply(model, &self.rows[&pk], changes)?;
-            self.replace(model, std::slice::from_ref(&pk), std::slice::from_ref(&row))?;
+    fn upsert(&mut self, model: &Model, key_index: usize, create: Row, changes: &[Change]) -> Result<Row> {
+        let filter = Filter::key(&model.keys[key_index], &create);
+        if let Some(primary_key) = self.matching_keys(model, &filter)?.pop() {
+            let row = eval::apply(model, &self.rows[&primary_key], changes)?;
+            self.replace(model, std::slice::from_ref(&primary_key), std::slice::from_ref(&row))?;
             return Ok(row);
         }
+
         self.insert(model, vec![create], false)?
             .pop()
             .ok_or_else(|| DbError::Backend("the insert returned no record".into()))
     }
 
     fn find(&self, model: &Model, find: &Find) -> Vec<Row> {
-        eval::page(model, find, self.candidates(model, &find.filter).into_iter().cloned().collect())
+        eval::page(model, find, self.matching_rows(model, &find.filter).into_iter().cloned().collect())
+    }
+}
+
+fn add_to_unique(unique: &mut [UniqueIndex], model: &Model, row: &Row, primary_key: &Key) {
+    for (fields, index) in model.keys[1..].iter().zip(unique) {
+        if let Some(key) = KeyPart::key(row, fields) {
+            index.insert(key, primary_key.clone());
+        }
+    }
+}
+
+fn remove_from_unique(unique: &mut [UniqueIndex], model: &Model, row: &Row) {
+    for (fields, index) in model.keys[1..].iter().zip(unique) {
+        if let Some(key) = KeyPart::key(row, fields) {
+            index.remove(&key);
+        }
     }
 }
 
@@ -199,8 +234,8 @@ impl State {
 #[derive(Debug)]
 struct JsonFile {
     path: PathBuf,
-    /// Held while writing, with the state version that is on disk.
-    written: tokio::sync::Mutex<u64>,
+    /// The state version on disk; locked for as long as a write takes.
+    written_version: tokio::sync::Mutex<u64>,
 }
 
 #[derive(Debug)]
@@ -211,39 +246,67 @@ struct Shared {
 }
 
 impl Shared {
-    fn write<R>(&self, model: &Model, f: impl FnOnce(&mut Table) -> Result<R>) -> Result<R> {
+    fn write<R>(&self, model: &Model, operation: impl FnOnce(&mut Table) -> Result<R>) -> Result<R> {
         let mut state = self.state.write();
+
         // Taken out of the map so `make_mut` only copies when a transaction holds a snapshot.
         // Table methods validate before they mutate, so an error leaves the table as it was.
-        let mut table = state.tables.remove(&model.name).unwrap_or_else(|| Arc::new(Table::new(model)));
-        let t = Arc::make_mut(&mut table);
-        let out = f(t);
-        if out.is_ok() {
-            t.version += 1;
+        let mut shared_table = state.tables.remove(&model.name).unwrap_or_else(|| Arc::new(Table::new(model)));
+        let table = Arc::make_mut(&mut shared_table);
+        let result = operation(table);
+
+        if result.is_ok() {
+            table.version += 1;
             state.version += 1;
         }
-        state.tables.insert(model.name.clone(), table);
-        out
+        state.tables.insert(model.name.clone(), shared_table);
+
+        result
+    }
+
+    /// Puts a transaction's tables in place, unless another write changed one it used.
+    fn publish(&self, transaction: TxState) -> Result<()> {
+        let mut state = self.state.write();
+
+        for (name, (base_version, _)) in &transaction.tables {
+            let current_version = state.tables.get(name).map_or(0, |table| table.version);
+            if current_version != *base_version {
+                return Err(DbError::Conflict(format!("{name} was changed by another write during the transaction")));
+            }
+        }
+
+        for (name, (base_version, mut table)) in transaction.tables {
+            if transaction.written.contains(&name) {
+                Arc::make_mut(&mut table).version = base_version + 1;
+                state.tables.insert(name, table);
+            }
+        }
+        state.version += 1;
+
+        Ok(())
     }
 
     /// Writes the latest state if it is newer than the file. Concurrent callers coalesce: the
     /// one holding the lock writes everything the others committed.
     async fn flush(&self) -> Result<()> {
         let Some(file) = &self.file else { return Ok(()) };
-        let mut written = file.written.lock().await;
+
+        let mut written_version = file.written_version.lock().await;
         let (version, tables, foreign) = {
-            let s = self.state.read();
-            (s.version, s.tables.clone(), s.foreign.clone())
+            let state = self.state.read();
+            (state.version, state.tables.clone(), state.foreign.clone())
         };
-        if version <= *written {
+        if version <= *written_version {
             return Ok(());
         }
+
         let schema = Arc::clone(&self.schema);
         let path = file.path.clone();
         tokio::task::spawn_blocking(move || write_file(&path, &schema, &tables, foreign))
             .await
-            .map_err(|e| DbError::Backend(e.to_string()))??;
-        *written = version;
+            .map_err(|error| DbError::Backend(error.to_string()))??;
+        *written_version = version;
+
         Ok(())
     }
 }
@@ -263,47 +326,49 @@ impl MemoryStore {
         let load_schema = Arc::clone(&schema);
         let state = tokio::task::spawn_blocking(move || read_file(&load_path, &load_schema))
             .await
-            .map_err(|e| DbError::Backend(e.to_string()))??;
-        let file = JsonFile { path, written: tokio::sync::Mutex::new(0) };
+            .map_err(|error| DbError::Backend(error.to_string()))??;
+
+        let file = JsonFile { path, written_version: tokio::sync::Mutex::new(0) };
         Ok(Self { shared: Arc::new(Shared { state: RwLock::new(state), schema, file: Some(file) }) })
     }
 
-    async fn write<R>(&self, model: &Model, f: impl FnOnce(&mut Table) -> Result<R>) -> Result<R> {
-        let out = self.shared.write(model, f)?;
+    async fn write<R>(&self, model: &Model, operation: impl FnOnce(&mut Table) -> Result<R>) -> Result<R> {
+        let output = self.shared.write(model, operation)?;
         self.shared.flush().await?;
-        Ok(out)
+
+        Ok(output)
     }
 
-    fn read<R>(&self, model: &Model, f: impl FnOnce(&Table) -> R) -> R {
+    fn read<R>(&self, model: &Model, operation: impl FnOnce(&Table) -> R) -> R {
         let table = self.shared.state.read().table(model);
-        f(&table)
+        operation(&table)
     }
 }
 
 #[async_trait]
 impl Executor for MemoryStore {
     async fn find(&self, model: &Model, find: &Find) -> Result<Vec<Row>> {
-        Ok(self.read(model, |t| t.find(model, find)))
+        Ok(self.read(model, |table| table.find(model, find)))
     }
 
     async fn count(&self, model: &Model, filter: &Filter) -> Result<u64> {
-        Ok(self.read(model, |t| t.candidates(model, filter).len() as u64))
+        Ok(self.read(model, |table| table.matching_rows(model, filter).len() as u64))
     }
 
     async fn insert(&self, model: &Model, rows: Vec<Row>, skip_duplicates: bool) -> Result<Vec<Row>> {
-        self.write(model, |t| t.insert(model, rows, skip_duplicates)).await
+        self.write(model, |table| table.insert(model, rows, skip_duplicates)).await
     }
 
     async fn update(&self, model: &Model, filter: &Filter, changes: &[Change], output: Output) -> Result<Affected> {
-        self.write(model, |t| t.update(model, filter, changes, output)).await
+        self.write(model, |table| table.update(model, filter, changes, output)).await
     }
 
     async fn delete(&self, model: &Model, filter: &Filter, output: Output) -> Result<Affected> {
-        self.write(model, |t| t.delete(model, filter, output)).await
+        self.write(model, |table| table.delete(model, filter, output)).await
     }
 
     async fn upsert(&self, model: &Model, key: usize, create: Row, changes: &[Change]) -> Result<Row> {
-        self.write(model, |t| t.upsert(model, key, create, changes)).await
+        self.write(model, |table| table.upsert(model, key, create, changes)).await
     }
 }
 
@@ -325,8 +390,8 @@ impl Store for MemoryStore {
     }
 
     async fn close(&self) {
-        if let Err(e) = self.shared.flush().await {
-            tracing::error!(error = %e, "could not write the JSON database on close");
+        if let Err(error) = self.shared.flush().await {
+            tracing::error!(error = %error, "could not write the JSON database on close");
         }
     }
 }
@@ -345,17 +410,19 @@ struct MemoryTransaction {
 }
 
 impl MemoryTransaction {
-    fn with<R>(&self, model: &Model, write: bool, f: impl FnOnce(&mut Table) -> Result<R>) -> Result<R> {
+    fn with<R>(&self, model: &Model, is_write: bool, operation: impl FnOnce(&mut Table) -> Result<R>) -> Result<R> {
         let mut guard = self.state.lock();
-        let tx = guard.as_mut().ok_or(DbError::TransactionClosed)?;
-        let (_, table) = tx.tables.entry(model.name.clone()).or_insert_with(|| {
+        let transaction = guard.as_mut().ok_or(DbError::TransactionClosed)?;
+        let (_, table) = transaction.tables.entry(model.name.clone()).or_insert_with(|| {
             let table = self.shared.state.read().table(model);
             (table.version, table)
         });
-        if write {
-            tx.written.insert(model.name.clone());
+
+        if is_write {
+            transaction.written.insert(model.name.clone());
         }
-        f(Arc::make_mut(table))
+
+        operation(Arc::make_mut(table))
     }
 
     fn take(&self) -> Result<TxState> {
@@ -366,55 +433,39 @@ impl MemoryTransaction {
 #[async_trait]
 impl Executor for MemoryTransaction {
     async fn find(&self, model: &Model, find: &Find) -> Result<Vec<Row>> {
-        self.with(model, false, |t| Ok(t.find(model, find)))
+        self.with(model, false, |table| Ok(table.find(model, find)))
     }
 
     async fn count(&self, model: &Model, filter: &Filter) -> Result<u64> {
-        self.with(model, false, |t| Ok(t.candidates(model, filter).len() as u64))
+        self.with(model, false, |table| Ok(table.matching_rows(model, filter).len() as u64))
     }
 
     async fn insert(&self, model: &Model, rows: Vec<Row>, skip_duplicates: bool) -> Result<Vec<Row>> {
-        self.with(model, true, |t| t.insert(model, rows, skip_duplicates))
+        self.with(model, true, |table| table.insert(model, rows, skip_duplicates))
     }
 
     async fn update(&self, model: &Model, filter: &Filter, changes: &[Change], output: Output) -> Result<Affected> {
-        self.with(model, true, |t| t.update(model, filter, changes, output))
+        self.with(model, true, |table| table.update(model, filter, changes, output))
     }
 
     async fn delete(&self, model: &Model, filter: &Filter, output: Output) -> Result<Affected> {
-        self.with(model, true, |t| t.delete(model, filter, output))
+        self.with(model, true, |table| table.delete(model, filter, output))
     }
 
     async fn upsert(&self, model: &Model, key: usize, create: Row, changes: &[Change]) -> Result<Row> {
-        self.with(model, true, |t| t.upsert(model, key, create, changes))
+        self.with(model, true, |table| table.upsert(model, key, create, changes))
     }
 }
 
 #[async_trait]
 impl Transaction for MemoryTransaction {
     async fn commit(&self) -> Result<()> {
-        let tx = self.take()?;
-        if tx.written.is_empty() {
+        let transaction = self.take()?;
+        if transaction.written.is_empty() {
             return Ok(());
         }
-        {
-            let mut state = self.shared.state.write();
-            for (name, (base, _)) in &tx.tables {
-                let current = state.tables.get(name).map_or(0, |t| t.version);
-                if current != *base {
-                    return Err(DbError::Conflict(format!(
-                        "{name} was changed by another write during the transaction"
-                    )));
-                }
-            }
-            for (name, (base, mut table)) in tx.tables {
-                if tx.written.contains(&name) {
-                    Arc::make_mut(&mut table).version = base + 1;
-                    state.tables.insert(name, table);
-                }
-            }
-            state.version += 1;
-        }
+
+        self.shared.publish(transaction)?;
         self.shared.flush().await
     }
 
@@ -426,98 +477,125 @@ impl Transaction for MemoryTransaction {
 fn read_file(path: &Path, schema: &Schema) -> Result<State> {
     let mut state = State::default();
     let bytes = match std::fs::read(path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(state),
-        Err(e) => return Err(DbError::Connect(format!("could not read {}: {e}", path.display()))),
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(state),
+        Err(error) => return Err(DbError::Connect(format!("could not read {}: {error}", path.display()))),
     };
-    let bad = |msg: String| DbError::Connect(format!("{} is not a Luna JSON database: {msg}", path.display()));
-    let mut doc: Map<String, Json> = serde_json::from_slice(&bytes).map_err(|e| bad(e.to_string()))?;
-    if doc.get("format").and_then(Json::as_str) != Some(FORMAT) {
-        return Err(bad("missing \"format\": \"luna.database\"".into()));
+
+    let mut document: Map<String, Json> =
+        serde_json::from_slice(&bytes).map_err(|error| invalid_file(path, &error.to_string()))?;
+    if document.get("format").and_then(Json::as_str) != Some(FORMAT) {
+        return Err(invalid_file(path, "missing \"format\": \"luna.database\""));
     }
-    match doc.get("version").and_then(Json::as_u64) {
-        Some(FORMAT_VERSION) => {}
-        other => return Err(bad(format!("unsupported version {other:?}"))),
+
+    let version = document.get("version").and_then(Json::as_u64);
+    if version != Some(FORMAT_VERSION) {
+        return Err(invalid_file(path, &format!("unsupported version {version:?}")));
     }
-    let Some(Json::Object(mut tables)) = doc.remove("tables") else {
-        return Err(bad("missing \"tables\"".into()));
+
+    let Some(Json::Object(mut tables)) = document.remove("tables") else {
+        return Err(invalid_file(path, "missing \"tables\""));
     };
+
     for model in &schema.models {
         let Some(stored) = tables.remove(&model.table) else { continue };
-        let next_id = stored.get("next_id").and_then(Json::as_i64).unwrap_or(1);
-        let Some(Json::Array(rows)) = stored.get("rows") else {
-            return Err(bad(format!("table {} has no rows list", model.table)));
-        };
-        let rows = rows.iter().map(|r| load_row(model, r)).collect::<Result<Vec<_>>>()?;
-        let mut table = Table::new(model);
-        table.insert(model, rows, false).map_err(|e| match e {
-            // A unique key added to the model after the rows were written; the SQL backends
-            // refuse the same change in push().
-            DbError::UniqueViolation { fields, .. } => DbError::schema(format!(
-                "{}: existing rows already break the unique constraint on ({})",
-                model.table,
-                fields.join(", ")
-            )),
-            other => bad(format!("table {}: {other}", model.table)),
-        })?;
-        table.next_id = table.next_id.max(next_id);
-        state.tables.insert(model.name.clone(), Arc::new(table));
+        state.tables.insert(model.name.clone(), Arc::new(load_table(path, model, &stored)?));
     }
     state.foreign = tables;
+
     Ok(state)
+}
+
+fn invalid_file(path: &Path, reason: &str) -> DbError {
+    DbError::Connect(format!("{} is not a Luna JSON database: {reason}", path.display()))
+}
+
+fn load_table(path: &Path, model: &Model, stored: &Json) -> Result<Table> {
+    let next_id = stored.get("next_id").and_then(Json::as_i64).unwrap_or(1);
+    let Some(Json::Array(rows)) = stored.get("rows") else {
+        return Err(invalid_file(path, &format!("table {} has no rows list", model.table)));
+    };
+    let rows = rows.iter().map(|row| load_row(model, row)).collect::<Result<Vec<_>>>()?;
+
+    let mut table = Table::new(model);
+    table.insert(model, rows, false).map_err(|error| match error {
+        // A unique key added to the model after the rows were written; the SQL backends
+        // refuse the same change in push().
+        DbError::UniqueViolation { fields, .. } => DbError::schema(format!(
+            "{}: existing rows already break the unique constraint on ({})",
+            model.table,
+            fields.join(", ")
+        )),
+        other => invalid_file(path, &format!("table {}: {other}", model.table)),
+    })?;
+    table.next_id = table.next_id.max(next_id);
+
+    Ok(table)
 }
 
 /// Columns added to the model since the row was written take the field's default.
 fn load_row(model: &Model, json: &Json) -> Result<Row> {
-    let Json::Object(map) = json else {
+    let Json::Object(record) = json else {
         return Err(DbError::Connect(format!("table {}: a row is not an object", model.table)));
     };
+
     model
         .fields
         .iter()
-        .enumerate()
-        .map(|(i, f)| match map.get(&f.column) {
-            Some(v) => Value::from_json(f, v),
-            None if f.nullable => Ok(Value::Null),
-            None => model.defaults[i].clone().ok_or_else(|| {
-                DbError::Schema(format!("table {}: rows have no {} and the field has no default", model.table, f.name))
+        .zip(&model.defaults)
+        .map(|(field, default)| match record.get(&field.column) {
+            Some(json) => Value::from_json(field, json),
+            None if field.nullable => Ok(Value::Null),
+            None => default.clone().ok_or_else(|| {
+                DbError::Schema(format!(
+                    "table {}: rows have no {} and the field has no default",
+                    model.table, field.name
+                ))
             }),
         })
         .collect()
 }
 
+/// `stored_tables` starts as the tables no registered model uses.
 fn write_file(
     path: &Path,
     schema: &Schema,
     tables: &HashMap<String, Arc<Table>>,
-    mut out: Map<String, Json>,
+    mut stored_tables: Map<String, Json>,
 ) -> Result<()> {
     for model in &schema.models {
         let Some(table) = tables.get(&model.name) else { continue };
-        let rows: Vec<Json> = table.rows.values().map(|r| encode(model, r)).collect();
+
         let mut stored = Map::new();
         if model.auto_field().is_some() {
             stored.insert("next_id".into(), Json::from(table.next_id));
         }
-        stored.insert("rows".into(), Json::Array(rows));
-        out.insert(model.table.clone(), Json::Object(stored));
+        stored.insert("rows".into(), table.rows.values().map(|row| encode(model, row)).collect());
+        stored_tables.insert(model.table.clone(), Json::Object(stored));
     }
-    let mut doc = Map::new();
-    doc.insert("format".into(), Json::from(FORMAT));
-    doc.insert("version".into(), Json::from(FORMAT_VERSION));
-    doc.insert("tables".into(), Json::Object(out));
-    let bytes = serde_json::to_vec_pretty(&Json::Object(doc)).map_err(|e| DbError::Backend(e.to_string()))?;
-    let io = |e: std::io::Error| DbError::Backend(format!("could not write {}: {e}", path.display()));
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir).map_err(io)?;
+
+    let mut document = Map::new();
+    document.insert("format".into(), Json::from(FORMAT));
+    document.insert("version".into(), Json::from(FORMAT_VERSION));
+    document.insert("tables".into(), Json::Object(stored_tables));
+    let bytes =
+        serde_json::to_vec_pretty(&Json::Object(document)).map_err(|error| DbError::Backend(error.to_string()))?;
+
+    write_atomically(path, &bytes)
+        .map_err(|error| DbError::Backend(format!("could not write {}: {error}", path.display())))
+}
+
+/// Writes beside the target and renames over it, so a crash never leaves half a file.
+fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(directory) = path.parent().filter(|directory| !directory.as_os_str().is_empty()) {
+        std::fs::create_dir_all(directory)?;
     }
-    // Write beside the target and rename over it, so a crash never leaves half a file.
-    let tmp = path.with_extension("json.tmp");
-    {
-        use std::io::Write as _;
-        let mut f = std::fs::File::create(&tmp).map_err(io)?;
-        f.write_all(&bytes).map_err(io)?;
-        f.sync_all().map_err(io)?;
-    }
-    std::fs::rename(&tmp, path).map_err(io)
+
+    let temporary_path = path.with_extension("json.tmp");
+    let mut file = std::fs::File::create(&temporary_path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+
+    std::fs::rename(&temporary_path, path)
 }

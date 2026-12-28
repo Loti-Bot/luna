@@ -1,14 +1,4 @@
-"""Runs scheduled jobs: persisted one-off and repeating runs of a :class:`JobType`.
-
-Where :func:`luna.tasks.loop` repeats code on a fixed schedule, the scheduler runs work that
-the bot decides on while it is running, such as a reminder, a temporary ban or a giveaway
-ending, and keeps it in a :class:`~luna.tasks.stores.JobStore` until it has run.
-
-Like loops, jobs only run while the bot is live, so a rolling restart never runs one in both
-workers. Delivery is at least once: a job that was running when its process died runs again,
-so handlers should tolerate a repeat. A job that is due while the bot is down runs as soon
-as it is back, unless its type sets ``max_lateness``.
-"""
+"""Runs stored jobs when they are due."""
 
 from __future__ import annotations
 
@@ -36,13 +26,16 @@ _log = logging.getLogger("luna.tasks")
 type ErrorHandler = Callable[[Job[object], Exception], None]
 type ShardSource = Callable[[], tuple[Sequence[int], int]]
 
-# Upper bound on one sleep, so a jump in the wall clock is noticed within this long.
+# Seconds. Caps one sleep, so a jump in the wall clock is noticed within this long.
 _MAX_SLEEP = 60.0
 _STORE_RETRY = 5.0
 
 
 class Scheduler:
-    """Runs jobs from a store. The bot's is ``bot.scheduler``; see :mod:`luna.tasks.scheduler`."""
+    """Runs jobs from a store while the bot is live. The bot's is ``bot.scheduler``.
+
+    Delivery is at least once: a job that was running when its process died runs again.
+    """
 
     __slots__: tuple[str, ...] = (
         "_cancelled",
@@ -201,6 +194,7 @@ class Scheduler:
         run_at = _resolve_time(now, at=at, after=after, every=every)
         if every is not None and every <= timedelta(0):
             raise ValueError("every must be positive")
+
         # Encoding and decoding here reports a bad payload to the caller, not to a run hours later.
         raw = msgspec.json.encode(data)
         value = job_type.decode(raw)
@@ -216,20 +210,30 @@ class Scheduler:
             guild_id=guild_id,
             every=every.total_seconds() if every is not None else None,
         )
+
         if key is None:
             await self._store.put(stored)
-        else:
-            lock = self._key_locks.get((job_type.name, key))
-            if lock is None:
-                lock = self._key_locks[job_type.name, key] = asyncio.Lock()
-            async with lock:
-                for existing in await self._store.find(job_type.name, key=key):
-                    if not replace:
-                        return Job(self, existing, job_type.decode(existing.data))
-                    _ = await self.cancel(existing.id)
-                await self._store.put(stored)
+        elif (existing := await self._put_keyed(stored, key, replace=replace)) is not None:
+            return Job(self, existing, job_type.decode(existing.data))
+
         self._wake.set()
         return Job(self, stored, value)
+
+    async def _put_keyed(self, stored: StoredJob, key: str, *, replace: bool) -> StoredJob | None:
+        """Stores the job in place of any pending one with its key. Without ``replace``, a pending
+        job is kept and returned instead."""
+        lock = self._key_locks.get((stored.name, key))
+        if lock is None:
+            lock = self._key_locks[stored.name, key] = asyncio.Lock()
+
+        async with lock:
+            for existing in await self._store.find(stored.name, key=key):
+                if not replace:
+                    return existing
+                _ = await self.cancel(existing.id)
+            await self._store.put(stored)
+
+        return None
 
     def start(self) -> None:
         """Opens the store and starts running due jobs. Does nothing if already running."""
@@ -273,6 +277,7 @@ class Scheduler:
             shard = shard_for(guild_id, count)
         elif shard is None:
             shard = owned[0]
+
         if shard not in owned:
             msg = f"shard {shard} belongs to another process; schedule this job from there"
             raise LunaError(msg)
@@ -282,10 +287,12 @@ class Scheduler:
         if previous is not None:
             with contextlib.suppress(Exception):
                 await previous
+
         owned, count = self._shards()
         await self._store.open(owned, count)
         self._opened = True
         self._ready.set()
+
         while True:
             self._wake.clear()
             try:
@@ -293,6 +300,7 @@ class Scheduler:
             except Exception:  # noqa: BLE001 - a failing store must not stop the scheduler for good
                 _log.exception("could not read scheduled jobs; retrying in %.0fs", _STORE_RETRY)
                 delay = _STORE_RETRY
+
             with contextlib.suppress(TimeoutError):
                 async with asyncio.timeout(delay):
                     _ = await self._wake.wait()
@@ -303,10 +311,12 @@ class Scheduler:
         free = self.max_concurrency - len(self._running)
         if free <= 0:
             return _MAX_SLEEP  # a finishing run wakes the loop
+
         for stored in await self._store.due(time.time(), names=names, exclude=self._running, limit=free):
             self._launch(stored)
         if len(self._running) >= self.max_concurrency:
             return _MAX_SLEEP
+
         next_at = await self._store.next_run_at(names=names, exclude=self._running)
         if next_at is None:
             return _MAX_SLEEP
@@ -316,55 +326,61 @@ class Scheduler:
         task = asyncio.get_running_loop().create_task(self._execute(stored), name=f"luna-job-{stored.name}")
         self._running[stored.id] = task
 
-        def done(t: asyncio.Task[None]) -> None:
+        def release(finished: asyncio.Task[None]) -> None:
             _ = self._running.pop(stored.id, None)
             self._wake.set()
-            if not t.cancelled() and (error := t.exception()) is not None:
+            if not finished.cancelled() and (error := finished.exception()) is not None:
                 _log.error("could not record the outcome of job %s (%s)", stored.name, stored.id, exc_info=error)
 
-        task.add_done_callback(done)
+        task.add_done_callback(release)
 
     async def _execute(self, stored: StoredJob) -> None:
         job_type = self._types.get(stored.name)
         if job_type is None:
             return
-        labels = {"job": stored.name}
+
         now = time.time()
         lateness = max(0.0, now - stored.run_at)
         max_lateness = job_type.max_lateness
         if max_lateness is not None and lateness > max_lateness.total_seconds():
             _log.info("skipping job %s (%s): %.0fs late", stored.name, stored.id, lateness)
-            self._metrics.increment("luna_jobs_total", labels={**labels, "outcome": "expired"})
+            self._count_outcome(stored, "expired")
             await self._done(stored, now)
             return
+
+        labels = {"job": stored.name}
         self._metrics.observe("luna_job_lateness_seconds", lateness, labels)
         started = time.perf_counter()
         try:
             await job_type.run_stored(self, stored)
-        except PayloadError as e:
-            # The handler's payload type changed under a stored job; retrying cannot help.
-            _log.error(
-                "dropping job %s (%s), whose payload no longer decodes (%s): %s",
-                stored.name,
-                stored.id,
-                e,
-                bytes(stored.data).decode(errors="replace"),
-            )
-            self._metrics.increment("luna_jobs_total", labels={**labels, "outcome": "invalid"})
-            self._cancelled.discard(stored.id)
-            _ = await self._store.delete(stored.id)
-            return
-        except Exception as e:  # noqa: BLE001 - a failed run is retried or reported, never raised
-            await self._failed(job_type, stored, e)
+        except PayloadError as error:
+            await self._drop_undecodable(stored, error)
+        except Exception as error:  # noqa: BLE001 - a failed run is retried or reported, never raised
+            await self._failed(job_type, stored, error)
         else:
-            self._metrics.increment("luna_jobs_total", labels={**labels, "outcome": "ok"})
+            self._count_outcome(stored, "ok")
             await self._done(stored, time.time())
         finally:
             self._metrics.observe("luna_job_duration_seconds", time.perf_counter() - started, labels)
 
+    def _count_outcome(self, stored: StoredJob, outcome: str) -> None:
+        self._metrics.increment("luna_jobs_total", labels={"job": stored.name, "outcome": outcome})
+
+    async def _drop_undecodable(self, stored: StoredJob, error: PayloadError) -> None:
+        """The handler's payload type changed under a stored job, so retrying cannot help."""
+        _log.error(
+            "dropping job %s (%s), whose payload no longer decodes (%s): %s",
+            stored.name,
+            stored.id,
+            error,
+            bytes(stored.data).decode(errors="replace"),
+        )
+        self._count_outcome(stored, "invalid")
+        self._cancelled.discard(stored.id)
+        _ = await self._store.delete(stored.id)
+
     async def _failed(self, job_type: JobTypeBase, stored: StoredJob, error: Exception) -> None:
         attempt = stored.attempt + 1
-        labels = {"job": stored.name}
         if attempt <= job_type.retries and stored.id not in self._cancelled:
             delay = job_type.retry_delay(attempt)
             _log.warning(
@@ -376,10 +392,11 @@ class Scheduler:
                 job_type.retries,
                 delay,
             )
-            self._metrics.increment("luna_jobs_total", labels={**labels, "outcome": "retry"})
+            self._count_outcome(stored, "retry")
             await self._store.put(msgspec.structs.replace(stored, run_at=time.time() + delay, attempt=attempt))
             return
-        self._metrics.increment("luna_jobs_total", labels={**labels, "outcome": "failed"})
+
+        self._count_outcome(stored, "failed")
         self._report(job_type, stored, error)
         await self._done(stored, time.time())
 
@@ -391,6 +408,7 @@ class Scheduler:
         if stored.every is None:
             _ = await self._store.delete(stored.id)
             return
+
         missed = max(0, math.floor((now - stored.run_at) / stored.every))
         next_at = stored.run_at + stored.every * (missed + 1)
         await self._store.put(msgspec.structs.replace(stored, run_at=next_at, attempt=0))
@@ -399,6 +417,7 @@ class Scheduler:
         if self._on_error is None:
             _log.error("job %s (%s) failed", stored.name, stored.id, exc_info=error)
             return
+
         try:
             job = job_type.wrap(self, stored)
         except (msgspec.ValidationError, msgspec.DecodeError):
@@ -412,12 +431,14 @@ class Scheduler:
         if previous is not None:
             with contextlib.suppress(Exception):
                 await previous
+
         running = list(self._running.values())
         if running:
             _, late = await asyncio.wait(running, timeout=grace)
-            for t in late:
-                _ = t.cancel()
+            for late_run in late:
+                _ = late_run.cancel()
             _ = await asyncio.gather(*late, return_exceptions=True)
+
         self._cancelled.clear()
         if self._opened:
             self._opened = False

@@ -8,7 +8,7 @@ from msgspec import UNSET, UnsetType
 from luna.models.base import Model, Payload
 from luna.models.user import User
 
-# Team member who accepted the invite; invited members are listed but hold no access yet.
+# Invited team members are listed too, but hold no access until they accept.
 _ACCEPTED = 2
 
 __all__ = (
@@ -94,18 +94,21 @@ class Application(Model, kw_only=True):
         """
         if self.team is None:
             return frozenset({self.owner.id}) if self.owner is not None else frozenset()
-        ids = {
+
+        owner_ids = {
             member.user.id
             for member in self.team.members
             if member.membership_state == _ACCEPTED and member.role != "read_only"
         }
+
         if self.team.owner_user_id is not None:
-            ids.add(self.team.owner_user_id)
-        return frozenset(ids)
+            owner_ids.add(self.team.owner_user_id)
+
+        return frozenset(owner_ids)
 
 
 class ApplicationEditPayload(Payload, kw_only=True):
-    """Body of Edit Current Application. Only the ``*_LIMITED`` intent flags can change."""
+    """Only the ``*_LIMITED`` intent flags can change."""
 
     custom_install_url: str | UnsetType = UNSET
     description: str | UnsetType = UNSET

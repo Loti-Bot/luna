@@ -1,5 +1,4 @@
-//! Property tests for the cache's gateway payload parsing: any dispatch body must either fill
-//! the cache or be ignored, never panic.
+//! Any dispatch body must either fill the cache or be ignored, never panic.
 
 use luna_core::cache::{Cache, CachePolicy};
 use proptest::prelude::*;
@@ -65,8 +64,8 @@ fn scalar() -> impl Strategy<Value = Value> {
         any::<bool>().prop_map(Value::from),
         any::<i64>().prop_map(Value::from),
         any::<u64>().prop_map(Value::from),
-        any::<f64>().prop_filter("finite", |f| f.is_finite()).prop_map(Value::from),
-        any::<u64>().prop_map(|n| Value::from(n.to_string())),
+        any::<f64>().prop_filter("finite", |number| number.is_finite()).prop_map(Value::from),
+        any::<u64>().prop_map(|number| Value::from(number.to_string())),
         Just(Value::from("2024-02-29T23:59:60.123456+14:00")),
         Just(Value::from("a_0123456789abcdef0123456789abcdef")),
         "\\PC{0,24}".prop_map(Value::from),
@@ -77,8 +76,9 @@ fn value() -> impl Strategy<Value = Value> {
     scalar().prop_recursive(4, 64, 8, |inner| {
         prop_oneof![
             proptest::collection::vec(inner.clone(), 0..6).prop_map(Value::Array),
-            proptest::collection::vec((prop::sample::select(&KEYS[..]), inner), 0..8)
-                .prop_map(|kv| Value::Object(kv.into_iter().map(|(k, v)| (k.to_owned(), v)).collect::<Map<_, _>>())),
+            proptest::collection::vec((prop::sample::select(&KEYS[..]), inner), 0..8).prop_map(|fields| Value::Object(
+                fields.into_iter().map(|(name, value)| (name.to_owned(), value)).collect::<Map<_, _>>()
+            )),
         ]
     })
 }
@@ -108,17 +108,17 @@ proptest! {
     }
 
     #[test]
-    fn timestamps_and_hashes_from_any_string_never_panic(s in "\\PC{0,40}", t in "[0-9:+ZT.-]{0,32}") {
+    fn timestamps_and_hashes_from_any_string_never_panic(text in "\\PC{0,40}", joined_at in "[0-9:+ZT.-]{0,32}") {
         let cache = Cache::new(CachePolicy::default());
-        let body = json!({"id": "5", "guild_id": "1", "user": {"id": "5", "avatar": s}, "joined_at": t, "premium_since": s});
+        let body = json!({"id": "5", "guild_id": "1", "user": {"id": "5", "avatar": text}, "joined_at": joined_at, "premium_since": text});
         apply(&cache, "GUILD_MEMBER_ADD", &body);
     }
 
     #[test]
     fn guilds_round_trip_through_dump(id in 1u64..u64::MAX, name in "\\PC{0,32}", channels in proptest::collection::btree_set(1u64..u64::MAX, 0..6)) {
         let cache = Cache::new(CachePolicy::default());
-        let chans: Vec<Value> = channels.iter().map(|c| json!({"id": c.to_string(), "type": 0, "name": "c"})).collect();
-        apply(&cache, "GUILD_CREATE", &json!({"id": id.to_string(), "name": name, "channels": chans}));
+        let payloads: Vec<Value> = channels.iter().map(|channel_id| json!({"id": channel_id.to_string(), "type": 0, "name": "c"})).collect();
+        apply(&cache, "GUILD_CREATE", &json!({"id": id.to_string(), "name": name, "channels": payloads}));
         let dump = cache.dump();
         prop_assert_eq!(dump.guilds.len(), 1);
         prop_assert_eq!(&dump.guilds[0].0.name[..], name.as_str());

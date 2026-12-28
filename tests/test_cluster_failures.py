@@ -1,9 +1,6 @@
-"""Failure injection against real worker processes: crashes and hangs at every stage of a
-worker's life, network partitions between the supervisor and a node, and shutdown by signal.
+"""Failure injection against real worker processes, using the faults in ``tests/cluster_worker.py``.
 
-The workers are ``tests/cluster_worker.py``. Each logs when it starts and stops dispatching and
-checks, before it starts, that no other live worker is dispatching the same shards; every test
-asserts that check never fired.
+Workers log an overlap when another live one is dispatching their shards; tests assert none did.
 """
 
 from __future__ import annotations
@@ -33,8 +30,6 @@ SECRET = b"a shared secret for the tests"
 
 
 class Lab:
-    """A supervisor's surroundings: fault files to drop and the workers' event log."""
-
     def __init__(self, root: Path) -> None:
         self.root: Path = root
         self.faults: Path = root / "faults"
@@ -105,52 +100,54 @@ async def until[T](check: Callable[[], T | None], within: float = 30) -> T:
 
 
 @contextlib.asynccontextmanager
-async def watching(sup: Supervisor) -> AsyncGenerator[Supervisor]:
-    watcher = asyncio.create_task(sup.watch())
+async def watching(supervisor: Supervisor) -> AsyncGenerator[Supervisor]:
+    watcher = asyncio.create_task(supervisor.watch())
     try:
-        yield sup
+        yield supervisor
     finally:
         _ = watcher.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await watcher
-        await sup.stop()
+        await supervisor.stop()
 
 
-def replaced(sup: Supervisor, cluster: int, old: Worker) -> Worker | None:
+def replaced(supervisor: Supervisor, cluster: int, old: Worker) -> Worker | None:
     """The worker running ``cluster`` once it replaced ``old`` and is ready."""
-    new = sup.workers.get(cluster)
+    new = supervisor.workers.get(cluster)
     return new if new is not None and new is not old and new.phase == "ready" else None
 
 
 def test_crash_after_ready_restarts_with_doubling_backoff(lab: Lab) -> None:
     async def main() -> None:
-        sup = lab.supervisor(2, 4, restart_delay=0.4, max_restart_delay=30)
-        await sup.start()
-        async with watching(sup):
-            first, other = sup.workers[0], sup.workers[1]
-            reply = (await sup.forward("crash", cluster=0, within=5))[0]
+        supervisor = lab.supervisor(2, 4, restart_delay=0.4, max_restart_delay=30)
+        await supervisor.start()
+        async with watching(supervisor):
+            first, other = supervisor.workers[0], supervisor.workers[1]
+            reply = (await supervisor.forward("crash", cluster=0, within=5))[0]
             assert not reply.ok
-            down = await until(lambda: sup.health().workers[0] if sup.workers[0].returncode is not None else None)
+            down = await until(
+                lambda: supervisor.health().workers[0] if supervisor.workers[0].returncode is not None else None
+            )
             assert down.phase == "exited"
             assert down.restart_in is not None
 
-            second = await until(lambda: replaced(sup, 0, first))
+            second = await until(lambda: replaced(supervisor, 0, first))
             assert first.exited_at is not None
             assert second.spawned_at - first.exited_at >= 0.4 * 0.95
 
             # A second crash right away waits twice as long.
-            assert not (await sup.forward("crash", cluster=0, within=5))[0].ok
-            third = await until(lambda: replaced(sup, 0, second))
+            assert not (await supervisor.forward("crash", cluster=0, within=5))[0].ok
+            third = await until(lambda: replaced(supervisor, 0, second))
             assert second.exited_at is not None
             assert third.spawned_at - second.exited_at >= 0.8 * 0.95
 
-            health = sup.health()
+            health = supervisor.health()
             assert health.ready
             assert (health.workers[0].restarts, health.workers[0].last_exit) == (2, 6)
-            assert sup.workers[1] is other
+            assert supervisor.workers[1] is other
             assert health.workers[1].restarts == 0
-            assert "restarted 2x, last exit 6" in sup.status()[-2]
-            assert b'"ready":true' in msgspec.json.encode(sup.health())
+            assert "restarted 2x, last exit 6" in supervisor.status()[-2]
+            assert b'"ready":true' in msgspec.json.encode(supervisor.health())
         assert lab.overlaps() == []
 
     run(main())
@@ -160,13 +157,13 @@ def test_crashes_and_hangs_while_starting_are_restarted(lab: Lab) -> None:
     lab.fault("boot-0", "identify-1", "hang-identify-2")
 
     async def main() -> None:
-        sup = lab.supervisor(4, 4, restart_delay=0.2, ready_timeout=3)
-        await sup.start()
-        assert [w.phase for _, w in sorted(sup.workers.items())][3] == "ready"
-        async with watching(sup):
-            _ = await until(lambda: True if sup.health().ready else None, within=60)
-            health = sup.health()
-            assert [w.restarts for w in health.workers] == [1, 1, 1, 0]
+        supervisor = lab.supervisor(4, 4, restart_delay=0.2, ready_timeout=3)
+        await supervisor.start()
+        assert [worker.phase for _, worker in sorted(supervisor.workers.items())][3] == "ready"
+        async with watching(supervisor):
+            _ = await until(lambda: True if supervisor.health().ready else None, within=60)
+            health = supervisor.health()
+            assert [worker.restarts for worker in health.workers] == [1, 1, 1, 0]
             assert health.workers[0].last_exit == 3
             assert health.workers[1].last_exit == 4
             assert health.workers[2].last_exit not in {None, 0}  # killed for hanging
@@ -179,10 +176,10 @@ def test_start_fails_only_when_nothing_comes_up(lab: Lab) -> None:
     lab.fault("boot-0", "identify-1")
 
     async def main() -> None:
-        sup = lab.supervisor(2, 2)
+        supervisor = lab.supervisor(2, 2)
         with pytest.raises(supervisor_module.WorkerError, match="no cluster started"):
-            await sup.start()
-        await sup.stop()
+            await supervisor.start()
+        await supervisor.stop()
 
     run(main())
 
@@ -191,20 +188,20 @@ def test_rolling_restart_survives_old_workers_crashing_or_hanging_mid_handoff(la
     lab.fault("freeze-0", "hang-freeze-1")
 
     async def main() -> None:
-        sup = lab.supervisor(3, 3, handoff_timeout=2)
-        await sup.start()
-        old = dict(sup.workers)
+        supervisor = lab.supervisor(3, 3, handoff_timeout=2)
+        await supervisor.start()
+        old = dict(supervisor.workers)
         try:
-            assert await sup.rolling_restart()
-            assert {w.generation for w in sup.workers.values()} == {2}
-            assert sup.health().ready
+            assert await supervisor.rolling_restart()
+            assert {worker.generation for worker in supervisor.workers.values()} == {2}
+            assert supervisor.health().ready
             assert old[0].returncode == 5
             assert old[1].returncode not in {None, 0}  # killed when it never froze
             assert old[2].returncode == 0
             # Neither failed handover leaves a snapshot behind; the good one was consumed.
             assert list(lab.handoff.iterdir()) == []
         finally:
-            await sup.stop()
+            await supervisor.stop()
         assert lab.overlaps() == []
 
     run(main())
@@ -214,16 +211,16 @@ def test_new_worker_dying_mid_handoff_stops_the_rollout_and_is_restarted(lab: La
     lab.fault("identify-0-2")
 
     async def main() -> None:
-        sup = lab.supervisor(2, 2, restart_delay=0.2)
-        await sup.start()
-        async with watching(sup):
-            assert not await sup.rolling_restart()
+        supervisor = lab.supervisor(2, 2, restart_delay=0.2)
+        await supervisor.start()
+        async with watching(supervisor):
+            assert not await supervisor.rolling_restart()
             # Cluster 1 was never reached and keeps the old code.
-            assert sup.workers[1].generation == 1
-            dead = sup.workers[0]
-            new = await until(lambda: replaced(sup, 0, dead))
+            assert supervisor.workers[1].generation == 1
+            dead = supervisor.workers[0]
+            new = await until(lambda: replaced(supervisor, 0, dead))
             assert new.generation == 2
-            assert sup.health().workers[0].restarts == 1
+            assert supervisor.health().workers[0].restarts == 1
         assert lab.overlaps() == []
 
     run(main())
@@ -231,19 +228,18 @@ def test_new_worker_dying_mid_handoff_stops_the_rollout_and_is_restarted(lab: La
 
 def test_reshard_never_dispatches_both_generations_at_once(lab: Lab) -> None:
     async def main() -> None:
-        sup = lab.supervisor(2, 2)
-        await sup.start()
+        supervisor = lab.supervisor(2, 2)
+        await supervisor.start()
         try:
-            assert await sup.reshard(4, 2)
-            assert sup.shard_count == 4
-            assert sup.health().ready
+            assert await supervisor.reshard(4, 2)
+            assert supervisor.shard_count == 4
+            assert supervisor.health().ready
         finally:
-            await sup.stop()
+            await supervisor.stop()
         lines = lab.lines()
         assert lab.overlaps() == []
-        # Every old worker confirmed it stopped before the first new one started.
-        last_old_off = max(i for i, line in enumerate(lines) if line[0] == "off" and line[4] == "2")
-        first_new_on = min(i for i, line in enumerate(lines) if line[0] == "on" and line[4] == "4")
+        last_old_off = max(index for index, line in enumerate(lines) if line[0] == "off" and line[4] == "2")
+        first_new_on = min(index for index, line in enumerate(lines) if line[0] == "on" and line[4] == "4")
         assert last_old_off < first_new_on
 
     run(main())
@@ -253,15 +249,17 @@ def test_stop_drains_every_worker_even_mid_reshard(lab: Lab) -> None:
     lab.fault("hang-identify-0-2")
 
     async def main() -> None:
-        sup = lab.supervisor(2, 2)
-        await sup.start()
-        resharding = asyncio.create_task(sup.reshard(4, 2))
-        _ = await until(lambda: True if [w.phase for w in sup.health().resharding][:1] == ["connecting"] else None)
+        supervisor = lab.supervisor(2, 2)
+        await supervisor.start()
+        resharding = asyncio.create_task(supervisor.reshard(4, 2))
+        _ = await until(
+            lambda: True if [worker.phase for worker in supervisor.health().resharding][:1] == ["connecting"] else None
+        )
         started = time.monotonic()
-        await sup.stop()
+        await supervisor.stop()
         assert time.monotonic() - started < 20
         assert not await resharding
-        assert not sup.workers
+        assert not supervisor.workers
 
     run(main())
     lines = lab.lines()
@@ -275,8 +273,7 @@ def test_stop_drains_every_worker_even_mid_reshard(lab: Lab) -> None:
 
 
 class Proxy:
-    """Forwards TCP while ``open``; while closed it holds every byte back but keeps both
-    sockets up, which is what a network partition looks like to either end."""
+    """Imitates a network partition while closed: both sockets stay up but no byte gets through."""
 
     def __init__(self, port: int) -> None:
         self.port: int = port
@@ -316,7 +313,7 @@ def test_partition_from_a_node_moves_its_cluster_once_and_heals(
     command = [sys.executable, str(WORKER)]
 
     async def main() -> None:
-        sup = Supervisor(
+        supervisor = Supervisor(
             command,
             clusters=2,
             shard_count=2,
@@ -327,7 +324,7 @@ def test_partition_from_a_node_moves_its_cluster_once_and_heals(
             node_grace=3.0,
             restart_delay=0.1,
         )
-        _, port = await sup.listen("127.0.0.1", 0)
+        _, port = await supervisor.listen("127.0.0.1", 0)
         proxy = Proxy(port)
         proxied = await proxy.start()
 
@@ -346,21 +343,21 @@ def test_partition_from_a_node_moves_its_cluster_once_and_heals(
             )
 
         agents = {"east": agent("east", 2, port), "west": agent("west", 1, proxied)}
-        runs = {name: asyncio.create_task(a.run()) for name, a in agents.items()}
+        runs = {name: asyncio.create_task(node_agent.run()) for name, node_agent in agents.items()}
         try:
-            await sup.start()
-            lost = next(cid for cid, w in sup.workers.items() if w.node == "west")
-            old = sup.workers[lost]
-            async with watching(sup):
+            await supervisor.start()
+            lost = next(cluster_id for cluster_id, worker in supervisor.workers.items() if worker.node == "west")
+            old = supervisor.workers[lost]
+            async with watching(supervisor):
                 proxy.open.clear()
-                moved = await until(lambda: replaced(sup, lost, old), within=30)
+                moved = await until(lambda: replaced(supervisor, lost, old), within=30)
                 assert moved.node == "east"
                 assert old.lost_at is not None
                 # The replacement waited out the grace period after the node was lost.
                 assert moved.spawned_at - old.lost_at >= 3.0 * 0.95
 
                 async def answered() -> Reply | None:
-                    reply = (await sup.forward("ask", [str(lost)], cluster=1 - lost, within=5))[1 - lost]
+                    reply = (await supervisor.forward("ask", [str(lost)], cluster=1 - lost, within=5))[1 - lost]
                     return reply if reply.ok else None
 
                 async with asyncio.timeout(20):
@@ -368,16 +365,18 @@ def test_partition_from_a_node_moves_its_cluster_once_and_heals(
                         await asyncio.sleep(0.2)
 
                 proxy.open.set()
-                _ = await until(lambda: True if (n := sup.nodes.get("west")) is not None and n.alive else None)
-                assert any(line.startswith("node west: capacity 1, up") for line in sup.status())
+                _ = await until(
+                    lambda: True if (west := supervisor.nodes.get("west")) is not None and west.alive else None
+                )
+                assert any(line.startswith("node west: capacity 1, up") for line in supervisor.status())
         finally:
-            await sup.stop()
-            for name, a in agents.items():
-                a.stop()
+            await supervisor.stop()
+            for name, node_agent in agents.items():
+                node_agent.stop()
                 _ = runs[name].cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await runs[name]
-                await a.release_workers()
+                await node_agent.release_workers()
             if proxy.server is not None:
                 proxy.server.close()
         assert lab.overlaps() == []
@@ -388,14 +387,14 @@ def test_partition_from_a_node_moves_its_cluster_once_and_heals(
 STOP_SIGNALS = ["ctrl-break"] if sys.platform == "win32" else ["sigterm", "sigint-to-group"]
 
 
-def _send_stop(proc: subprocess.Popen[bytes], how: str) -> None:
+def _send_stop(process: subprocess.Popen[bytes], how: str) -> None:
     if sys.platform == "win32":
-        os.kill(proc.pid, signal.CTRL_BREAK_EVENT)
+        os.kill(process.pid, signal.CTRL_BREAK_EVENT)
     elif how == "sigterm":
-        proc.send_signal(signal.SIGTERM)
+        process.send_signal(signal.SIGTERM)
     else:
         # What a terminal's Ctrl+C does: the whole foreground group gets SIGINT.
-        os.killpg(proc.pid, signal.SIGINT)
+        os.killpg(process.pid, signal.SIGINT)
 
 
 @pytest.mark.parametrize("how", STOP_SIGNALS)
@@ -405,10 +404,10 @@ def test_signal_drains_workers_and_leaves_no_orphans(how: str, tmp_path: Path) -
         sys.executable, "-m", "luna.cluster", "--clusters", "2", "--shards", "2", "--max-concurrency", "1",
         "--", sys.executable, str(WORKER),
     ]  # fmt: skip
-    env = {k: v for k, v in lab.env.items() if k != "DISCORD_TOKEN"}
+    env = {name: value for name, value in lab.env.items() if name != "DISCORD_TOKEN"}
     with (tmp_path / "supervisor.log").open("wb") as log:
         if sys.platform == "win32":
-            proc = subprocess.Popen(  # noqa: S603 - our own interpreter and module
+            process = subprocess.Popen(  # noqa: S603 - our own interpreter and module
                 command,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.DEVNULL,
@@ -417,28 +416,29 @@ def test_signal_drains_workers_and_leaves_no_orphans(how: str, tmp_path: Path) -
                 creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
             )
         else:
-            proc = subprocess.Popen(  # noqa: S603 - our own interpreter and module
+            process = subprocess.Popen(  # noqa: S603 - our own interpreter and module
                 command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=log, env=env, start_new_session=True
             )
         try:
-            # Both clusters up, then stop: the first is in its identify window, the second
-            # has just started, so this also covers a stop that lands mid-start.
+            # Stops while the second cluster is still starting, which covers a stop that lands mid-start.
             deadline = time.monotonic() + 60
             while sum(line[0] == "on" for line in lab.lines()) < 1:
-                assert proc.poll() is None, (tmp_path / "supervisor.log").read_text()
+                assert process.poll() is None, (tmp_path / "supervisor.log").read_text()
                 assert time.monotonic() < deadline
                 time.sleep(0.1)
-            _send_stop(proc, how)
-            code = proc.wait(60)
+            _send_stop(process, how)
+            code = process.wait(60)
         finally:
-            if proc.poll() is None:
-                proc.kill()
-            assert proc.stdin is not None
-            proc.stdin.close()
+            if process.poll() is None:
+                process.kill()
+            assert process.stdin is not None
+            process.stdin.close()
+
     assert code == 0, (tmp_path / "supervisor.log").read_text()
     lines = lab.lines()
     pids = {int(line[3]) for line in lines}
     assert pids
+
     for pid in pids:
         mine = [line for line in lines if int(line[3]) == pid]
         assert ["close", "drop"] in [line[:1] + line[-1:] for line in mine], mine
@@ -447,9 +447,9 @@ def test_signal_drains_workers_and_leaves_no_orphans(how: str, tmp_path: Path) -
 
 
 def test_rest_budget_covers_one_extra_worker_during_a_rolling_restart(lab: Lab) -> None:
-    sup = lab.supervisor(clusters=6, shard_count=12)
+    supervisor = lab.supervisor(clusters=6, shard_count=12)
     spec = supervisor_module.ClusterSpec(cluster_id=0, shard_ids=(0, 1), shard_count=12)
-    node = next(iter(sup.nodes.values()))
+    node = next(iter(supervisor.nodes.values()))
 
-    assert sup._env(spec, 1, node, None)["LUNA_CLUSTER_COUNT"] == "7"  # pyright: ignore[reportPrivateUsage]
-    assert sup._env(spec, 1, node, 18)["LUNA_CLUSTER_COUNT"] == "18"  # pyright: ignore[reportPrivateUsage]
+    assert supervisor._env(spec, 1, node, None)["LUNA_CLUSTER_COUNT"] == "7"  # pyright: ignore[reportPrivateUsage]
+    assert supervisor._env(spec, 1, node, 18)["LUNA_CLUSTER_COUNT"] == "18"  # pyright: ignore[reportPrivateUsage]

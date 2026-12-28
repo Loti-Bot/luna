@@ -1,7 +1,4 @@
 //! The same requests against every backend must give the same answers.
-//!
-//! Memory, JSON and SQLite always run. Postgres and Scylla run when `LUNA_TEST_POSTGRES` or
-//! `LUNA_TEST_SCYLLA` hold a URL; tables get a unique prefix, so a shared server is fine.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -10,6 +7,7 @@ use serde_json::{Value, json};
 
 static RUN: AtomicU32 = AtomicU32::new(0);
 
+/// Unique per run, so a shared server is fine.
 fn prefix() -> String {
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos();
     format!("t{}_{}", nanos % 1_000_000, RUN.fetch_add(1, Ordering::Relaxed))
@@ -55,12 +53,12 @@ fn schema(models: &[Value]) -> Schema {
 }
 
 async fn run(db: &Database, request: Value) -> Result<Value, DbError> {
-    let out = db.run(&serde_json::to_vec(&request).unwrap()).await?;
-    Ok(serde_json::from_slice(&out).unwrap())
+    let response = db.run(&serde_json::to_vec(&request).unwrap()).await?;
+    Ok(serde_json::from_slice(&response).unwrap())
 }
 
 async fn ok(db: &Database, request: Value) -> Value {
-    run(db, request.clone()).await.unwrap_or_else(|e| panic!("{request}: {e}"))
+    run(db, request.clone()).await.unwrap_or_else(|error| panic!("{request}: {error}"))
 }
 
 fn member(guild: i64, user: i64, name: &str, xp: i64) -> Value {
@@ -72,7 +70,7 @@ fn member(guild: i64, user: i64, name: &str, xp: i64) -> Value {
 }
 
 fn users(rows: &Value) -> Vec<i64> {
-    rows.as_array().unwrap().iter().map(|r| r["user_id"].as_i64().unwrap()).collect()
+    rows.as_array().unwrap().iter().map(|row| row["user_id"].as_i64().unwrap()).collect()
 }
 
 /// Everything a Scylla-compatible model supports.
@@ -82,15 +80,10 @@ async fn core_suite(url: &str) {
     let db = Database::connect(url, schema(&[member_model(&prefix, false)])).await.unwrap();
     let pushed = db.push().await.unwrap();
     if !matches!(db.backend(), "memory" | "json") {
-        assert!(pushed.iter().any(|c| c.contains("created table")), "{pushed:?}");
+        assert!(pushed.iter().any(|change| change.contains("created table")), "{pushed:?}");
         assert!(db.push().await.unwrap().is_empty(), "push is idempotent");
     }
-    let m = |op: &str| json!({"model": "Member", "op": op});
-    let with = |op: &str, args: Value| {
-        let mut r = m(op);
-        r.as_object_mut().unwrap().extend(args.as_object().unwrap().clone());
-        r
-    };
+    let with = |op: &str, args: Value| request("Member", op, args);
 
     for (user, name, xp) in [(1, "Alice", 30), (2, "bob", 10), (3, "Carol", 20)] {
         let created = ok(&db, with("create", json!({"data": member(1, user, name, xp)}))).await;
@@ -105,13 +98,16 @@ async fn core_suite(url: &str) {
     assert_eq!(found["tags"], json!({"roles": [1, 2]}));
     assert_eq!(found["joined"], "2026-01-02T00:00:00.000000Z");
     assert_eq!(ok(&db, with("find_unique", json!({"where": {"guild_id": 1, "user_id": 9}}))).await, Value::Null);
+
     let not_unique = run(&db, with("find_unique", json!({"where": {"guild_id": 1}}))).await;
     assert!(matches!(not_unique, Err(DbError::Query(_))));
 
     let by_xp = ok(&db, with("find_many", json!({"where": {"guild_id": 1}, "order_by": {"xp": "desc"}}))).await;
     assert_eq!(users(&by_xp), [1, 3, 2]);
+
     let page = ok(&db, with("find_many", json!({"where": {"guild_id": 1}, "skip": 1, "take": 1}))).await;
     assert_eq!(users(&page), [2]);
+
     let first = ok(&db, with("find_first", json!({"order_by": [{"xp": "asc"}]}))).await;
     assert_eq!(first["name"], "dave");
 
@@ -136,15 +132,17 @@ async fn core_suite(url: &str) {
     }
     assert_eq!(ok(&db, with("count", json!({"where": {"guild_id": 1}}))).await, 3);
     assert_eq!(ok(&db, with("count", json!({"where": {"guild_id": 1, "xp": {"gt": 15}}}))).await, 2);
-    assert_eq!(ok(&db, m("count")).await, 4);
+    assert_eq!(ok(&db, with("count", json!({}))).await, 4);
 
     let bumped = ok(&db, with("update", json!({"where": {"guild_id": 1, "user_id": 2}, "data": {"xp": {"increment": 5}, "note": "hi", "ratio": {"multiply": 3}}}))).await;
     assert_eq!(
         (bumped["xp"].as_i64(), bumped["note"].as_str(), bumped["ratio"].as_f64()),
         (Some(15), Some("hi"), Some(1.5))
     );
+
     let missing = run(&db, with("update", json!({"where": {"guild_id": 1, "user_id": 9}, "data": {"xp": 1}}))).await;
     assert!(matches!(missing, Err(DbError::NotFound { .. })), "{missing:?}");
+
     let pk_change =
         run(&db, with("update", json!({"where": {"guild_id": 1, "user_id": 2}, "data": {"user_id": 5}}))).await;
     assert!(matches!(pk_change, Err(DbError::Query(_))));
@@ -164,13 +162,19 @@ async fn core_suite(url: &str) {
         .await,
         2
     );
+
     let after = ok(&db, with("find_many", json!({"where": {"guild_id": 1}, "order_by": {"user_id": "asc"}}))).await;
-    assert_eq!(after.as_array().unwrap().iter().map(|r| r["xp"].as_i64().unwrap()).collect::<Vec<_>>(), [30, 14, 19]);
+    assert_eq!(
+        after.as_array().unwrap().iter().map(|row| row["xp"].as_i64().unwrap()).collect::<Vec<_>>(),
+        [30, 14, 19]
+    );
 
     let created = ok(&db, with("upsert", json!({"where": {"guild_id": 3, "user_id": 1}, "create": member(3, 1, "erin", 1), "update": {"xp": {"increment": 1}}}))).await;
     assert_eq!(created["xp"], 1);
+
     let updated = ok(&db, with("upsert", json!({"where": {"guild_id": 3, "user_id": 1}, "create": member(3, 1, "erin", 1), "update": {"xp": {"increment": 1}}}))).await;
     assert_eq!(updated["xp"], 2);
+
     let mismatch = run(
         &db,
         with("upsert", json!({"where": {"guild_id": 3, "user_id": 2}, "create": member(3, 1, "x", 0), "update": {}})),
@@ -185,10 +189,11 @@ async fn core_suite(url: &str) {
         Err(DbError::NotFound { .. })
     ));
     assert_eq!(ok(&db, with("delete_many", json!({"where": {"guild_id": 1, "xp": {"lt": 20}}}))).await, 2);
-    assert_eq!(ok(&db, m("count")).await, 2);
+    assert_eq!(ok(&db, with("count", json!({}))).await, 2);
 
     let many = json!({"data": [member(4, 1, "a", 0), member(4, 2, "b", 0)]});
     assert_eq!(ok(&db, with("create_many", many)).await, 2);
+
     let partial = json!({"data": [member(4, 2, "b", 0), member(4, 3, "c", 0)]});
     assert!(matches!(run(&db, with("create_many", partial.clone())).await, Err(DbError::UniqueViolation { .. })));
     assert_eq!(
@@ -196,6 +201,7 @@ async fn core_suite(url: &str) {
         2,
         "a failed create_many writes nothing"
     );
+
     let mut skipping = partial;
     skipping["skip_duplicates"] = json!(true);
     assert_eq!(ok(&db, with("create_many", skipping)).await, 1);
@@ -262,11 +268,11 @@ async fn relations_suite(url: &str) {
         ok(&db, create("Server", json!({"id": id, "name": name, "members": [{"ignored": true}]}))).await;
     }
     ok(&db, create("Settings", json!({"guild_id": 1, "prefix": "?"}))).await;
-    for (g, u, name, xp) in [(1, 1, "ann", 30), (1, 2, "ben", 10), (1, 3, "cat", 20), (2, 1, "ann", 5)] {
-        ok(&db, create("Member", json!({"guild_id": g, "user_id": u, "name": name, "xp": xp}))).await;
+    for (guild, user, name, xp) in [(1, 1, "ann", 30), (1, 2, "ben", 10), (1, 3, "cat", 20), (2, 1, "ann", 5)] {
+        ok(&db, create("Member", json!({"guild_id": guild, "user_id": user, "name": name, "xp": xp}))).await;
     }
-    for (g, u, n, reason) in [(1, 1, 1, "spam"), (1, 1, 2, "caps"), (2, 1, 1, "spam")] {
-        ok(&db, create("Warn", json!({"guild_id": g, "user_id": u, "n": n, "reason": reason}))).await;
+    for (guild, user, number, reason) in [(1, 1, 1, "spam"), (1, 1, 2, "caps"), (2, 1, 1, "spam")] {
+        ok(&db, create("Warn", json!({"guild_id": guild, "user_id": user, "n": number, "reason": reason}))).await;
     }
 
     let servers = ok(
@@ -284,8 +290,9 @@ async fn relations_suite(url: &str) {
     assert_eq!(servers.len(), 3);
     assert_eq!(servers[0]["settings"]["prefix"], "?");
     assert_eq!(servers[1]["settings"], Value::Null);
+
     let names: Vec<&str> =
-        servers[0]["members"].as_array().unwrap().iter().map(|m| m["name"].as_str().unwrap()).collect();
+        servers[0]["members"].as_array().unwrap().iter().map(|member| member["name"].as_str().unwrap()).collect();
     assert_eq!(names, ["ann", "cat"], "ordered and limited per server");
     assert_eq!(servers[0]["members"][0]["warnings"].as_array().unwrap().len(), 2);
     assert_eq!(servers[1]["members"][0]["warnings"][0]["reason"], "spam");
@@ -312,7 +319,7 @@ async fn relations_suite(url: &str) {
     let mut models = relation_models("x");
     models.pop();
     let err = Schema::from_json(&serde_json::to_vec(&json!({ "models": models })).unwrap()).unwrap_err();
-    assert!(matches!(err, DbError::Schema(ref m) if m.contains("Settings")), "{err:?}");
+    assert!(matches!(err, DbError::Schema(ref message) if message.contains("Settings")), "{err:?}");
 }
 
 /// Auto ids, secondary unique keys and transactions.
@@ -320,72 +327,70 @@ async fn relational_suite(url: &str) {
     let prefix = prefix();
     let db = Database::connect(url, schema(&[warn_model(&prefix)])).await.unwrap();
     db.push().await.unwrap();
-    let w = |op: &str, args: Value| {
-        let mut r = json!({"model": "Warn", "op": op});
-        r.as_object_mut().unwrap().extend(args.as_object().unwrap().clone());
-        r
-    };
-    let ids: Vec<i64> = create_three(&db, &w).await;
+    let warn = |op: &str, args: Value| request("Warn", op, args);
+    let ids: Vec<i64> = create_three(&db, &warn).await;
     assert_eq!(ids, [1, 2, 3]);
-    let dup = run(&db, w("create", json!({"data": {"id": 0, "guild_id": 1, "case": 1, "reason": null}}))).await;
+
+    let dup = run(&db, warn("create", json!({"data": {"id": 0, "guild_id": 1, "case": 1, "reason": null}}))).await;
     assert!(
         matches!(dup, Err(DbError::UniqueViolation { ref fields, .. }) if fields == &["guild_id", "case"]),
         "{dup:?}"
     );
 
-    ok(&db, w("delete", json!({"where": {"id": 3}}))).await;
-    let next = ok(&db, w("create", json!({"data": {"guild_id": 1, "case": 9}}))).await;
+    ok(&db, warn("delete", json!({"where": {"id": 3}}))).await;
+    let next = ok(&db, warn("create", json!({"data": {"guild_id": 1, "case": 9}}))).await;
     // Postgres sequences can skip a value after a failed insert, so only check for reuse.
     assert!(next["id"].as_i64().unwrap() > 3, "ids of deleted rows are not reused");
-    let explicit = ok(&db, w("create", json!({"data": {"id": 50, "guild_id": 2, "case": 1}}))).await;
+
+    let explicit = ok(&db, warn("create", json!({"data": {"id": 50, "guild_id": 2, "case": 1}}))).await;
     assert_eq!(explicit["id"], 50);
-    let after_explicit = ok(&db, w("create", json!({"data": {"guild_id": 2, "case": 2}}))).await;
+
+    let after_explicit = ok(&db, warn("create", json!({"data": {"guild_id": 2, "case": 2}}))).await;
     assert_eq!(after_explicit["id"], 51);
 
-    let by_case = ok(&db, w("find_unique", json!({"where": {"guild_id": 1, "case": 2}}))).await;
+    let by_case = ok(&db, warn("find_unique", json!({"where": {"guild_id": 1, "case": 2}}))).await;
     assert_eq!(by_case["id"], 2);
-    let up = ok(&db, w("upsert", json!({"where": {"guild_id": 1, "case": 2}, "create": {"guild_id": 1, "case": 2}, "update": {"reason": "edited"}}))).await;
+
+    let up = ok(&db, warn("upsert", json!({"where": {"guild_id": 1, "case": 2}, "create": {"guild_id": 1, "case": 2}, "update": {"reason": "edited"}}))).await;
     assert_eq!((up["id"].as_i64(), up["reason"].as_str()), (Some(2), Some("edited")));
-    let collide = run(&db, w("update", json!({"where": {"id": 2}, "data": {"case": 1}}))).await;
+
+    let collide = run(&db, warn("update", json!({"where": {"id": 2}, "data": {"case": 1}}))).await;
     assert!(matches!(collide, Err(DbError::UniqueViolation { .. })), "{collide:?}");
 
     let tx = db.begin().await.unwrap();
-    tx.run(&serde_json::to_vec(&w("create", json!({"data": {"guild_id": 7, "case": 1}}))).unwrap()).await.unwrap();
+    tx.run(&serde_json::to_vec(&warn("create", json!({"data": {"guild_id": 7, "case": 1}}))).unwrap()).await.unwrap();
     tx.rollback().await.unwrap();
     assert!(matches!(tx.commit().await, Err(DbError::TransactionClosed)));
-    assert_eq!(ok(&db, w("count", json!({"where": {"guild_id": 7}}))).await, 0);
+    assert_eq!(ok(&db, warn("count", json!({"where": {"guild_id": 7}}))).await, 0);
 
     let tx = db.begin().await.unwrap();
-    tx.run(&serde_json::to_vec(&w("create", json!({"data": {"guild_id": 7, "case": 1}}))).unwrap()).await.unwrap();
+    tx.run(&serde_json::to_vec(&warn("create", json!({"data": {"guild_id": 7, "case": 1}}))).unwrap()).await.unwrap();
     tx.run(
-        &serde_json::to_vec(&w("update_many", json!({"where": {"guild_id": 1}, "data": {"reason": "tx"}}))).unwrap(),
+        &serde_json::to_vec(&warn("update_many", json!({"where": {"guild_id": 1}, "data": {"reason": "tx"}}))).unwrap(),
     )
     .await
     .unwrap();
     tx.commit().await.unwrap();
-    assert_eq!(ok(&db, w("count", json!({"where": {"reason": "tx"}}))).await, 3);
-    assert_eq!(ok(&db, w("count", json!({"where": {"guild_id": 7}}))).await, 1);
+    assert_eq!(ok(&db, warn("count", json!({"where": {"reason": "tx"}}))).await, 3);
+    assert_eq!(ok(&db, warn("count", json!({"where": {"guild_id": 7}}))).await, 1);
     db.close().await;
 }
 
-async fn create_three(db: &Database, w: &impl Fn(&str, Value) -> Value) -> Vec<i64> {
+async fn create_three(db: &Database, warn: &impl Fn(&str, Value) -> Value) -> Vec<i64> {
     let mut ids = Vec::new();
     for case in 1..=3 {
-        let row = ok(db, w("create", json!({"data": {"id": 0, "guild_id": 1, "case": case, "reason": null}}))).await;
+        let row = ok(db, warn("create", json!({"data": {"id": 0, "guild_id": 1, "case": case, "reason": null}}))).await;
         ids.push(row["id"].as_i64().unwrap());
     }
     ids
 }
 
-// Edge cases where backends can drift apart: nulls, text, number bounds, time, bytes and the
-// corners of the query language. Every backend runs them, Scylla included.
-
 fn edge_model(prefix: &str) -> Value {
-    let f = |name: &str, kind: &str| json!({"name": name, "column": name, "kind": kind, "nullable": name != "id" && name != "name"});
+    let field = |name: &str, kind: &str| json!({"name": name, "column": name, "kind": kind, "nullable": name != "id" && name != "name"});
     json!({
         "name": "Edge", "table": format!("{prefix}_edges"), "primary_key": ["id"],
-        "fields": [f("id", "int"), f("name", "text"), f("note", "text"), f("n", "int"), f("x", "float"),
-                   f("at", "timestamp"), f("data", "json"), f("blob", "bytes"), f("flag", "bool")],
+        "fields": [field("id", "int"), field("name", "text"), field("note", "text"), field("n", "int"), field("x", "float"),
+                   field("at", "timestamp"), field("data", "json"), field("blob", "bytes"), field("flag", "bool")],
     })
 }
 
@@ -394,7 +399,7 @@ fn edge(op: &str, args: Value) -> Value {
 }
 
 fn ids(rows: &Value) -> Vec<i64> {
-    rows.as_array().unwrap().iter().map(|r| r["id"].as_i64().unwrap()).collect()
+    rows.as_array().unwrap().iter().map(|row| row["id"].as_i64().unwrap()).collect()
 }
 
 async fn reset(db: &Database) {
@@ -493,6 +498,7 @@ async fn nulls(db: &Database) {
 
     let bumped = update_edge(db, 1, json!({"n": {"increment": 1}, "x": {"multiply": 2}})).await.unwrap();
     assert_eq!((&bumped["n"], &bumped["x"]), (&Value::Null, &Value::Null), "arithmetic on null stays null");
+
     let cleared = update_edge(db, 3, json!({"note": null, "data": null, "flag": null})).await.unwrap();
     assert_eq!((&cleared["note"], &cleared["data"], &cleared["flag"]), (&Value::Null, &Value::Null, &Value::Null));
     assert_eq!(get_edge(db, 3).await, cleared);
@@ -525,26 +531,30 @@ const NAMES: [&str; 22] = [
 ];
 
 fn ids_of(names: &[&str]) -> Vec<i64> {
-    names.iter().map(|n| i64::try_from(NAMES.iter().position(|m| m == n).unwrap()).unwrap() + 1).collect()
+    names
+        .iter()
+        .map(|name| i64::try_from(NAMES.iter().position(|stored| stored == name).unwrap()).unwrap() + 1)
+        .collect()
 }
 
 /// Text is compared and sorted by code point and matched case-insensitively by Unicode simple
 /// case folding everywhere, whatever the server's locale. Wildcards in patterns are literal.
 async fn text(db: &Database) {
     reset(db).await;
-    for (i, name) in NAMES.iter().enumerate() {
-        create_edge(db, json!({"id": i + 1, "name": name})).await;
+    for (index, name) in NAMES.iter().enumerate() {
+        create_edge(db, json!({"id": index + 1, "name": name})).await;
     }
     let stored = ok(db, edge("find_many", json!({}))).await;
-    let names: Vec<&str> = stored.as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap()).collect();
+    let names: Vec<&str> = stored.as_array().unwrap().iter().map(|row| row["name"].as_str().unwrap()).collect();
     assert_eq!(names, NAMES, "text round-trips exactly");
 
     let mut sorted = NAMES.to_vec();
     sorted.sort_unstable();
     let by_name = ok(db, edge("find_many", json!({"order_by": {"name": "asc"}}))).await;
     assert_eq!(ids(&by_name), ids_of(&sorted), "{}: code point order, not the locale's", db.backend());
-    let below_a: Vec<&str> = NAMES.iter().copied().filter(|n| *n < "a").collect();
-    let from_z: Vec<&str> = NAMES.iter().copied().filter(|n| *n >= "Z").collect();
+
+    let below_a: Vec<&str> = NAMES.iter().copied().filter(|name| *name < "a").collect();
+    let from_z: Vec<&str> = NAMES.iter().copied().filter(|name| *name >= "Z").collect();
 
     let insensitive = |op: &str, value: &str| json!({"name": {op: value, "mode": "insensitive"}});
     expect_ids(
@@ -591,7 +601,7 @@ async fn text(db: &Database) {
 
     // A megabyte of mixed-width text, and a large JSON document.
     let big = "ab😀ü".repeat(100_000);
-    let doc: Vec<Value> = (0..5_000).map(|i| json!({"i": i, "s": "x".repeat(20)})).collect();
+    let doc: Vec<Value> = (0..5_000).map(|index| json!({"i": index, "s": "x".repeat(20)})).collect();
     create_edge(db, json!({"id": 100, "name": big, "data": doc})).await;
     let row = get_edge(db, 100).await;
     assert_eq!(row["name"], big.as_str());
@@ -605,11 +615,11 @@ async fn integers(db: &Database) {
     reset(db).await;
     let snowflake = 1_234_567_890_123_456_789_i64;
     let values = [i64::MIN, -1, 0, 1, (1 << 53) + 1, snowflake, i64::MAX];
-    for (i, n) in values.iter().enumerate() {
-        create_edge(db, json!({"id": i + 1, "name": "n", "n": n})).await;
+    for (index, number) in values.iter().enumerate() {
+        create_edge(db, json!({"id": index + 1, "name": "n", "n": number})).await;
     }
     let rows = ok(db, edge("find_many", json!({"order_by": {"n": "desc"}}))).await;
-    let read: Vec<i64> = rows.as_array().unwrap().iter().map(|r| r["n"].as_i64().unwrap()).collect();
+    let read: Vec<i64> = rows.as_array().unwrap().iter().map(|row| row["n"].as_i64().unwrap()).collect();
     assert_eq!(read, values.iter().rev().copied().collect::<Vec<_>>());
     expect_ids(
         db,
@@ -667,12 +677,17 @@ async fn integers(db: &Database) {
 async fn floats(db: &Database) {
     reset(db).await;
     let values = [-f64::MAX, -2.5, -0.0, 5e-324, 1e-300, 0.1, 1.0, f64::MAX];
-    for (i, x) in values.iter().enumerate() {
-        create_edge(db, json!({"id": i + 1, "name": "x", "x": x})).await;
+    for (index, number) in values.iter().enumerate() {
+        create_edge(db, json!({"id": index + 1, "name": "x", "x": number})).await;
     }
-    for (i, x) in (1..).zip(values) {
-        let read = get_edge(db, i).await["x"].as_f64().unwrap();
-        assert_eq!(read.to_bits(), (x + 0.0).to_bits(), "{}: {x} (a negative zero is stored as zero)", db.backend());
+    for (id, number) in (1..).zip(values) {
+        let read = get_edge(db, id).await["x"].as_f64().unwrap();
+        assert_eq!(
+            read.to_bits(),
+            (number + 0.0).to_bits(),
+            "{}: {number} (a negative zero is stored as zero)",
+            db.backend()
+        );
     }
     let rows = ok(db, edge("find_many", json!({"order_by": {"x": "desc"}}))).await;
     assert_eq!(ids(&rows), [8, 7, 6, 5, 4, 3, 2, 1]);
@@ -687,6 +702,7 @@ async fn floats(db: &Database) {
         0.1 + 0.2,
         "IEEE doubles everywhere"
     );
+
     let zero = update_edge(db, 3, json!({"x": {"multiply": -1}})).await.unwrap()["x"].as_f64().unwrap();
     assert_eq!(zero.to_bits(), 0.0_f64.to_bits(), "{}: arithmetic never stores a negative zero", db.backend());
     assert_eq!(get_edge(db, 3).await["x"].as_f64().unwrap().to_bits(), 0.0_f64.to_bits());
@@ -706,13 +722,14 @@ async fn floats(db: &Database) {
 /// whatever the server's time zone.
 async fn timestamps(db: &Database) {
     reset(db).await;
-    let scylla = db.backend() == "scylla";
-    let precise = |s: &str| -> String {
-        if !scylla {
-            return s.to_owned();
+    let is_scylla = db.backend() == "scylla";
+    let precise = |timestamp: &str| -> String {
+        if !is_scylla {
+            return timestamp.to_owned();
         }
-        let (head, fraction) = s.split_once('.').unwrap();
-        format!("{head}.{}000Z", &fraction[..3])
+
+        let (seconds, fraction) = timestamp.split_once('.').unwrap();
+        format!("{seconds}.{}000Z", &fraction[..3])
     };
     let cases = [
         ("2026-03-01T12:00:00+05:45", "2026-03-01T06:15:00.000000Z"),
@@ -729,7 +746,8 @@ async fn timestamps(db: &Database) {
         assert_eq!(created["at"], precise(expected), "{}: create returns what is stored", db.backend());
         assert_eq!(get_edge(db, id).await["at"], precise(expected), "{}: {input}", db.backend());
     }
-    let mut chronological: Vec<(String, i64)> = (1..).zip(cases).map(|(id, (_, e))| (precise(e), id)).collect();
+    let mut chronological: Vec<(String, i64)> =
+        (1..).zip(cases).map(|(id, (_, expected))| (precise(expected), id)).collect();
     chronological.sort();
     let rows = ok(db, edge("find_many", json!({"order_by": [{"at": "asc"}, {"id": "asc"}]}))).await;
     assert_eq!(ids(&rows), chronological.iter().map(|(_, id)| *id).collect::<Vec<_>>());
@@ -757,7 +775,6 @@ async fn timestamps(db: &Database) {
 
 async fn bytes_and_bools(db: &Database) {
     reset(db).await;
-    // Bytes sort by value, unsigned.
     for (id, blob, flag) in [
         (1, "/w==", json!(true)),
         (2, "AP8=", json!(false)),
@@ -767,10 +784,13 @@ async fn bytes_and_bools(db: &Database) {
     ] {
         create_edge(db, json!({"id": id, "name": "b", "blob": blob, "flag": flag})).await;
     }
+    // Bytes sort by value, unsigned.
     let by_blob = ok(db, edge("find_many", json!({"order_by": {"blob": "asc"}}))).await;
     assert_eq!(ids(&by_blob), [3, 5, 4, 2, 1]);
+
     let by_flag = ok(db, edge("find_many", json!({"order_by": [{"flag": "desc"}, {"id": "desc"}]}))).await;
     assert_eq!(ids(&by_flag), [3, 4, 1, 5, 2], "nulls first when descending");
+
     let by_flag = ok(db, edge("find_many", json!({"order_by": {"flag": "asc"}}))).await;
     assert_eq!(ids(&by_flag), [2, 5, 1, 4, 3], "nulls last when ascending");
     expect_ids(
@@ -787,7 +807,6 @@ async fn bytes_and_bools(db: &Database) {
     ));
 }
 
-/// Paging, ordering and operator corners of `query.rs` and `eval.rs`.
 async fn query_corners(db: &Database) {
     reset(db).await;
     for id in 1..=10 {
@@ -799,10 +818,13 @@ async fn query_corners(db: &Database) {
     assert_eq!(ok(db, find(json!({"skip": 100}))).await, json!([]));
     assert_eq!(ok(db, find(json!({"skip": u64::MAX, "take": 1}))).await, json!([]));
     assert_eq!(ids(&ok(db, find(json!({"take": u64::MAX}))).await).len(), 10);
+
     let ordered = ok(db, find(json!({"order_by": [{"n": "desc"}, {"id": "desc"}]}))).await;
     assert_eq!(ids(&ordered), [10, 8, 5, 2, 7, 4, 1, 9, 6, 3]);
+
     let first_wins = ok(db, find(json!({"order_by": [{"n": "asc"}, {"n": "desc"}], "skip": 2, "take": 3}))).await;
     assert_eq!(ids(&first_wins), [9, 1, 4]);
+
     let first = ok(db, edge("find_first", json!({"order_by": {"n": "asc"}, "skip": 3}))).await;
     assert_eq!(first["id"], 1);
 
@@ -834,6 +856,7 @@ async fn query_corners(db: &Database) {
         Value::Null,
         "extra conditions still apply"
     );
+
     let mismatch = run(db, edge("update", json!({"where": {"id": 1, "n": 41}, "data": {"note": "x"}}))).await;
     assert!(matches!(mismatch, Err(DbError::NotFound { .. })), "{mismatch:?}");
     assert_eq!(ok(db, edge("delete", json!({"where": {"id": 2}}))).await["name"], "r2");
@@ -862,19 +885,18 @@ fn counter_model(prefix: &str) -> Value {
 
 fn request(model: &str, op: &str, args: Value) -> Value {
     let Value::Object(args) = args else { panic!("request arguments are a mapping, got {args}") };
-    let mut r = json!({"model": model, "op": op});
-    r.as_object_mut().unwrap().extend(args);
-    r
+    let mut request = json!({"model": model, "op": op});
+    request.as_object_mut().unwrap().extend(args);
+    request
 }
 
-/// Sends `request` from several tasks at once.
 async fn race(db: &Database, writers: usize, request: &Value) -> Vec<Result<Value, DbError>> {
-    let mut set = tokio::task::JoinSet::new();
+    let mut tasks = tokio::task::JoinSet::new();
     for _ in 0..writers {
         let (db, request) = (db.clone(), request.clone());
-        set.spawn(async move { run(&db, request).await });
+        tasks.spawn(async move { run(&db, request).await });
     }
-    set.join_all().await
+    tasks.join_all().await
 }
 
 /// Writers racing on one record: atomic increments lose nothing and exactly one create wins.
@@ -889,25 +911,30 @@ async fn concurrency_suite(url: &str) {
         json!({"where": {"k": "a"}, "create": {"k": "a", "hits": 1}, "update": {"hits": {"increment": 1}}}),
     );
     for result in race(&db, WRITERS, &upsert).await {
-        result.unwrap_or_else(|e| panic!("{}: {e}", db.backend()));
+        result.unwrap_or_else(|error| panic!("{}: {error}", db.backend()));
     }
-    let a = ok(&db, counter("find_unique", json!({"where": {"k": "a"}}))).await;
-    assert_eq!(a["hits"], WRITERS, "{}: concurrent upserts", db.backend());
+    let upserted = ok(&db, counter("find_unique", json!({"where": {"k": "a"}}))).await;
+    assert_eq!(upserted["hits"], WRITERS, "{}: concurrent upserts", db.backend());
 
     let results = race(&db, WRITERS, &counter("create", json!({"data": {"k": "b"}}))).await;
-    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1, "{}: one create wins: {results:?}", db.backend());
-    assert!(results.iter().all(|r| matches!(r, Ok(_) | Err(DbError::UniqueViolation { .. }))), "{results:?}");
+    assert_eq!(
+        results.iter().filter(|result| result.is_ok()).count(),
+        1,
+        "{}: one create wins: {results:?}",
+        db.backend()
+    );
+    assert!(results.iter().all(|result| matches!(result, Ok(_) | Err(DbError::UniqueViolation { .. }))), "{results:?}");
 
     let update = counter("update", json!({"where": {"k": "b"}, "data": {"hits": {"increment": 2}}}));
     for result in race(&db, WRITERS, &update).await {
-        result.unwrap_or_else(|e| panic!("{}: {e}", db.backend()));
+        result.unwrap_or_else(|error| panic!("{}: {error}", db.backend()));
     }
     let update_many = counter("update_many", json!({"where": {"k": "b"}, "data": {"hits": {"decrement": 1}}}));
     for result in race(&db, WRITERS, &update_many).await {
-        result.unwrap_or_else(|e| panic!("{}: {e}", db.backend()));
+        result.unwrap_or_else(|error| panic!("{}: {error}", db.backend()));
     }
-    let b = ok(&db, counter("find_unique", json!({"where": {"k": "b"}}))).await;
-    assert_eq!(b["hits"], WRITERS, "{}: concurrent updates", db.backend());
+    let updated = ok(&db, counter("find_unique", json!({"where": {"k": "b"}}))).await;
+    assert_eq!(updated["hits"], WRITERS, "{}: concurrent updates", db.backend());
     db.close().await;
 }
 
@@ -915,24 +942,25 @@ async fn concurrency_suite(url: &str) {
 async fn transaction_suite(url: &str) {
     let db = Database::connect(url, schema(&[warn_model(&prefix())])).await.unwrap();
     db.push().await.unwrap();
-    let w = |op: &str, args: Value| serde_json::to_vec(&request("Warn", op, args)).unwrap();
+    let warn = |op: &str, args: Value| serde_json::to_vec(&request("Warn", op, args)).unwrap();
     let cases = |rows: &[u8]| -> Vec<i64> {
         let rows: Value = serde_json::from_slice(rows).unwrap();
-        rows.as_array().unwrap().iter().map(|r| r["case"].as_i64().unwrap()).collect()
+        rows.as_array().unwrap().iter().map(|row| row["case"].as_i64().unwrap()).collect()
     };
-    let all = w("find_many", json!({"order_by": {"case": "asc"}}));
+    let all = warn("find_many", json!({"order_by": {"case": "asc"}}));
 
     let tx = db.begin().await.unwrap();
-    tx.run(&w("create", json!({"data": {"guild_id": 1, "case": 1}}))).await.unwrap();
-    let dup = tx.run(&w("create", json!({"data": {"guild_id": 1, "case": 1}}))).await;
+    tx.run(&warn("create", json!({"data": {"guild_id": 1, "case": 1}}))).await.unwrap();
+    let dup = tx.run(&warn("create", json!({"data": {"guild_id": 1, "case": 1}}))).await;
     assert!(matches!(dup, Err(DbError::UniqueViolation { .. })), "{dup:?}");
+
     let partial =
-        tx.run(&w("create_many", json!({"data": [{"guild_id": 1, "case": 2}, {"guild_id": 1, "case": 1}]}))).await;
+        tx.run(&warn("create_many", json!({"data": [{"guild_id": 1, "case": 2}, {"guild_id": 1, "case": 1}]}))).await;
     assert!(matches!(partial, Err(DbError::UniqueViolation { .. })), "{partial:?}");
-    tx.run(&w("create", json!({"data": {"guild_id": i64::MAX, "case": 3}}))).await.unwrap();
-    let overflow = tx.run(&w("update_many", json!({"data": {"guild_id": {"increment": 1}}}))).await;
+    tx.run(&warn("create", json!({"data": {"guild_id": i64::MAX, "case": 3}}))).await.unwrap();
+    let overflow = tx.run(&warn("update_many", json!({"data": {"guild_id": {"increment": 1}}}))).await;
     assert!(matches!(overflow, Err(DbError::Query(_))), "{overflow:?}");
-    tx.run(&w("create", json!({"data": {"guild_id": 1, "case": 4}}))).await.unwrap();
+    tx.run(&warn("create", json!({"data": {"guild_id": 1, "case": 4}}))).await.unwrap();
     assert_eq!(
         cases(&tx.run(&all).await.unwrap()),
         [1, 3, 4],
@@ -947,25 +975,25 @@ async fn transaction_suite(url: &str) {
         "{}: the failures did not abort the transaction",
         db.backend()
     );
-    assert!(matches!(tx.run(&w("count", json!({}))).await, Err(DbError::TransactionClosed)));
+    assert!(matches!(tx.run(&warn("count", json!({}))).await, Err(DbError::TransactionClosed)));
     assert!(matches!(tx.rollback().await, Err(DbError::TransactionClosed)));
 
     let tx = db.begin().await.unwrap();
-    tx.run(&w("update_many", json!({"data": {"reason": "gone"}}))).await.unwrap();
-    tx.run(&w("delete_many", json!({"where": {"case": {"gt": 1}}}))).await.unwrap();
+    tx.run(&warn("update_many", json!({"data": {"reason": "gone"}}))).await.unwrap();
+    tx.run(&warn("delete_many", json!({"where": {"case": {"gt": 1}}}))).await.unwrap();
     tx.rollback().await.unwrap();
     assert_eq!(cases(&db.run(&all).await.unwrap()), [1, 3, 4]);
     assert_eq!(
-        db.run(&w("count", json!({"where": {"reason": "gone"}}))).await.unwrap(),
+        db.run(&warn("count", json!({"where": {"reason": "gone"}}))).await.unwrap(),
         b"0",
         "a rolled back update is undone"
     );
 
     let tx = db.begin().await.unwrap();
-    tx.run(&w("create", json!({"data": {"guild_id": 9, "case": 9}}))).await.unwrap();
+    tx.run(&warn("create", json!({"data": {"guild_id": 9, "case": 9}}))).await.unwrap();
     drop(tx);
     assert_eq!(cases(&db.run(&all).await.unwrap()), [1, 3, 4], "dropping a transaction rolls it back");
-    db.run(&w("create", json!({"data": {"guild_id": 9, "case": 9}}))).await.unwrap();
+    db.run(&warn("create", json!({"data": {"guild_id": 9, "case": 9}}))).await.unwrap();
     db.close().await;
 }
 
@@ -1003,68 +1031,72 @@ fn profile_model(prefix: &str, version: u8) -> Value {
 /// every backend, and changes existing rows cannot satisfy are refused.
 async fn migration_suite(url: &str) {
     let prefix = prefix();
-    let p = |op: &str, args: Value| request("Profile", op, args);
+    let profile = |op: &str, args: Value| request("Profile", op, args);
     let db = Database::connect(url, schema(&[profile_model(&prefix, 1)])).await.unwrap();
     db.push().await.unwrap();
     for id in [1, 2] {
-        ok(&db, p("create", json!({"data": {"id": id, "name": "same"}}))).await;
+        ok(&db, profile("create", json!({"data": {"id": id, "name": "same"}}))).await;
     }
     db.close().await;
 
     let db = Database::connect(url, schema(&[profile_model(&prefix, 2)])).await.unwrap();
     let pushed = db.push().await.unwrap();
     if db.backend() != "json" {
-        assert_eq!(pushed.iter().filter(|c| c.starts_with("added column")).count(), 8, "{pushed:?}");
-        assert!(pushed.iter().any(|c| c.starts_with("created index")), "{pushed:?}");
+        assert_eq!(pushed.iter().filter(|change| change.starts_with("added column")).count(), 8, "{pushed:?}");
+        assert!(pushed.iter().any(|change| change.starts_with("created index")), "{pushed:?}");
         assert_eq!(db.push().await.unwrap(), Vec::<String>::new(), "push is idempotent");
     }
-    let old = ok(&db, p("find_unique", json!({"where": {"id": 1}}))).await;
+    let old = ok(&db, profile("find_unique", json!({"where": {"id": 1}}))).await;
     let expected = json!({
         "id": 1, "name": "same", "nick": null, "level": 1, "score": 0.5, "verified": false,
         "since": "2025-12-31T22:00:00.000000Z", "prefs": {"lang": "en", "quote": "it's"}, "avatar": "AQI=",
         "motto": "it's \"fine\"",
     });
     assert_eq!(old, expected, "{}: old rows read with the new defaults", db.backend());
-    ok(&db, p("create", json!({"data": {"id": 3, "name": "new", "level": 5}}))).await;
+    ok(&db, profile("create", json!({"data": {"id": 3, "name": "new", "level": 5}}))).await;
     assert_eq!(
-        ids(&ok(&db, p("find_many", json!({"where": {"level": 1}}))).await),
+        ids(&ok(&db, profile("find_many", json!({"where": {"level": 1}}))).await),
         [1, 2],
         "{}: old rows match their default",
         db.backend()
     );
-    assert_eq!(ok(&db, p("count", json!({"where": {"level": 1}}))).await, 2, "{}", db.backend());
-    assert_eq!(ids(&ok(&db, p("find_many", json!({"where": {"level": 5}}))).await), [3]);
-    assert_eq!(ids(&ok(&db, p("find_many", json!({"where": {"level": {"in": [1, 5]}}}))).await), [1, 2, 3]);
-    assert_eq!(ids(&ok(&db, p("find_many", json!({"where": {"verified": false, "nick": null}}))).await), [1, 2, 3]);
-    let bumped = ok(&db, p("update", json!({"where": {"id": 2}, "data": {"level": {"increment": 1}}}))).await;
+    assert_eq!(ok(&db, profile("count", json!({"where": {"level": 1}}))).await, 2, "{}", db.backend());
+    assert_eq!(ids(&ok(&db, profile("find_many", json!({"where": {"level": 5}}))).await), [3]);
+    assert_eq!(ids(&ok(&db, profile("find_many", json!({"where": {"level": {"in": [1, 5]}}}))).await), [1, 2, 3]);
+    assert_eq!(
+        ids(&ok(&db, profile("find_many", json!({"where": {"verified": false, "nick": null}}))).await),
+        [1, 2, 3]
+    );
+
+    let bumped = ok(&db, profile("update", json!({"where": {"id": 2}, "data": {"level": {"increment": 1}}}))).await;
     assert_eq!(bumped["level"], 2, "{}: arithmetic starts from the default", db.backend());
     db.close().await;
 
     for version in [3, 4] {
         let result = match Database::connect(url, schema(&[profile_model(&prefix, version)])).await {
             Ok(db) => db.push().await.map(drop),
-            Err(e) => Err(e),
+            Err(error) => Err(error),
         };
         assert!(matches!(result, Err(DbError::Schema(_))), "v{version} on {url}: {result:?}");
     }
 }
 
 fn temp_path(name: &str) -> String {
-    let dir = std::env::temp_dir().join(format!("luna-db-{}", prefix()));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir.join(name).to_string_lossy().replace('\\', "/")
+    let directory = std::env::temp_dir().join(format!("luna-db-{}", prefix()));
+    std::fs::create_dir_all(&directory).unwrap();
+    directory.join(name).to_string_lossy().replace('\\', "/")
 }
 
 /// The URL of a server backend, or `None` to skip it. In CI (`LUNA_REQUIRE_SERVERS=1`) a
 /// missing URL fails instead, so a broken service never turns into a silently green run.
-fn server_url(var: &str) -> Option<String> {
-    match std::env::var(var) {
+fn server_url(variable: &str) -> Option<String> {
+    match std::env::var(variable) {
         Ok(url) if !url.is_empty() => Some(url),
-        _ if std::env::var("LUNA_REQUIRE_SERVERS").is_ok_and(|v| v == "1") => {
-            panic!("{var} is required when LUNA_REQUIRE_SERVERS=1")
+        _ if std::env::var("LUNA_REQUIRE_SERVERS").is_ok_and(|setting| setting == "1") => {
+            panic!("{variable} is required when LUNA_REQUIRE_SERVERS=1")
         }
         _ => {
-            eprintln!("skipped: set {var} to run this backend");
+            eprintln!("skipped: set {variable} to run this backend");
             None
         }
     }
@@ -1086,9 +1118,9 @@ async fn json_file() {
     core_suite(&format!("json://{path}")).await;
     relational_suite(&format!("json://{path}")).await;
     relations_suite(&format!("json://{path}")).await;
-    let doc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    assert_eq!(doc["format"], "luna.database");
-    assert_eq!(doc["tables"].as_object().unwrap().len(), 6, "tables of other schemas are kept");
+    let document: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(document["format"], "luna.database");
+    assert_eq!(document["tables"].as_object().unwrap().len(), 6, "tables of other schemas are kept");
 
     let url = format!("json://{}", temp_path("edges.json"));
     edge_suite(&url).await;
@@ -1140,8 +1172,8 @@ async fn scylla() {
 
 #[tokio::test]
 async fn scylla_refuses_what_it_cannot_enforce() {
-    let s = schema(&[warn_model("x")]);
-    let err = Database::connect("scylla://127.0.0.1:1/ks", s).await.unwrap_err();
+    let schema = schema(&[warn_model("x")]);
+    let err = Database::connect("scylla://127.0.0.1:1/ks", schema).await.unwrap_err();
     assert!(matches!(err, DbError::Schema(_)), "{err:?}");
 }
 
@@ -1155,6 +1187,7 @@ async fn json_transactions_conflict_instead_of_losing_writes() {
     tx.run(&create(1)).await.unwrap();
     db.run(&create(2)).await.unwrap();
     assert!(matches!(tx.commit().await, Err(DbError::Conflict(_))));
+
     let count = db.run(br#"{"model": "Warn", "op": "count"}"#).await.unwrap();
     assert_eq!(count, b"1");
 }

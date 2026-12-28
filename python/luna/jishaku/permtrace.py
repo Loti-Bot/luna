@@ -1,9 +1,4 @@
-"""Explains a channel's permissions for a member or a set of roles, one permission at a time.
-
-Follows Discord's order: @everyone and role permissions, then the server owner and
-Administrator shortcuts, then the @everyone overwrite, the combined role overwrites, and the
-member overwrite. Each step that changes a permission becomes its reason.
-"""
+"""Explains a channel's permissions for a member or a set of roles, one permission at a time."""
 
 from __future__ import annotations
 
@@ -45,33 +40,42 @@ type _State = dict[Permissions, tuple[bool, str]]
 
 def _from_roles(everyone: int, roles: Sequence[TraceRole]) -> _State:
     state: _State = {}
-    for p in Permissions:
-        if everyone & p:
-            state[p] = (True, "granted to @everyone")
+    for permission in Permissions:
+        if everyone & permission:
+            state[permission] = (True, "granted to @everyone")
             continue
-        granting = [r.name for r in roles if r.permissions & p]
-        state[p] = (True, f"granted by role {', '.join(granting)}") if granting else (False, "not granted by any role")
+
+        granting = [role.name for role in roles if role.permissions & permission]
+        if granting:
+            state[permission] = (True, f"granted by role {', '.join(granting)}")
+        else:
+            state[permission] = (False, "not granted by any role")
     return state
 
 
 def _apply(state: _State, allow: int, deny: int, label: str) -> None:
-    for p in Permissions:
-        if deny & p:
-            state[p] = (False, f"denied by {label}")
-        if allow & p:
-            state[p] = (True, f"allowed by {label}")
+    for permission in Permissions:
+        if deny & permission:
+            state[permission] = (False, f"denied by {label}")
+        if allow & permission:
+            state[permission] = (True, f"allowed by {label}")
 
 
 def _apply_roles(state: _State, roles: Sequence[TraceRole], by_id: dict[int, TraceOverwrite]) -> None:
     """Role overwrites act as one: every role's denies apply first, then every role's allows."""
-    matched = [(r, o) for r in roles if (o := by_id.get(r.id)) is not None and o.kind != _MEMBER_OVERWRITE]
-    for p in Permissions:
-        denying = [r.name for r, o in matched if o.deny & p]
-        allowing = [r.name for r, o in matched if o.allow & p]
+    matched = [
+        (role, overwrite)
+        for role in roles
+        if (overwrite := by_id.get(role.id)) is not None and overwrite.kind != _MEMBER_OVERWRITE
+    ]
+
+    for permission in Permissions:
+        denying = [role.name for role, overwrite in matched if overwrite.deny & permission]
+        allowing = [role.name for role, overwrite in matched if overwrite.allow & permission]
         if allowing:
-            state[p] = (True, f"allowed by the overwrite for {', '.join(allowing)}")
+            state[permission] = (True, f"allowed by the overwrite for {', '.join(allowing)}")
         elif denying:
-            state[p] = (False, f"denied by the overwrite for {', '.join(denying)}")
+            state[permission] = (False, f"denied by the overwrite for {', '.join(denying)}")
 
 
 def trace(
@@ -83,17 +87,26 @@ def trace(
     overwrites: Sequence[TraceOverwrite],
     member_id: int | None = None,
 ) -> list[Verdict]:
-    """``roles`` are the member's roles (or the roles asked about), without @everyone."""
+    """Follows Discord's order, where each step that changes a permission becomes its reason.
+
+    ``roles`` are the member's roles (or the roles asked about), without @everyone.
+    """
     if member_id is not None and member_id == owner_id:
-        return [Verdict(p, allowed=True, reason="server owner") for p in Permissions]
+        return [Verdict(permission, allowed=True, reason="server owner") for permission in Permissions]
+
     state = _from_roles(everyone, roles)
-    admin = state[Permissions.ADMINISTRATOR]
-    if admin[0]:
-        return [Verdict(p, allowed=True, reason=f"Administrator ({admin[1]})") for p in Permissions]
-    by_id = {o.id: o for o in overwrites}
+    is_admin, admin_reason = state[Permissions.ADMINISTRATOR]
+    if is_admin:
+        reason = f"Administrator ({admin_reason})"
+        return [Verdict(permission, allowed=True, reason=reason) for permission in Permissions]
+
+    by_id = {overwrite.id: overwrite for overwrite in overwrites}
     if (base := by_id.get(guild_id)) is not None and base.kind != _MEMBER_OVERWRITE:
         _apply(state, base.allow, base.deny, "the @everyone overwrite")
     _apply_roles(state, roles, by_id)
     if member_id is not None and (own := by_id.get(member_id)) is not None and own.kind == _MEMBER_OVERWRITE:
         _apply(state, own.allow, own.deny, "the member's own overwrite")
-    return [Verdict(p, allowed=state[p][0], reason=state[p][1]) for p in Permissions]
+
+    return [
+        Verdict(permission, allowed=state[permission][0], reason=state[permission][1]) for permission in Permissions
+    ]

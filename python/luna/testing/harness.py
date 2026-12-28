@@ -1,11 +1,4 @@
-"""Runs a real :class:`~luna.Bot` against a fake Discord and records what it sends.
-
-The bot is built by your own factory function, so it is exactly the class you ship, with its
-cogs, checks, views and ``setup_hook``. Only the network is fake: REST goes to a loopback server
-that answers like Discord, and gateway events are injected with :meth:`BotHarness.send`,
-:meth:`BotHarness.slash`, :meth:`BotHarness.click` and friends. Each of those waits until every
-task the event started has finished and returns an :class:`Outcome`.
-"""
+"""Runs a real :class:`~luna.Bot` against a fake Discord and records what it sends."""
 
 from __future__ import annotations
 
@@ -155,53 +148,69 @@ class FakeDiscordAPI(FakeDiscord):
         if (stubbed := self.stubs.get((method, route))) is not None:
             self.records.append(OtherRequest(method, route, body))
             return stubbed
+
         try:
             return self._route(method, route, *split_body(headers, body))
-        except (msgspec.DecodeError, msgspec.ValidationError) as e:
-            # Discord rejects a malformed body with 400; so does the fake, and the record keeps it.
+        except (msgspec.DecodeError, msgspec.ValidationError) as error:
+            # Discord answers a malformed body with 400 too.
             self.records.append(OtherRequest(method, route, body))
-            return 400, {}, _encoder.encode({"message": str(e), "code": 50035})
+            return 400, {}, _encoder.encode({"message": str(error), "code": 50035})
 
     def _route(self, method: str, route: str, body: bytes, files: tuple[str, ...]) -> Reply:  # noqa: PLR0911 - one return per route
-        f = self.factory
+        factory = self.factory
+
         if method == "GET" and route == "/applications/@me":
-            return _ok(_Login(id=APPLICATION_ID, name=f.bot_user.username, owner=f.owner, bot=f.bot_user))
+            bot_user = factory.bot_user
+            return _ok(_Login(id=APPLICATION_ID, name=bot_user.username, owner=factory.owner, bot=bot_user))
+
         if method == "GET" and route == "/gateway/bot":
             return _ok(_GatewayBot())
-        if method == "POST" and (m := CHANNEL_MESSAGES.fullmatch(route)):
+
+        if method == "POST" and (match := CHANNEL_MESSAGES.fullmatch(route)):
+            channel_id = int(match[1])
             payload = decode_payload(body)
-            created = self._message(payload, channel_id=int(m[1]), guild_id=f.guild_id)
-            self.records.append(SentMessage(payload, int(m[1]), created.id, files))
+            created = self._message(payload, channel_id=channel_id, guild_id=factory.guild_id)
+            self.records.append(SentMessage(payload, channel_id, created.id, files))
             return _ok(created)
-        if method == "PATCH" and (m := CHANNEL_MESSAGE.fullmatch(route)):
+
+        if method == "PATCH" and (match := CHANNEL_MESSAGE.fullmatch(route)):
+            channel_id = int(match[1])
+            message_id = int(match[2])
             payload = decode_payload(body)
-            self.records.append(MessageEdit(payload, int(m[1]), int(m[2]), files))
-            return _ok(self._message(payload, channel_id=int(m[1]), guild_id=f.guild_id, id=int(m[2])))
-        if method == "POST" and (m := CALLBACK.fullmatch(route)):
-            reply = decode_reply(int(m[1]), m[2], body, files)
-            self.records.append(reply)
-            if reply.type not in {MESSAGE, UPDATE_MESSAGE} or reply.message is None:
-                return 204, {}, b""
-            origin = self._origin(m[2])
-            message_id = origin.message_id if reply.type == UPDATE_MESSAGE else None
-            created = self._message(
-                reply.message, channel_id=origin.channel_id, guild_id=origin.guild_id, id=message_id
-            )
-            return _ok(_CallbackResponse(_Resource(reply.type, created)))
-        if method == "POST" and (m := FOLLOWUP.fullmatch(route)):
+            self.records.append(MessageEdit(payload, channel_id, message_id, files))
+            return _ok(self._message(payload, channel_id=channel_id, guild_id=factory.guild_id, id=message_id))
+
+        if method == "POST" and (match := CALLBACK.fullmatch(route)):
+            return self._interaction_callback(decode_reply(int(match[1]), match[2], body, files))
+
+        if method == "POST" and (match := FOLLOWUP.fullmatch(route)):
+            token = match[2]
             payload = decode_payload(body)
-            origin = self._origin(m[2])
+            origin = self._origin(token)
             created = self._message(payload, channel_id=origin.channel_id, guild_id=origin.guild_id)
-            self.records.append(Followup(payload, m[2], created.id, files))
+            self.records.append(Followup(payload, token, created.id, files))
             return _ok(created)
-        if method == "PATCH" and (m := WEBHOOK_MESSAGE.fullmatch(route)):
+
+        if method == "PATCH" and (match := WEBHOOK_MESSAGE.fullmatch(route)):
+            token = match[2]
             payload = decode_payload(body)
-            message_id = None if m[3] == "@original" else int(m[3])
-            self.records.append(ResponseEdit(payload, m[2], message_id, files))
-            origin = self._origin(m[2])
-            return _ok(self._message(payload, channel_id=origin.channel_id, guild_id=origin.guild_id, id=message_id))
+            edited_id = None if match[3] == "@original" else int(match[3])
+            self.records.append(ResponseEdit(payload, token, edited_id, files))
+            origin = self._origin(token)
+            return _ok(self._message(payload, channel_id=origin.channel_id, guild_id=origin.guild_id, id=edited_id))
+
         self.records.append(OtherRequest(method, route, body))
         return not_found(method, route) if method == "GET" else (204, {}, b"")
+
+    def _interaction_callback(self, reply: InteractionReply) -> Reply:
+        self.records.append(reply)
+        if reply.type not in {MESSAGE, UPDATE_MESSAGE} or reply.message is None:
+            return 204, {}, b""
+
+        origin = self._origin(reply.token)
+        message_id = origin.message_id if reply.type == UPDATE_MESSAGE else None
+        created = self._message(reply.message, channel_id=origin.channel_id, guild_id=origin.guild_id, id=message_id)
+        return _ok(_CallbackResponse(_Resource(reply.type, created)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -214,7 +223,7 @@ class Outcome:
     """Exceptions the bot logged instead of raising; only non-empty with ``strict=False``."""
 
     def of[R](self, kind: type[R]) -> list[R]:
-        return [r for r in self.records if isinstance(r, kind)]
+        return [record for record in self.records if isinstance(record, kind)]
 
     @property
     def messages(self) -> list[SentMessage]:
@@ -230,7 +239,7 @@ class Outcome:
 
     @property
     def edits(self) -> list[MessageEdit | ResponseEdit]:
-        return [r for r in self.records if isinstance(r, MessageEdit | ResponseEdit)]
+        return [record for record in self.records if isinstance(record, MessageEdit | ResponseEdit)]
 
     @property
     def reply(self) -> InteractionReply:
@@ -242,15 +251,11 @@ class Outcome:
     @property
     def texts(self) -> list[str]:
         """The text of every message the bot sent, edited in or followed up with, in order."""
-        texts: list[str] = []
-        for record in self.records:
-            match record:
-                case SentMessage() | MessageEdit() | Followup() | ResponseEdit() | InteractionReply():
-                    if record.content is not None:
-                        texts.append(record.content)
-                case OtherRequest():
-                    pass
-        return texts
+        return [
+            record.content
+            for record in self.records
+            if not isinstance(record, OtherRequest) and record.content is not None
+        ]
 
     @property
     def choices(self) -> list[Choice]:
@@ -373,8 +378,9 @@ class BotHarness[B: Bot]:
         author: User | None = None,
     ) -> Outcome:
         """A user clicks the component ``custom_id`` (or picks ``values`` in a select) on ``message``."""
-        kind = 3 if values else 2
-        event = self.factory.component(custom_id, values=values, component_type=kind, message=message, author=author)
+        event = self.factory.component(
+            custom_id, values=values, component_type=3 if values else 2, message=message, author=author
+        )
         return await self.inject(event)
 
     async def inject(self, event: MessageCreate | InteractionCreate) -> Outcome:
@@ -402,11 +408,13 @@ class BotHarness[B: Bot]:
         logger = logging.getLogger("luna")
         logger.addHandler(collect)
         before = asyncio.all_tasks()
+
         try:
             await asyncio.wait_for(work, self.timeout)
             await self._settle(before)
         finally:
             logger.removeHandler(collect)
+
         outcome = Outcome(tuple(self.discord.records[start:]), tuple(collect.errors))
         if self.strict and outcome.errors:
             error = outcome.errors[0]
@@ -415,15 +423,21 @@ class BotHarness[B: Bot]:
 
     async def _settle(self, before: set[asyncio.Task[object]]) -> None:
         """Waits for tasks the event started, such as listeners, and the tasks those start in turn."""
-        me = asyncio.current_task()
+        current_task = asyncio.current_task()
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.timeout
+
         while True:
-            pending = {t for t in asyncio.all_tasks() if t not in before and t is not me and not self.discord.owns(t)}
+            pending = {
+                task
+                for task in asyncio.all_tasks()
+                if task not in before and task is not current_task and not self.discord.owns(task)
+            }
             if not pending:
                 return
+
             remaining = deadline - loop.time()
             if remaining <= 0:
-                names = ", ".join(sorted(t.get_name() for t in pending))
+                names = ", ".join(sorted(task.get_name() for task in pending))
                 raise TimeoutError(f"tasks still running after {self.timeout}s: {names}")
             _ = await asyncio.wait(pending, timeout=remaining)

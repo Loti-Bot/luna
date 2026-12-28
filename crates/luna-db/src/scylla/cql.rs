@@ -1,5 +1,6 @@
-//! Converting values to and from CQL, and cutting timestamps to the milliseconds CQL stores.
+//! Values to and from CQL, whose timestamps hold milliseconds.
 
+use chrono::DateTime;
 use scylla::value::{CqlTimestamp, CqlValue};
 
 use crate::error::{DbError, Result};
@@ -10,31 +11,30 @@ use crate::value::{Row, Value};
 pub(super) fn to_cql(value: &Value) -> Option<CqlValue> {
     Some(match value {
         Value::Null => return None,
-        Value::Int(i) => CqlValue::BigInt(*i),
-        Value::Float(f) => CqlValue::Double(*f),
-        Value::Bool(b) => CqlValue::Boolean(*b),
-        Value::Text(s) => CqlValue::Text(s.clone()),
-        Value::Bytes(b) => CqlValue::Blob(b.clone()),
-        Value::Json(j) => CqlValue::Text(j.to_string()),
-        Value::Timestamp(t) => CqlValue::Timestamp(CqlTimestamp(t.timestamp_millis())),
-        Value::Uuid(u) => CqlValue::Uuid(*u),
+        Value::Int(number) => CqlValue::BigInt(*number),
+        Value::Float(number) => CqlValue::Double(*number),
+        Value::Bool(flag) => CqlValue::Boolean(*flag),
+        Value::Text(text) => CqlValue::Text(text.clone()),
+        Value::Bytes(bytes) => CqlValue::Blob(bytes.clone()),
+        Value::Json(document) => CqlValue::Text(document.to_string()),
+        Value::Timestamp(timestamp) => CqlValue::Timestamp(CqlTimestamp(timestamp.timestamp_millis())),
+        Value::Uuid(uuid) => CqlValue::Uuid(*uuid),
     })
 }
 
-/// CQL timestamps hold milliseconds. Every timestamp is cut to that on the way in, in records,
-/// updates and filters alike, so a record written with microseconds is found again by the
-/// same value and `create` returns what a later read returns.
+/// Applied to records, updates and filters alike, so a record written with microseconds is found
+/// again by the same value and `create` returns what a later read returns.
 fn to_millis(value: &Value) -> Value {
     match value {
-        Value::Timestamp(t) => {
-            chrono::DateTime::from_timestamp_millis(t.timestamp_millis()).map_or(Value::Null, Value::Timestamp)
+        Value::Timestamp(timestamp) => {
+            DateTime::from_timestamp_millis(timestamp.timestamp_millis()).map_or(Value::Null, Value::Timestamp)
         }
         other => other.clone(),
     }
 }
 
 pub(super) fn has_timestamps(model: &Model) -> bool {
-    model.fields.iter().any(|f| f.kind == Kind::Timestamp)
+    model.fields.iter().any(|field| field.kind == Kind::Timestamp)
 }
 
 pub(super) fn row_millis(row: &Row) -> Row {
@@ -44,9 +44,9 @@ pub(super) fn row_millis(row: &Row) -> Row {
 pub(super) fn changes_millis(changes: &[Change]) -> Vec<Change> {
     changes
         .iter()
-        .map(|c| match c {
-            Change::Set(f, v) => Change::Set(*f, to_millis(v)),
-            Change::Arith(..) => c.clone(),
+        .map(|change| match change {
+            Change::Set(field, value) => Change::Set(*field, to_millis(value)),
+            Change::Arith(..) => change.clone(),
         })
         .collect()
 }
@@ -64,42 +64,41 @@ pub(super) fn filter_millis(filter: &Filter) -> Filter {
     }
 }
 
-/// Whether a record that reads `value` may hold nothing in the column: required fields added by
-/// `push()` are null on older rows, and `from_cql` reads those as the default.
+/// Whether a record that reads `value` may hold null in the column: `push()` leaves null in
+/// older rows when it adds a required field, and `from_cql` reads that as the default.
 pub(super) fn may_be_unset(model: &Model, field: usize, value: &Value) -> bool {
     !model.fields[field].nullable && model.defaults[field].as_ref() == Some(value)
 }
 
-pub(super) fn from_cql(model: &Model, field: usize, cell: Option<CqlValue>) -> Result<Value> {
-    let f = &model.fields[field];
-    let corrupt = || DbError::Backend(format!("{}.{} holds a value that does not match the model", model.name, f.name));
+pub(super) fn from_cql(model: &Model, field_index: usize, cell: Option<CqlValue>) -> Result<Value> {
+    let field = &model.fields[field_index];
     let Some(cell) = cell else {
-        // Columns added by push() are null on older rows; those read as the field's default.
-        return match (&model.defaults[field], f.nullable) {
-            (_, true) => Ok(Value::Null),
-            (Some(d), false) => Ok(d.clone()),
-            (None, false) => Err(DbError::Backend(format!(
-                "{}.{} is null in the database but required by the model",
-                model.name, f.name
-            ))),
-        };
-    };
-    Ok(match (f.kind, cell) {
-        (Kind::Int, CqlValue::BigInt(i)) => Value::Int(i),
-        (Kind::Int, CqlValue::Int(i)) => Value::Int(i.into()),
-        (Kind::Int, CqlValue::SmallInt(i)) => Value::Int(i.into()),
-        (Kind::Int, CqlValue::TinyInt(i)) => Value::Int(i.into()),
-        (Kind::Float, CqlValue::Double(x)) => Value::Float(x),
-        (Kind::Float, CqlValue::Float(x)) => Value::Float(x.into()),
-        (Kind::Bool, CqlValue::Boolean(b)) => Value::Bool(b),
-        (Kind::Text, CqlValue::Text(s) | CqlValue::Ascii(s)) => Value::Text(s),
-        (Kind::Bytes, CqlValue::Blob(b)) => Value::Bytes(b),
-        (Kind::Json, CqlValue::Text(s)) => Value::Json(serde_json::from_str(&s).map_err(|_| corrupt())?),
-        (Kind::Timestamp, CqlValue::Timestamp(CqlTimestamp(ms))) => {
-            Value::Timestamp(chrono::DateTime::from_timestamp_millis(ms).ok_or_else(corrupt)?)
+        if field.nullable {
+            return Ok(Value::Null);
         }
-        (Kind::Uuid, CqlValue::Uuid(u)) => Value::Uuid(u),
-        (Kind::Uuid, CqlValue::Timeuuid(u)) => Value::Uuid(*u.as_ref()),
+        return model.defaults[field_index].clone().ok_or_else(|| {
+            DbError::Backend(format!("{}.{} is null in the database but required by the model", model.name, field.name))
+        });
+    };
+
+    let corrupt =
+        || DbError::Backend(format!("{}.{} holds a value that does not match the model", model.name, field.name));
+    Ok(match (field.kind, cell) {
+        (Kind::Int, CqlValue::BigInt(number)) => Value::Int(number),
+        (Kind::Int, CqlValue::Int(number)) => Value::Int(number.into()),
+        (Kind::Int, CqlValue::SmallInt(number)) => Value::Int(number.into()),
+        (Kind::Int, CqlValue::TinyInt(number)) => Value::Int(number.into()),
+        (Kind::Float, CqlValue::Double(number)) => Value::Float(number),
+        (Kind::Float, CqlValue::Float(number)) => Value::Float(number.into()),
+        (Kind::Bool, CqlValue::Boolean(flag)) => Value::Bool(flag),
+        (Kind::Text, CqlValue::Text(text) | CqlValue::Ascii(text)) => Value::Text(text),
+        (Kind::Bytes, CqlValue::Blob(bytes)) => Value::Bytes(bytes),
+        (Kind::Json, CqlValue::Text(text)) => Value::Json(serde_json::from_str(&text).map_err(|_| corrupt())?),
+        (Kind::Timestamp, CqlValue::Timestamp(CqlTimestamp(millis))) => {
+            Value::Timestamp(DateTime::from_timestamp_millis(millis).ok_or_else(corrupt)?)
+        }
+        (Kind::Uuid, CqlValue::Uuid(uuid)) => Value::Uuid(uuid),
+        (Kind::Uuid, CqlValue::Timeuuid(uuid)) => Value::Uuid(*uuid.as_ref()),
         _ => return Err(corrupt()),
     })
 }
@@ -136,10 +135,11 @@ mod tests {
 
     #[test]
     fn timestamps_are_cut_to_milliseconds_in_filters_too() {
-        let s = schema();
-        let m = s.model("Warn").unwrap();
-        let f = Filter::parse(m, Some(&json!({"at": {"in": ["2026-01-01T00:00:00.123456Z"]}}))).unwrap();
-        let Filter::In { values, .. } = filter_millis(&f) else { panic!() };
+        let schema = schema();
+        let model = schema.model("Warn").unwrap();
+        let filter = Filter::parse(model, Some(&json!({"at": {"in": ["2026-01-01T00:00:00.123456Z"]}}))).unwrap();
+
+        let Filter::In { values, .. } = filter_millis(&filter) else { panic!() };
         assert_eq!(values[0].to_json(), json!("2026-01-01T00:00:00.123000Z"));
     }
 }

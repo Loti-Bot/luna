@@ -1,10 +1,4 @@
-"""Command parameters, declared with plain annotations.
-
-``async def ban(self, ctx, user: User, days: Annotated[int, Option(min_value=0, max_value=7)] = 0,
-*, reason: str = "")`` gives a prefix command taking a mention, an optional number and the rest
-of the line, and a slash command with a user option, a bounded integer and a string, from the
-same signature. Validation (ranges, lengths, choices) applies to both.
-"""
+"""Command parameters, declared with plain annotations."""
 
 from __future__ import annotations
 
@@ -109,9 +103,9 @@ class _Int(Converter[int]):
 
     @override
     async def from_option(self, ctx: AnyContext, value: OptionValue, resolved: Resolved | None) -> int:
-        return (
-            value if isinstance(value, int) and not isinstance(value, bool) else await self.from_text(ctx, str(value))
-        )
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+        return await self.from_text(ctx, str(value))
 
 
 class _Float(Converter[float]):
@@ -157,22 +151,27 @@ class _Literal(Converter[str | int | float]):
 
     def __init__(self, values: tuple[str | int | float, ...]) -> None:
         self.values = values
-        kinds = {type(v) for v in values}
-        self.option_type = (
-            OptionType.INTEGER if kinds == {int} else OptionType.NUMBER if kinds <= {int, float} else OptionType.STRING
-        )
+
+        value_types = {type(value) for value in values}
+        if value_types == {int}:
+            self.option_type = OptionType.INTEGER
+        elif value_types <= {int, float}:
+            self.option_type = OptionType.NUMBER
+        else:
+            self.option_type = OptionType.STRING
 
     @override
     async def from_text(self, ctx: AnyContext, text: str) -> str | int | float:
-        for v in self.values:
-            if str(v).lower() == text.lower():
-                return v
-        allowed = ", ".join(str(v) for v in self.values)
+        for value in self.values:
+            if str(value).lower() == text.lower():
+                return value
+
+        allowed = ", ".join(str(value) for value in self.values)
         raise BadArgument("value", f"must be one of: {allowed}")
 
     @override
     def choices(self) -> tuple[Choice, ...]:
-        return tuple(Choice(str(v), v) for v in self.values)
+        return tuple(Choice(str(value), value) for value in self.values)
 
 
 class _Enum[E: enum.Enum](Converter[E]):
@@ -187,7 +186,9 @@ class _Enum[E: enum.Enum](Converter[E]):
         for member in self.enum_type:
             if member.name.lower() == lowered:
                 return member
-        raise BadArgument("value", f"must be one of: {', '.join(m.name.lower() for m in self.enum_type)}")
+
+        allowed = ", ".join(member.name.lower() for member in self.enum_type)
+        raise BadArgument("value", f"must be one of: {allowed}")
 
     @override
     async def from_option(self, ctx: AnyContext, value: OptionValue, resolved: Resolved | None) -> E:
@@ -195,7 +196,7 @@ class _Enum[E: enum.Enum](Converter[E]):
 
     @override
     def choices(self) -> tuple[Choice, ...]:
-        return tuple(Choice(m.name.replace("_", " ").title(), m.name.lower()) for m in self.enum_type)
+        return tuple(Choice(member.name.replace("_", " ").title(), member.name.lower()) for member in self.enum_type)
 
 
 def _snowflake(pattern: re.Pattern[str], text: str) -> int | None:
@@ -218,8 +219,8 @@ def user_from_cache(u: CachedUser) -> User:
     )
 
 
-def _ms(value: int | None) -> datetime | None:
-    return datetime.fromtimestamp(value / 1000, tz=UTC) if value is not None else None
+def _from_unix_ms(timestamp_ms: int | None) -> datetime | None:
+    return datetime.fromtimestamp(timestamp_ms / 1000, tz=UTC) if timestamp_ms is not None else None
 
 
 def member_from_cache(m: CachedMember, user: User | None) -> Member:
@@ -230,11 +231,11 @@ def member_from_cache(m: CachedMember, user: User | None) -> Member:
         nick=m.nick,
         avatar=m.avatar,
         roles=m.roles,
-        joined_at=_ms(m.joined_at),
-        premium_since=_ms(m.premium_since),
+        joined_at=_from_unix_ms(m.joined_at),
+        premium_since=_from_unix_ms(m.premium_since),
         pending=m.pending,
         flags=m.flags,
-        communication_disabled_until=_ms(m.communication_disabled_until),
+        communication_disabled_until=_from_unix_ms(m.communication_disabled_until),
     )
 
 
@@ -246,13 +247,16 @@ class _User(Converter[User]):
         user_id = _snowflake(_MENTION, text)
         if user_id is None:
             raise BadArgument("user", f"{text!r} is not a mention or user id")
+
         if ctx.message is not None:
             for mentioned in ctx.message.mentions:
                 if mentioned.id == user_id:
                     return mentioned
+
         cached = ctx.cache.user(user_id)
         if cached is not None:
             return user_from_cache(cached)
+
         try:
             return await ctx.bot.rest.get_user(user_id)
         except HTTPException:
@@ -271,10 +275,12 @@ class _Member(Converter[Member]):
     async def from_text(self, ctx: AnyContext, text: str) -> Member:
         if ctx.guild_id is None:
             raise BadArgument("member", "members only exist in servers")
+
         user = await _User().from_text(ctx, text)
         cached = ctx.cache.member(ctx.guild_id, user.id)
         if cached is not None:
             return member_from_cache(cached, user)
+
         try:
             return await ctx.bot.rest.get_member(ctx.guild_id, user.id)
         except HTTPException:
@@ -298,18 +304,19 @@ class _Role(Converter[Role]):
         if ctx.guild_id is None:
             raise BadArgument("role", "roles only exist in servers")
         role_id = _snowflake(_ROLE_MENTION, text)
-        for r in ctx.cache.guild_roles(ctx.guild_id):
-            if r.id == role_id or (role_id is None and r.name.lower() == text.lower()):
+        for cached in ctx.cache.guild_roles(ctx.guild_id):
+            if cached.id == role_id or (role_id is None and cached.name.lower() == text.lower()):
                 return Role(
-                    id=r.id,
-                    name=r.name,
-                    color=r.color,
-                    position=r.position,
-                    permissions=r.permissions,
-                    hoist=r.hoist,
-                    managed=r.managed,
-                    mentionable=r.mentionable,
+                    id=cached.id,
+                    name=cached.name,
+                    color=cached.color,
+                    position=cached.position,
+                    permissions=cached.permissions,
+                    hoist=cached.hoist,
+                    managed=cached.managed,
+                    mentionable=cached.mentionable,
                 )
+
         raise BadArgument("role", f"role {text!r} not found")
 
     @override
@@ -326,12 +333,13 @@ class _Channel(Converter[PartialChannel]):
         channel_id = _snowflake(_CHANNEL_MENTION, text)
         if channel_id is None:
             raise BadArgument("channel", f"{text!r} is not a channel mention or id")
+
         cached = ctx.cache.channel(channel_id)
-        if cached is not None and cached.guild_id == ctx.guild_id:
-            return PartialChannel(
-                id=cached.id, type=cached.kind, name=cached.name, guild_id=cached.guild_id, parent_id=cached.parent_id
-            )
-        raise BadArgument("channel", f"channel {channel_id} not found in this server")
+        if cached is None or cached.guild_id != ctx.guild_id:
+            raise BadArgument("channel", f"channel {channel_id} not found in this server")
+        return PartialChannel(
+            id=cached.id, type=cached.kind, name=cached.name, guild_id=cached.guild_id, parent_id=cached.parent_id
+        )
 
     @override
     async def from_option(self, ctx: AnyContext, value: OptionValue, resolved: Resolved | None) -> PartialChannel:
@@ -371,15 +379,18 @@ def converter_for(tp: object) -> Converter[object]:
     builtin = _BUILTIN.get(tp)
     if builtin is not None:
         return builtin
+
     values = literal_values(tp)
     if values is not None:
-        literals = tuple(v for v in values if isinstance(v, (str, int, float)))
+        literals = tuple(value for value in values if isinstance(value, (str, int, float)))
         if len(literals) != len(values) or not literals:
             msg = f"Literal choices must be str, int or float: {tp!r}"
             raise TypeError(msg)
         return _Literal(literals)
+
     if isinstance(tp, type) and issubclass(tp, enum.Enum):
         return _Enum(tp)
+
     msg = f"no converter for {tp!r}; annotate with Annotated[T, YourConverter()]"
     raise TypeError(msg)
 
@@ -403,68 +414,76 @@ class Parameter:
         return self.option.choices or self.converter.choices()
 
     def validate(self, value: object) -> object:
-        o = self.option
+        option = self.option
+
         if isinstance(value, (int, float)) and not isinstance(value, bool):
-            if o.min_value is not None and value < o.min_value:
-                raise BadArgument(self.display_name, f"must be at least {o.min_value:g}")
-            if o.max_value is not None and value > o.max_value:
-                raise BadArgument(self.display_name, f"must be at most {o.max_value:g}")
+            if option.min_value is not None and value < option.min_value:
+                raise BadArgument(self.display_name, f"must be at least {option.min_value:g}")
+            if option.max_value is not None and value > option.max_value:
+                raise BadArgument(self.display_name, f"must be at most {option.max_value:g}")
+
         if isinstance(value, str):
-            if o.min_length is not None and len(value) < o.min_length:
-                raise BadArgument(self.display_name, f"must be at least {o.min_length} characters")
-            if o.max_length is not None and len(value) > o.max_length:
-                raise BadArgument(self.display_name, f"must be at most {o.max_length} characters")
-        if o.choices and value not in {c.value for c in o.choices}:
+            if option.min_length is not None and len(value) < option.min_length:
+                raise BadArgument(self.display_name, f"must be at least {option.min_length} characters")
+            if option.max_length is not None and len(value) > option.max_length:
+                raise BadArgument(self.display_name, f"must be at most {option.max_length} characters")
+
+        if option.choices and value not in {choice.value for choice in option.choices}:
             raise BadArgument(self.display_name, "is not one of the choices")
         return value
 
     async def convert_text(self, ctx: AnyContext, text: str) -> object:
         try:
             return self.validate(await self.converter.from_text(ctx, text))
-        except BadArgument as e:
-            raise BadArgument(self.display_name, str(e).split(": ", 1)[-1]) from None
+        except BadArgument as error:
+            raise BadArgument(self.display_name, str(error).split(": ", 1)[-1]) from None
 
     async def convert_option(self, ctx: AnyContext, value: OptionValue, resolved: Resolved | None) -> object:
         try:
             return self.validate(await self.converter.from_option(ctx, value, resolved))
-        except BadArgument as e:
-            raise BadArgument(self.display_name, str(e).split(": ", 1)[-1]) from None
+        except BadArgument as error:
+            raise BadArgument(self.display_name, str(error).split(": ", 1)[-1]) from None
 
 
-def _unwrap(name: str, tp: object) -> tuple[object, Option, Converter[object] | None, bool]:
+def _unwrap(name: str, annotation: object) -> tuple[object, Option, Converter[object] | None, bool]:
     """Peels ``Annotated``, ``| None`` and ``type`` aliases in any order: ``Annotated[T, ...] | None``,
     ``Annotated[T | None, ...]`` and ``Mode | None`` with ``type Mode = Literal[...]`` are all accepted."""
     option = Option()
     converter: Converter[object] | None = None
     optional = False
+
     while True:
-        if (aliased := alias_value(tp)) is not None:
-            tp = aliased
+        if (aliased := alias_value(annotation)) is not None:
+            annotation = aliased
             continue
-        parts = annotated_parts(tp)
+
+        parts = annotated_parts(annotation)
         if parts is not None:
-            tp, metadata = parts
-            for meta in metadata:
-                if isinstance(meta, Option):
-                    option = meta
-                elif isinstance(meta, Converter):
-                    converter = meta
+            annotation, metadata = parts
+            for extra in metadata:
+                if isinstance(extra, Option):
+                    option = extra
+                elif isinstance(extra, Converter):
+                    converter = extra
             continue
-        members = union_members(tp)
+
+        members = union_members(annotation)
         if members is None:
-            return tp, option, converter, optional
-        concrete = [m for m in members if m is not type(None)]
+            return annotation, option, converter, optional
+
+        concrete = [member for member in members if member is not type(None)]
         optional = optional or len(concrete) != len(members)
         if len(concrete) != 1:
             msg = f"parameter {name!r}: unions other than `T | None` are not supported"
             raise TypeError(msg)
-        tp = concrete[0]
+        annotation = concrete[0]
 
 
 def resolve_parameter(raw: RawParameter) -> Parameter:
-    tp, option, converter, optional = _unwrap(raw.name, raw.annotation)
+    annotation, option, converter, optional = _unwrap(raw.name, raw.annotation)
     if converter is None:
-        converter = converter_for(tp)
+        converter = converter_for(annotation)
+
     kind: Literal["positional", "rest", "variadic"]
     match raw.kind:
         case "positional":
@@ -473,7 +492,7 @@ def resolve_parameter(raw: RawParameter) -> Parameter:
             kind = "rest"
         case "var_positional":
             kind = "variadic"
+
     required = not (raw.has_default or optional or kind == "variadic")
     default = raw.default if raw.has_default else None
-    display = option.name or raw.name
-    return Parameter(raw.name, display, kind, required, default, converter, option)
+    return Parameter(raw.name, option.name or raw.name, kind, required, default, converter, option)

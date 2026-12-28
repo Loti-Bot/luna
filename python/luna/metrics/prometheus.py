@@ -1,9 +1,4 @@
-"""Prometheus text exposition without a client library dependency.
-
-The endpoint binds to 127.0.0.1 by default. Metric labels include guild-independent values
-only, but command names and code locations are still internal details; expose the port
-beyond the host only behind something that authenticates scrapers.
-"""
+"""Prometheus text exposition without a client library dependency."""
 
 from __future__ import annotations
 
@@ -13,37 +8,39 @@ import re
 from bisect import bisect_left
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from itertools import accumulate
 
 from luna.metrics.base import Labels, Properties
 
 __all__ = ("PrometheusSink",)
 
 DEFAULT_BUCKETS: tuple[float, ...] = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0)
-_NAME = re.compile(r"[^a-zA-Z0-9_:]")
+_INVALID_NAME_CHARACTER = re.compile(r"[^a-zA-Z0-9_:]")
 _MAX_REQUEST_LINE = 8192
 
 type _Key = tuple[str, tuple[tuple[str, str], ...]]
 
 
 def _key(name: str, labels: Labels | None) -> _Key:
-    return (_NAME.sub("_", name), tuple(sorted((labels or {}).items())))
+    return (_INVALID_NAME_CHARACTER.sub("_", name), tuple(sorted((labels or {}).items())))
 
 
 def _escape(value: str) -> str:
     return value.replace("\\", "\\\\").replace("\n", "\\n").replace('"', '\\"')
 
 
-def _fmt_labels(labels: Sequence[tuple[str, str]], extra: tuple[str, str] | None = None) -> str:
-    items = [*labels, extra] if extra else list(labels)
-    if not items:
+def _format_labels(labels: Sequence[tuple[str, str]]) -> str:
+    if not labels:
         return ""
-    return "{" + ",".join(f'{_NAME.sub("_", k)}="{_escape(v)}"' for k, v in items) + "}"
+    return (
+        "{" + ",".join(f'{_INVALID_NAME_CHARACTER.sub("_", name)}="{_escape(value)}"' for name, value in labels) + "}"
+    )
 
 
-def _fmt_value(v: float) -> str:
-    if math.isinf(v):
-        return "+Inf" if v > 0 else "-Inf"
-    return repr(float(v))
+def _format_value(value: float) -> str:
+    if math.isinf(value):
+        return "+Inf" if value > 0 else "-Inf"
+    return repr(float(value))
 
 
 @dataclass(slots=True)
@@ -57,18 +54,14 @@ class _Histogram:
     def observe(self, value: float) -> None:
         self.total += value
         self.count += 1
-        i = bisect_left(self.buckets, value)
+
+        bucket_index = bisect_left(self.buckets, value)
         # The comparison also keeps NaN out of every bucket.
-        if i < len(self.buckets) and value <= self.buckets[i]:
-            self.counts[i] += 1
+        if bucket_index < len(self.buckets) and value <= self.buckets[bucket_index]:
+            self.counts[bucket_index] += 1
 
     def cumulative(self) -> list[int]:
-        out: list[int] = []
-        running = 0
-        for c in self.counts:
-            running += c
-            out.append(running)
-        return out
+        return list(accumulate(self.counts))
 
 
 @dataclass(slots=True)
@@ -79,6 +72,9 @@ class _Registry:
 
 
 class PrometheusSink:
+    """Serves ``/metrics`` without authentication. Command names and code locations appear in labels,
+    so expose the port beyond the host only behind something that authenticates scrapers."""
+
     __slots__: tuple[str, ...] = ("_buckets", "_keys", "_registry", "_server", "host", "max_series", "port")
 
     host: str
@@ -87,7 +83,7 @@ class PrometheusSink:
     _buckets: tuple[float, ...]
     _registry: _Registry
     _server: asyncio.Server | None
-    _keys: dict[tuple[str, tuple[tuple[str, str], ...]], _Key]
+    _keys: dict[_Key, _Key]
     """Normalised series keys by name and labels as given, so hot paths skip the regex and sort."""
 
     def __init__(
@@ -108,36 +104,38 @@ class PrometheusSink:
 
     def _key(self, name: str, labels: Labels | None) -> _Key:
         given = (name, tuple(labels.items()) if labels else ())
-        k = self._keys.get(given)
-        if k is None:
-            # Label order can differ between callers, so this can outgrow the series count.
-            if len(self._keys) >= self.max_series:
-                self._keys.clear()
-            k = self._keys[given] = _key(name, labels)
-        return k
+        key = self._keys.get(given)
+        if key is not None:
+            return key
 
-    def _room(self) -> bool:
-        r = self._registry
-        return len(r.counters) + len(r.gauges) + len(r.histograms) < self.max_series
+        # Label order can differ between callers, so this can outgrow the series count.
+        if len(self._keys) >= self.max_series:
+            self._keys.clear()
+        key = self._keys[given] = _key(name, labels)
+        return key
+
+    def _has_room(self) -> bool:
+        registry = self._registry
+        return len(registry.counters) + len(registry.gauges) + len(registry.histograms) < self.max_series
 
     def increment(self, name: str, value: float = 1.0, labels: Labels | None = None) -> None:
-        k = self._key(name, labels)
-        if k in self._registry.counters or self._room():
-            self._registry.counters[k] = self._registry.counters.get(k, 0.0) + value
+        key = self._key(name, labels)
+        if key in self._registry.counters or self._has_room():
+            self._registry.counters[key] = self._registry.counters.get(key, 0.0) + value
 
     def gauge(self, name: str, value: float, labels: Labels | None = None) -> None:
-        k = self._key(name, labels)
-        if k in self._registry.gauges or self._room():
-            self._registry.gauges[k] = value
+        key = self._key(name, labels)
+        if key in self._registry.gauges or self._has_room():
+            self._registry.gauges[key] = value
 
     def observe(self, name: str, value: float, labels: Labels | None = None) -> None:
-        k = self._key(name, labels)
-        h = self._registry.histograms.get(k)
-        if h is None:
-            if not self._room():
+        key = self._key(name, labels)
+        histogram = self._registry.histograms.get(key)
+        if histogram is None:
+            if not self._has_room():
                 return
-            h = self._registry.histograms[k] = _Histogram(self._buckets, [0] * len(self._buckets))
-        h.observe(value)
+            histogram = self._registry.histograms[key] = _Histogram(self._buckets, [0] * len(self._buckets))
+        histogram.observe(value)
 
     def event(self, name: str, properties: Properties, distinct_id: str | None = None) -> None:
         del name, properties, distinct_id
@@ -153,17 +151,20 @@ class PrometheusSink:
 
         for (name, labels), value in sorted(self._registry.counters.items()):
             header(name, "counter")
-            lines.append(f"{name}{_fmt_labels(labels)} {_fmt_value(value)}")
+            lines.append(f"{name}{_format_labels(labels)} {_format_value(value)}")
+
         for (name, labels), value in sorted(self._registry.gauges.items()):
             header(name, "gauge")
-            lines.append(f"{name}{_fmt_labels(labels)} {_fmt_value(value)}")
-        for (name, labels), h in sorted(self._registry.histograms.items(), key=lambda kv: kv[0]):
+            lines.append(f"{name}{_format_labels(labels)} {_format_value(value)}")
+
+        for (name, labels), histogram in sorted(self._registry.histograms.items(), key=lambda entry: entry[0]):
             header(name, "histogram")
-            for bound, count in zip(h.buckets, h.cumulative(), strict=True):
-                lines.append(f"{name}_bucket{_fmt_labels(labels, ('le', _fmt_value(bound)))} {count}")
-            lines.append(f"{name}_bucket{_fmt_labels(labels, ('le', '+Inf'))} {h.count}")
-            lines.append(f"{name}_sum{_fmt_labels(labels)} {_fmt_value(h.total)}")
-            lines.append(f"{name}_count{_fmt_labels(labels)} {h.count}")
+            for bound, count in zip(histogram.buckets, histogram.cumulative(), strict=True):
+                lines.append(f"{name}_bucket{_format_labels((*labels, ('le', _format_value(bound))))} {count}")
+            lines.append(f"{name}_bucket{_format_labels((*labels, ('le', '+Inf')))} {histogram.count}")
+            lines.append(f"{name}_sum{_format_labels(labels)} {_format_value(histogram.total)}")
+            lines.append(f"{name}_count{_format_labels(labels)} {histogram.count}")
+
         return "\n".join(lines) + "\n"
 
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -171,10 +172,11 @@ class PrometheusSink:
             request = await asyncio.wait_for(reader.readline(), timeout=5)
             if len(request) > _MAX_REQUEST_LINE:
                 return
+
             parts = request.split()
-            ok = len(parts) >= 2 and parts[0] == b"GET" and parts[1].split(b"?")[0] == b"/metrics"  # noqa: PLR2004
-            body = self.render().encode() if ok else b"not found\n"
-            status = b"200 OK" if ok else b"404 Not Found"
+            is_scrape = len(parts) >= 2 and parts[0] == b"GET" and parts[1].split(b"?")[0] == b"/metrics"  # noqa: PLR2004
+            body = self.render().encode() if is_scrape else b"not found\n"
+            status = b"200 OK" if is_scrape else b"404 Not Found"
             head = b"HTTP/1.1 %s\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: %d\r\n"
             writer.write(head % (status, len(body)) + b"Connection: close\r\n\r\n" + body)
             await writer.drain()

@@ -1,12 +1,6 @@
 # pyright: reportImportCycles=false
 # Type-only imports of the client and AllowedMentions, both of which import models.
-"""The REST client that model methods such as ``message.reply()`` call through.
-
-Models are plain structs decoded straight from JSON, so they carry no reference to a client.
-Instead :class:`~luna.Bot` binds its client to the current context when it is created and
-again in its dispatch loop, so every listener and command sees the bot that received the
-event. Scripts that only use :class:`~luna.rest.HTTPClient` call :func:`bind` themselves.
-"""
+"""The REST client that model methods such as ``message.reply()`` call through."""
 
 from __future__ import annotations
 
@@ -29,11 +23,15 @@ class Binding:
     ``None`` pings users only, matching :class:`~luna.Bot`."""
 
 
+# Per context rather than global, so every listener and command sees the bot that received its event.
 _current: ContextVar[Binding] = ContextVar("luna_binding")
 
 
 def bind(rest: HTTPClient, allowed_mentions: AllowedMentions | None = None) -> Token[Binding]:
-    """Makes model methods in this context, and in tasks created from it, use ``rest``."""
+    """Makes model methods in this context, and in tasks created from it, use ``rest``.
+
+    :class:`~luna.Bot` does this itself; only scripts that use ``HTTPClient`` alone need it.
+    """
     return _current.set(Binding(rest, allowed_mentions))
 
 

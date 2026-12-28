@@ -58,12 +58,10 @@ jobs:
           key: python
       - name: Install (builds luna._native)
         run: uv sync --locked
-      # bench/ and examples/ still carry ruff findings that the tooling work will clear; until then
-      # CI lints only the shipped package and its tests so the gate is green and meaningful.
       - name: Ruff lint
-        run: uv run --no-sync ruff check python tests
+        run: uv run --no-sync ruff check .
       - name: Ruff format
-        run: uv run --no-sync ruff format --check python tests
+        run: uv run --no-sync ruff format --check python tests bench examples scripts docs/conf.py
       - name: Basedpyright
         run: uv run --no-sync basedpyright
       - name: Pytest

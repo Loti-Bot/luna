@@ -1,9 +1,4 @@
-"""Typed records of what a bot sent to the fake Discord.
-
-Each REST request the harness recognises becomes one record. Message bodies are decoded back into
-the same :class:`~luna.models.MessagePayload` the bot built, so tests assert on fields rather
-than JSON.
-"""
+"""Typed records of what a bot sent to the fake Discord."""
 
 from __future__ import annotations
 
@@ -88,7 +83,7 @@ def _custom_ids(components: Sequence[Component]) -> Iterator[str]:
             case Section(accessory=OverflowMenu() as menu):
                 yield from _menu_ids(menu)
             case Container(components=children):
-                yield from _custom_ids([c for c in children if isinstance(c, ActionRow | Section)])
+                yield from _custom_ids([child for child in children if isinstance(child, ActionRow | Section)])
             case _:
                 pass
 
@@ -137,8 +132,8 @@ class SentMessage(_Carries):
     @property
     def reply_to(self) -> int | None:
         """The message this one replies to, if any."""
-        ref = self.body.message_reference
-        return ref.message_id if ref is not UNSET and isinstance(ref.message_id, int) else None
+        reference = self.body.message_reference
+        return reference.message_id if reference is not UNSET and isinstance(reference.message_id, int) else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -244,9 +239,11 @@ def split_body(headers: dict[str, str], body: bytes) -> tuple[bytes, tuple[str, 
     kind = headers.get("content-type", "")
     if not kind.startswith("multipart/"):
         return body, ()
+
     parsed = email.parser.BytesParser(policy=email.policy.HTTP).parsebytes(
         f"Content-Type: {kind}\r\n\r\n".encode() + body
     )
+
     payload = b""
     files: list[str] = []
     for part in parsed.iter_parts():
@@ -257,6 +254,7 @@ def split_body(headers: dict[str, str], body: bytes) -> tuple[bytes, tuple[str, 
             files.append(filename)
         elif name == "payload_json" and isinstance(raw, bytes):
             payload = raw
+
     return payload, tuple(files)
 
 
@@ -269,6 +267,7 @@ def decode_reply(interaction_id: int, token: str, body: bytes, files: tuple[str,
     data = bytes(callback.data)
     if data == b"null":
         return InteractionReply(interaction_id, token, callback.type, files=files)
+
     if callback.type == AUTOCOMPLETE_RESULT:
         return InteractionReply(interaction_id, token, callback.type, choices=tuple(_choices.decode(data).choices))
     if callback.type == MODAL:

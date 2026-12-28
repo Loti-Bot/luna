@@ -1,12 +1,6 @@
 # pyright: reportImportCycles=false
-# Model methods call luna.rest.HTTPClient (see _state.py), whose endpoints import these models;
-# the client is referenced for typing only, so nothing cycles at runtime.
-"""Typed Discord payloads, decoded with msgspec.
-
-Each module covers one Discord resource and holds both what Discord sends (``Model``
-subclasses) and the request bodies Luna sends (``Payload`` subclasses, named ``...Payload``).
-Everything is re-exported here, so ``from luna.models import Channel`` keeps working.
-"""
+# The REST endpoints import these models, which reference the client for typing only, so nothing cycles at runtime.
+"""Typed Discord payloads: ``Model`` subclasses are received, ``...Payload`` classes are sent."""
 
 from __future__ import annotations
 

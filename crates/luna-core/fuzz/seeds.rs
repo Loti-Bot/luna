@@ -1,5 +1,4 @@
-//! Regenerates `seeds/<target>/` from the real encoders, so fuzzing starts from valid inputs
-//! that reach deep into each parser. Run with `cargo run --release --bin seeds`.
+//! Regenerates `seeds/<target>/` from the real encoders: `cargo run --release --bin seeds`.
 
 use std::path::Path;
 use std::pin::Pin;
@@ -29,7 +28,7 @@ fn gateway_messages() -> Vec<Vec<u8>> {
         json!({"op": 0, "t": "GUILD_CREATE", "s": 2, "d": guild()}),
     ]
     .iter()
-    .map(|v| serde_json::to_vec(v).unwrap())
+    .map(|message| serde_json::to_vec(message).unwrap())
     .collect()
 }
 
@@ -48,31 +47,36 @@ fn guild() -> serde_json::Value {
 }
 
 fn zlib(messages: &[Vec<u8>]) -> Vec<u8> {
-    let mut c = Compress::new(flate2::Compression::default(), true);
-    let mut out = Vec::new();
-    for m in messages {
-        out.reserve(m.len() + 64);
-        c.compress_vec(m, &mut out, FlushCompress::Sync).unwrap();
+    let mut compressor = Compress::new(flate2::Compression::default(), true);
+    let mut compressed = Vec::new();
+
+    for message in messages {
+        compressed.reserve(message.len() + 64);
+        compressor.compress_vec(message, &mut compressed, FlushCompress::Sync).unwrap();
     }
-    out
+
+    compressed
 }
 
 fn zstd_stream(messages: &[Vec<u8>]) -> Vec<Vec<u8>> {
-    let mut e = Encoder::new(3).unwrap();
-    e.set_parameter(zstd::zstd_safe::CParameter::WindowLog(16)).unwrap();
+    let mut encoder = Encoder::new(3).unwrap();
+    encoder.set_parameter(zstd::zstd_safe::CParameter::WindowLog(16)).unwrap();
+
     messages
         .iter()
-        .map(|m| {
-            let mut out = vec![0u8; zstd::zstd_safe::compress_bound(m.len()) + 64];
-            let mut input = InBuffer::around(m);
-            let mut output = OutBuffer::around(&mut out[..]);
-            while input.pos() < m.len() {
-                e.run(&mut input, &mut output).unwrap();
+        .map(|message| {
+            let mut compressed = vec![0u8; zstd::zstd_safe::compress_bound(message.len()) + 64];
+            let mut input = InBuffer::around(message);
+            let mut output = OutBuffer::around(&mut compressed[..]);
+
+            while input.pos() < message.len() {
+                encoder.run(&mut input, &mut output).unwrap();
             }
-            while e.flush(&mut output).unwrap() > 0 {}
-            let n = output.pos();
-            out.truncate(n);
-            out
+            while encoder.flush(&mut output).unwrap() > 0 {}
+
+            let compressed_len = output.pos();
+            compressed.truncate(compressed_len);
+            compressed
         })
         .collect()
 }
@@ -87,8 +91,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for Tap<S> {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
         let before = buf.filled().len();
         let poll = Pin::new(&mut self.inner).poll_read(cx, buf);
-        let new = buf.filled()[before..].to_vec();
-        self.seen.extend(new);
+        self.seen.extend_from_slice(&buf.filled()[before..]);
         poll
     }
 }
@@ -97,34 +100,41 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Tap<S> {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
         Pin::new(&mut self.inner).poll_write(cx, buf)
     }
+
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         Pin::new(&mut self.inner).poll_flush(cx)
     }
+
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
 async fn handshake_transcripts() -> (Vec<u8>, Vec<u8>) {
-    let (a, b) = tokio::io::duplex(4096);
-    let (mut dialer, mut listener) = (Tap { inner: a, seen: Vec::new() }, Tap { inner: b, seen: Vec::new() });
+    let (dialer_end, listener_end) = tokio::io::duplex(4096);
+    let mut dialer = Tap { inner: dialer_end, seen: Vec::new() };
+    let mut listener = Tap { inner: listener_end, seen: Vec::new() };
     let secret = b"fuzzing-cluster-secret";
-    let (d, l) = tokio::join!(dial(&mut dialer, secret, 1, 2), accept(&mut listener, secret, 2));
-    d.unwrap();
-    l.unwrap();
+
+    let (dialed, accepted) = tokio::join!(dial(&mut dialer, secret, 1, 2), accept(&mut listener, secret, 2));
+    dialed.unwrap();
+    accepted.unwrap();
+
     // What the listener read is the dialer's side of the wire, and the other way round.
     (listener.seen, dialer.seen)
 }
 
 fn snapshot_data() -> SnapshotData {
     let cache = Cache::new(CachePolicy::default());
-    let raw = |v: serde_json::Value| RawValue::from_string(v.to_string()).unwrap();
+    let raw = |body: serde_json::Value| RawValue::from_string(body.to_string()).unwrap();
+
     cache.apply("GUILD_CREATE", &raw(guild()));
     cache.apply(
         "MESSAGE_CREATE",
         &raw(json!({"id": "9", "channel_id": "81384788765712384", "guild_id": "81384788765712384",
         "author": {"id": "53905483156684800", "username": "a"}, "content": "hi", "embeds": [], "attachments": []})),
     );
+
     let session = SessionState {
         shard_id: 0,
         shard_count: 1,
@@ -132,6 +142,7 @@ fn snapshot_data() -> SnapshotData {
         resume_url: "wss://gateway".into(),
         sequence: 42,
     };
+
     SnapshotData::new(1, vec![session], cache.dump())
 }
 
@@ -139,20 +150,22 @@ fn main() {
     let messages = gateway_messages();
 
     // [limit selector 12 => 1 MiB, chunk 255 => 256-byte frames, stream]
-    let mut z = vec![12, 255];
-    z.extend(zlib(&messages));
-    write("inflate_zlib", "gateway", &z);
-    let mut z = vec![12, 7];
-    z.extend(zlib(&messages[..2]));
-    write("inflate_zlib", "hello_small_frames", &z);
+    let mut seed = vec![12, 255];
+    seed.extend(zlib(&messages));
+    write("inflate_zlib", "gateway", &seed);
+
+    let mut seed = vec![12, 7];
+    seed.extend(zlib(&messages[..2]));
+    write("inflate_zlib", "hello_small_frames", &seed);
 
     // The zstd decoder streams, so any chunking of a valid stream stays valid.
-    let mut z = vec![12, 255];
-    z.extend(zstd_stream(&messages).concat());
-    write("inflate_zstd", "gateway", &z);
-    let mut z = vec![12, 15];
-    z.extend(zstd_stream(&messages[..2]).concat());
-    write("inflate_zstd", "hello_small_frames", &z);
+    let mut seed = vec![12, 255];
+    seed.extend(zstd_stream(&messages).concat());
+    write("inflate_zstd", "gateway", &seed);
+
+    let mut seed = vec![12, 15];
+    seed.extend(zstd_stream(&messages[..2]).concat());
+    write("inflate_zstd", "hello_small_frames", &seed);
 
     for code in [1000u16, 1001, 4000, 4004, 4009, 4014] {
         write("close_code", &code.to_string(), &code.to_be_bytes());
@@ -186,12 +199,13 @@ fn main() {
     frames.extend_from_slice(&encode(Kind::Reply, 1, "", b"42", 1 << 16).unwrap());
     frames.extend_from_slice(&encode(Kind::Ping, 0, "", b"", 1 << 16).unwrap());
     write("mesh_frame", "request_reply_ping", &frames);
+
     let mut failure = vec![12];
     failure.extend_from_slice(&encode(Kind::Failure, 7, "", b"handler raised", 1 << 16).unwrap());
     write("mesh_frame", "failure", &failure);
 
-    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
-    let (from_dialer, from_listener) = rt.block_on(handshake_transcripts());
+    let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let (from_dialer, from_listener) = runtime.block_on(handshake_transcripts());
     write("mesh_handshake", "from_dialer", &[&[0], &from_dialer[..]].concat());
     write("mesh_handshake", "from_listener", &[&[1], &from_listener[..]].concat());
 

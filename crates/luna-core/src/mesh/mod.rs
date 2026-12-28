@@ -1,13 +1,4 @@
-//! Direct, authenticated links between cluster workers, on one host or many.
-//!
-//! Each worker binds one listener and dials a peer the first time it sends to it, so any two
-//! workers talk over a single hop with no broker in between. Requests are pipelined over the
-//! link with correlation ids, frames queued while the socket is busy are written with one
-//! flush, and a full inbound queue stops reading the socket, which pushes back on the sender
-//! instead of growing memory.
-//!
-//! Replies travel back on the link the request arrived on, so a request still gets its answer
-//! while the peer table changes underneath it (rolling restarts move a cluster to a new port).
+//! Direct, authenticated links between cluster workers. A peer is dialed the first time something is sent to it.
 
 mod frame;
 mod handshake;
@@ -41,7 +32,6 @@ use tls::Tls;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// A peer that just refused a connection is not dialed again for this long; callers fail fast.
 const REDIAL_BACKOFF: Duration = Duration::from_millis(500);
-const MAX_PENDING_HANDSHAKES: usize = 64;
 const MAX_FAILURE_TEXT: usize = 4096;
 const MIN_SECRET: usize = 16;
 
@@ -87,11 +77,9 @@ pub struct MeshConfig {
     pub link_buffer: usize,
     /// Received messages queued for the application before links stop reading.
     pub inbound_buffer: usize,
-    /// How often an idle link sends a ping so the peer knows it is still there.
     pub ping_every: Duration,
-    /// A link that receives nothing for this long is treated as dead: its peer vanished
-    /// without closing (host lost, network partition) and its pending requests fail.
-    /// Must be longer than `ping_every`.
+    /// A link that receives nothing for this long is treated as dead and its pending requests
+    /// fail. Must be longer than `ping_every`.
     pub idle_limit: Duration,
 }
 
@@ -119,13 +107,13 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> Io for T {}
 struct Link {
     id: u64,
     peer: u32,
-    tx: mpsc::Sender<Bytes>,
+    outbound: mpsc::Sender<Bytes>,
     closed: watch::Sender<bool>,
 }
 
 impl Link {
     fn is_open(&self) -> bool {
-        !*self.closed.borrow() && !self.tx.is_closed()
+        !*self.closed.borrow() && !self.outbound.is_closed()
     }
 
     fn close(&self) {
@@ -133,7 +121,7 @@ impl Link {
     }
 
     async fn send(&self, frame: Bytes) -> Result<(), MeshError> {
-        self.tx.send(frame).await.map_err(|_| MeshError::LinkClosed(self.peer))
+        self.outbound.send(frame).await.map_err(|_| MeshError::LinkClosed(self.peer))
     }
 }
 
@@ -149,12 +137,12 @@ struct PeerSlot {
 }
 
 struct Pending {
-    link: u64,
-    tx: oneshot::Sender<Result<Bytes, MeshError>>,
+    link_id: u64,
+    reply: oneshot::Sender<Result<Bytes, MeshError>>,
 }
 
 struct Shared {
-    me: u32,
+    cluster_id: u32,
     secret: Vec<u8>,
     max_frame: usize,
     link_buffer: usize,
@@ -164,8 +152,8 @@ struct Shared {
     peers: Mutex<HashMap<u32, PeerSlot>>,
     pending: Mutex<HashMap<u64, Pending>>,
     links: Mutex<HashMap<u64, Arc<Link>>>,
-    next_id: AtomicU64,
-    next_link: AtomicU64,
+    next_request_id: AtomicU64,
+    next_link_id: AtomicU64,
     inbound: mpsc::Sender<Inbound>,
     shutdown: watch::Sender<bool>,
     handshakes: Semaphore,
@@ -180,8 +168,9 @@ pub struct Inbound {
 }
 
 impl std::fmt::Debug for Inbound {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Inbound")
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Inbound")
             .field("source", &self.source)
             .field("topic", &self.topic)
             .field("len", &self.body.len())
@@ -202,6 +191,7 @@ impl Inbound {
 }
 
 enum ReplyTo {
+    /// The link the request arrived on, so an answer still gets back after the peer table changes.
     Link(Arc<Link>),
     Local(oneshot::Sender<Result<Bytes, MeshError>>),
 }
@@ -214,46 +204,52 @@ pub struct Replier {
 }
 
 impl std::fmt::Debug for Replier {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Replier").field("id", &self.id).field("source", &self.source).finish_non_exhaustive()
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("Replier").field("id", &self.id).field("source", &self.source).finish_non_exhaustive()
     }
 }
 
 fn truncate(mut text: String) -> String {
-    if text.len() > MAX_FAILURE_TEXT {
-        let mut end = MAX_FAILURE_TEXT;
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        text.truncate(end);
+    if text.len() <= MAX_FAILURE_TEXT {
+        return text;
     }
+
+    let mut end = MAX_FAILURE_TEXT;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+
     text
 }
 
 impl Replier {
-    /// Answers the request. `Err` reaches the requester as [`MeshError::Remote`]. A reply too
-    /// large for one frame is turned into a failure so the requester is not left waiting.
+    /// `Err` reaches the requester as [`MeshError::Remote`]. A reply too large for one frame is
+    /// turned into a failure so the requester is not left waiting.
     pub async fn send(self, result: Result<Bytes, String>) {
         match self.to {
-            ReplyTo::Local(tx) => {
-                let _ = tx.send(
+            ReplyTo::Local(reply) => {
+                let _ = reply.send(
                     result.map_err(|message| MeshError::Remote { cluster: self.source, message: truncate(message) }),
                 );
             }
             ReplyTo::Link(link) => {
-                let frame = match result {
-                    Ok(body) => frame::encode(Kind::Reply, self.id, "", &body, self.max_frame).or_else(|e| {
-                        frame::encode(Kind::Failure, self.id, "", e.to_string().as_bytes(), self.max_frame)
-                    }),
-                    Err(message) => {
-                        frame::encode(Kind::Failure, self.id, "", truncate(message).as_bytes(), self.max_frame)
-                    }
-                };
-                if let Ok(frame) = frame {
+                if let Ok(frame) = encode_reply(self.id, result, self.max_frame) {
                     let _ = link.send(frame).await;
                 }
             }
         }
+    }
+}
+
+fn encode_reply(id: u64, result: Result<Bytes, String>, max_frame: usize) -> Result<Bytes, MeshError> {
+    let encode_failure = |message: &str| frame::encode(Kind::Failure, id, "", message.as_bytes(), max_frame);
+
+    match result {
+        Ok(body) => {
+            frame::encode(Kind::Reply, id, "", &body, max_frame).or_else(|error| encode_failure(&error.to_string()))
+        }
+        Err(message) => encode_failure(&truncate(message)),
     }
 }
 
@@ -272,118 +268,103 @@ impl Drop for PendingGuard<'_> {
 pub struct Mesh {
     shared: Arc<Shared>,
     inbound: AsyncMutex<mpsc::Receiver<Inbound>>,
-    local: SocketAddr,
+    local_addr: SocketAddr,
 }
 
 impl std::fmt::Debug for Mesh {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Mesh").field("cluster_id", &self.shared.me).field("local", &self.local).finish_non_exhaustive()
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Mesh")
+            .field("cluster_id", &self.shared.cluster_id)
+            .field("local", &self.local_addr)
+            .finish_non_exhaustive()
     }
 }
 
 impl Mesh {
     /// Binds the listener and starts accepting peers. Must run inside a Tokio runtime.
-    pub async fn bind(cfg: MeshConfig) -> Result<Self, MeshError> {
-        if cfg.secret.len() < MIN_SECRET {
-            return Err(MeshError::Config(format!("the mesh secret must be at least {MIN_SECRET} bytes")));
-        }
-        if !(1024..=u32::MAX as usize).contains(&cfg.max_frame) {
-            return Err(MeshError::Config("max_frame must be between 1 KiB and 4 GiB".into()));
-        }
-        if cfg.ping_every.is_zero() || cfg.idle_limit <= cfg.ping_every {
-            return Err(MeshError::Config("idle_limit must be longer than a non-zero ping_every".into()));
-        }
-        if cfg.ports.0 > cfg.ports.1 {
-            return Err(MeshError::Config("the port range is empty".into()));
-        }
-        let tls = cfg.tls.as_ref().map(Tls::load).transpose()?;
-        let mut listener = None;
-        let mut last_err = None;
-        for port in cfg.ports.0..=cfg.ports.1 {
-            match TcpListener::bind((cfg.bind_host.as_str(), port)).await {
-                Ok(l) => {
-                    listener = Some(l);
-                    break;
-                }
-                Err(e) => last_err = Some(e),
-            }
-        }
-        let Some(listener) = listener else {
-            return Err(last_err.map_or_else(|| MeshError::Config("no port to bind".into()), MeshError::Io));
-        };
-        let local = listener.local_addr()?;
-        let (inbound_tx, inbound_rx) = mpsc::channel(cfg.inbound_buffer.max(1));
+    pub async fn bind(config: MeshConfig) -> Result<Self, MeshError> {
+        validate(&config)?;
+        let tls = config.tls.as_ref().map(Tls::load).transpose()?;
+        let listener = bind_first_free(&config.bind_host, config.ports).await?;
+        let local_addr = listener.local_addr()?;
+
+        let (inbound_tx, inbound_rx) = mpsc::channel(config.inbound_buffer.max(1));
         let shared = Arc::new(Shared {
-            me: cfg.cluster_id,
-            secret: cfg.secret,
-            max_frame: cfg.max_frame,
-            link_buffer: cfg.link_buffer.max(1),
-            ping_every: cfg.ping_every,
-            idle_limit: cfg.idle_limit,
+            cluster_id: config.cluster_id,
+            secret: config.secret,
+            max_frame: config.max_frame,
+            link_buffer: config.link_buffer.max(1),
+            ping_every: config.ping_every,
+            idle_limit: config.idle_limit,
             tls,
             peers: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
             links: Mutex::new(HashMap::new()),
-            next_id: AtomicU64::new(1),
-            next_link: AtomicU64::new(1),
+            next_request_id: AtomicU64::new(1),
+            next_link_id: AtomicU64::new(1),
             inbound: inbound_tx,
             shutdown: watch::Sender::new(false),
-            handshakes: Semaphore::new(MAX_PENDING_HANDSHAKES),
+            handshakes: Semaphore::new(64),
         });
         tokio::spawn(accept_loop(Arc::clone(&shared), listener));
-        Ok(Self { shared, inbound: AsyncMutex::new(inbound_rx), local })
+
+        Ok(Self { shared, inbound: AsyncMutex::new(inbound_rx), local_addr })
     }
 
     #[must_use]
     pub fn local_addr(&self) -> SocketAddr {
-        self.local
+        self.local_addr
     }
 
     #[must_use]
     pub fn cluster_id(&self) -> u32 {
-        self.shared.me
+        self.shared.cluster_id
     }
 
     /// Replaces the peer table (`cluster id -> "host:port"`). Links to a peer whose address
     /// is unchanged are kept; links to old addresses close when that process exits.
     pub fn set_peers(&self, peers: HashMap<u32, String>) {
         let mut table = self.shared.peers.lock();
-        let mut next = HashMap::with_capacity(peers.len());
+        let mut next_table = HashMap::with_capacity(peers.len());
+
         for (id, addr) in peers {
             let slot = match table.remove(&id) {
                 Some(slot) if slot.addr == addr => slot,
                 _ => PeerSlot { addr, dial: Arc::default() },
             };
-            next.insert(id, slot);
+            next_table.insert(id, slot);
         }
-        *table = next;
+
+        *table = next_table;
     }
 
     #[must_use]
     pub fn peers(&self) -> Vec<(u32, String)> {
-        let mut out: Vec<_> = self.shared.peers.lock().iter().map(|(id, s)| (*id, s.addr.clone())).collect();
-        out.sort_unstable();
-        out
+        let mut peers: Vec<_> = self.shared.peers.lock().iter().map(|(id, slot)| (*id, slot.addr.clone())).collect();
+        peers.sort_unstable();
+        peers
     }
 
-    /// Delivers `body` to `to` without waiting for it to be handled.
+    /// Does not wait for the message to be handled.
     pub async fn send(&self, to: u32, topic: &str, body: &[u8]) -> Result<(), MeshError> {
         self.ensure_open()?;
-        if to == self.shared.me {
+
+        if to == self.shared.cluster_id {
             let inbound =
                 Inbound { source: to, topic: topic.to_owned(), body: Bytes::copy_from_slice(body), replier: None };
             return self.shared.inbound.send(inbound).await.map_err(|_| MeshError::Closed);
         }
+
         let frame = frame::encode(Kind::Message, 0, topic, body, self.shared.max_frame)?;
         self.link_to(to).await?.send(frame).await
     }
 
-    /// Sends a request and waits up to `timeout` (connecting included) for its reply.
+    /// `timeout` covers connecting as well as the reply.
     pub async fn request(&self, to: u32, topic: &str, body: &[u8], timeout: Duration) -> Result<Bytes, MeshError> {
         tokio::time::timeout(timeout, self.request_inner(to, topic, body)).await.unwrap_or(Err(MeshError::Timeout))
     }
 
-    /// Sends the same request to every cluster in `to` at once and collects each outcome.
     pub async fn request_many(
         &self,
         to: &[u32],
@@ -391,17 +372,20 @@ impl Mesh {
         body: &[u8],
         timeout: Duration,
     ) -> Vec<(u32, Result<Bytes, MeshError>)> {
-        let calls = to.iter().map(|&id| async move { (id, self.request(id, topic, body, timeout).await) });
+        let calls = to
+            .iter()
+            .map(|&cluster_id| async move { (cluster_id, self.request(cluster_id, topic, body, timeout).await) });
         futures_util::future::join_all(calls).await
     }
 
     async fn request_inner(&self, to: u32, topic: &str, body: &[u8]) -> Result<Bytes, MeshError> {
         self.ensure_open()?;
         let shared = &*self.shared;
-        let id = shared.next_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        if to == shared.me {
-            let replier = Replier { to: ReplyTo::Local(tx), id, source: to, max_frame: shared.max_frame };
+        let id = shared.next_request_id.fetch_add(1, Ordering::Relaxed);
+        let (reply_tx, reply_rx) = oneshot::channel();
+
+        if to == shared.cluster_id {
+            let replier = Replier { to: ReplyTo::Local(reply_tx), id, source: to, max_frame: shared.max_frame };
             let inbound = Inbound {
                 source: to,
                 topic: topic.to_owned(),
@@ -409,50 +393,54 @@ impl Mesh {
                 replier: Some(replier),
             };
             shared.inbound.send(inbound).await.map_err(|_| MeshError::Closed)?;
-            return rx.await.unwrap_or(Err(MeshError::LinkClosed(to)));
+            return reply_rx.await.unwrap_or(Err(MeshError::LinkClosed(to)));
         }
+
         let frame = frame::encode(Kind::Request, id, topic, body, shared.max_frame)?;
         let link = self.link_to(to).await?;
-        shared.pending.lock().insert(id, Pending { link: link.id, tx });
+        shared.pending.lock().insert(id, Pending { link_id: link.id, reply: reply_tx });
         let _guard = PendingGuard { shared, id };
+
         // The reader marks a link closed before failing its pending requests, so a request
         // registered on a link that is still open here is always resolved one way or another.
         if !link.is_open() {
             return Err(MeshError::LinkClosed(to));
         }
+
         link.send(frame).await?;
-        rx.await.unwrap_or(Err(MeshError::LinkClosed(to)))
+        reply_rx.await.unwrap_or(Err(MeshError::LinkClosed(to)))
     }
 
     /// Waits for at least one inbound message and returns up to `max`. Empty once closed.
     pub async fn recv_batch(&self, max: usize) -> Vec<Inbound> {
-        let mut rx = self.inbound.lock().await;
+        let mut inbound = self.inbound.lock().await;
         let mut shutdown = self.shared.shutdown.subscribe();
         let first = tokio::select! {
-            m = rx.recv() => m,
-            _ = shutdown.wait_for(|c| *c) => None,
+            message = inbound.recv() => message,
+            _ = shutdown.wait_for(|is_shut_down| *is_shut_down) => None,
         };
         let Some(first) = first else { return Vec::new() };
-        let mut out = Vec::with_capacity(max.clamp(1, 64));
-        out.push(first);
-        while out.len() < max {
-            match rx.try_recv() {
-                Ok(m) => out.push(m),
-                Err(_) => break,
-            }
+
+        let mut batch = Vec::with_capacity(max.clamp(1, 64));
+        batch.push(first);
+        while batch.len() < max
+            && let Ok(message) = inbound.try_recv()
+        {
+            batch.push(message);
         }
-        out
+
+        batch
     }
 
     /// Stops accepting, closes every link and fails outstanding requests with [`MeshError::Closed`].
     pub fn close(&self) {
         let shared = &self.shared;
         shared.shutdown.send_replace(true);
-        for link in shared.links.lock().drain().map(|(_, l)| l) {
+        for link in shared.links.lock().drain().map(|(_, link)| link) {
             link.close();
         }
-        for (_, p) in shared.pending.lock().drain() {
-            let _ = p.tx.send(Err(MeshError::Closed));
+        for (_, request) in shared.pending.lock().drain() {
+            let _ = request.reply.send(Err(MeshError::Closed));
         }
     }
 
@@ -466,25 +454,27 @@ impl Mesh {
             let slot = peers.get(&to).ok_or(MeshError::UnknownPeer(to))?;
             (slot.addr.clone(), Arc::clone(&slot.dial))
         };
-        let mut d = dial.lock().await;
-        if let Some(link) = d.link.as_ref().filter(|l| l.is_open()) {
+
+        let mut dial = dial.lock().await;
+        if let Some(link) = dial.link.as_ref().filter(|link| link.is_open()) {
             return Ok(Arc::clone(link));
         }
-        if let Some((at, why)) = &d.failed
-            && at.elapsed() < REDIAL_BACKOFF
+        if let Some((failed_at, reason)) = &dial.failed
+            && failed_at.elapsed() < REDIAL_BACKOFF
         {
-            return Err(MeshError::Unreachable(to, why.clone()));
+            return Err(MeshError::Unreachable(to, reason.clone()));
         }
+
         match dial_peer(&self.shared, to, &addr).await {
             Ok(link) => {
-                d.link = Some(Arc::clone(&link));
-                d.failed = None;
+                dial.link = Some(Arc::clone(&link));
+                dial.failed = None;
                 Ok(link)
             }
-            Err(e) => {
-                let why = e.to_string();
-                d.failed = Some((Instant::now(), why.clone()));
-                Err(MeshError::Unreachable(to, why))
+            Err(error) => {
+                let reason = error.to_string();
+                dial.failed = Some((Instant::now(), reason.clone()));
+                Err(MeshError::Unreachable(to, reason))
             }
         }
     }
@@ -496,22 +486,54 @@ impl Drop for Mesh {
     }
 }
 
+fn validate(config: &MeshConfig) -> Result<(), MeshError> {
+    if config.secret.len() < MIN_SECRET {
+        return Err(MeshError::Config(format!("the mesh secret must be at least {MIN_SECRET} bytes")));
+    }
+    if !(1024..=u32::MAX as usize).contains(&config.max_frame) {
+        return Err(MeshError::Config("max_frame must be between 1 KiB and 4 GiB".into()));
+    }
+    if config.ping_every.is_zero() || config.idle_limit <= config.ping_every {
+        return Err(MeshError::Config("idle_limit must be longer than a non-zero ping_every".into()));
+    }
+    if config.ports.0 > config.ports.1 {
+        return Err(MeshError::Config("the port range is empty".into()));
+    }
+
+    Ok(())
+}
+
+async fn bind_first_free(host: &str, ports: (u16, u16)) -> Result<TcpListener, MeshError> {
+    let mut last_error = None;
+    for port in ports.0..=ports.1 {
+        match TcpListener::bind((host, port)).await {
+            Ok(listener) => return Ok(listener),
+            Err(error) => last_error = Some(error),
+        }
+    }
+
+    Err(last_error.map_or_else(|| MeshError::Config("no port to bind".into()), MeshError::Io))
+}
+
 async fn dial_peer(shared: &Arc<Shared>, peer: u32, addr: &str) -> Result<Arc<Link>, MeshError> {
     let connect = async {
-        let sock = TcpStream::connect(addr).await?;
-        sock.set_nodelay(true)?;
+        let socket = TcpStream::connect(addr).await?;
+        socket.set_nodelay(true)?;
+
         let mut io: Box<dyn Io> = match &shared.tls {
             Some(tls) => Box::new(
                 tls.connector
-                    .connect(tls::server_name(addr)?, sock)
+                    .connect(tls::server_name(addr)?, socket)
                     .await
-                    .map_err(|e| MeshError::Tls(e.to_string()))?,
+                    .map_err(|error| MeshError::Tls(error.to_string()))?,
             ),
-            None => Box::new(sock),
+            None => Box::new(socket),
         };
-        handshake::dial(&mut io, &shared.secret, shared.me, peer).await?;
+        handshake::dial(&mut io, &shared.secret, shared.cluster_id, peer).await?;
+
         Ok::<_, MeshError>(io)
     };
+
     let io = tokio::time::timeout(HANDSHAKE_TIMEOUT, connect).await.map_err(|_| MeshError::Timeout)??;
     spawn_link(shared, peer, io).ok_or(MeshError::Closed)
 }
@@ -520,42 +542,48 @@ async fn accept_loop(shared: Arc<Shared>, listener: TcpListener) {
     let mut shutdown = shared.shutdown.subscribe();
     loop {
         let accepted = tokio::select! {
-            r = listener.accept() => r,
-            _ = shutdown.wait_for(|c| *c) => return,
+            accepted = listener.accept() => accepted,
+            _ = shutdown.wait_for(|is_shut_down| *is_shut_down) => return,
         };
-        let sock = match accepted {
-            Ok((sock, _)) => sock,
-            Err(e) => {
-                tracing::warn!(error = %e, "mesh accept failed");
+        let socket = match accepted {
+            Ok((socket, _)) => socket,
+            Err(error) => {
+                tracing::warn!(%error, "mesh accept failed");
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             }
         };
+
         // Unauthenticated connections are cheap to open; cap how many can be mid-handshake.
         let Ok(permit) = shared.handshakes.try_acquire() else { continue };
         permit.forget();
-        let shared = Arc::clone(&shared);
-        tokio::spawn(async move {
-            let result = tokio::time::timeout(HANDSHAKE_TIMEOUT, accept_one(&shared, sock)).await;
-            shared.handshakes.add_permits(1);
-            match result {
-                Ok(Ok((peer, io))) => {
-                    let _ = spawn_link(&shared, peer, io);
-                }
-                Ok(Err(e)) => tracing::debug!(error = %e, "mesh peer rejected"),
-                Err(_) => tracing::debug!("mesh handshake timed out"),
-            }
-        });
+        tokio::spawn(accept_link(Arc::clone(&shared), socket));
     }
 }
 
-async fn accept_one(shared: &Shared, sock: TcpStream) -> Result<(u32, Box<dyn Io>), MeshError> {
-    sock.set_nodelay(true)?;
+/// Gives back the handshake permit that [`accept_loop`] forgot.
+async fn accept_link(shared: Arc<Shared>, socket: TcpStream) {
+    let result = tokio::time::timeout(HANDSHAKE_TIMEOUT, authenticate(&shared, socket)).await;
+    shared.handshakes.add_permits(1);
+
+    match result {
+        Ok(Ok((peer, io))) => {
+            let _ = spawn_link(&shared, peer, io);
+        }
+        Ok(Err(error)) => tracing::debug!(%error, "mesh peer rejected"),
+        Err(_) => tracing::debug!("mesh handshake timed out"),
+    }
+}
+
+async fn authenticate(shared: &Shared, socket: TcpStream) -> Result<(u32, Box<dyn Io>), MeshError> {
+    socket.set_nodelay(true)?;
+
     let mut io: Box<dyn Io> = match &shared.tls {
-        Some(tls) => Box::new(tls.acceptor.accept(sock).await.map_err(|e| MeshError::Tls(e.to_string()))?),
-        None => Box::new(sock),
+        Some(tls) => Box::new(tls.acceptor.accept(socket).await.map_err(|error| MeshError::Tls(error.to_string()))?),
+        None => Box::new(socket),
     };
-    let peer = handshake::accept(&mut io, &shared.secret, shared.me).await?;
+    let peer = handshake::accept(&mut io, &shared.secret, shared.cluster_id).await?;
+
     Ok((peer, io))
 }
 
@@ -563,17 +591,20 @@ fn spawn_link(shared: &Arc<Shared>, peer: u32, io: Box<dyn Io>) -> Option<Arc<Li
     if *shared.shutdown.borrow() {
         return None;
     }
-    let (rd, wr) = tokio::io::split(io);
-    let (tx, rx) = mpsc::channel(shared.link_buffer);
+
+    let (read_half, write_half) = tokio::io::split(io);
+    let (outbound_tx, outbound_rx) = mpsc::channel(shared.link_buffer);
     let link = Arc::new(Link {
-        id: shared.next_link.fetch_add(1, Ordering::Relaxed),
+        id: shared.next_link_id.fetch_add(1, Ordering::Relaxed),
         peer,
-        tx,
+        outbound: outbound_tx,
         closed: watch::Sender::new(false),
     });
     shared.links.lock().insert(link.id, Arc::clone(&link));
-    tokio::spawn(write_loop(Arc::clone(&link), shared.shutdown.subscribe(), shared.ping_every, rx, wr));
-    tokio::spawn(read_loop(Arc::clone(shared), Arc::clone(&link), rd));
+
+    let shutdown = shared.shutdown.subscribe();
+    tokio::spawn(write_loop(Arc::clone(&link), shutdown, shared.ping_every, outbound_rx, write_half));
+    tokio::spawn(read_loop(Arc::clone(shared), Arc::clone(&link), read_half));
     Some(link)
 }
 
@@ -581,57 +612,62 @@ async fn write_loop<W: AsyncWrite + Unpin>(
     link: Arc<Link>,
     mut shutdown: watch::Receiver<bool>,
     ping_every: Duration,
-    mut rx: mpsc::Receiver<Bytes>,
-    wr: W,
+    mut outbound: mpsc::Receiver<Bytes>,
+    write_half: W,
 ) {
     let ping = frame::encode(Kind::Ping, 0, "", &[], usize::MAX).unwrap_or_default();
     let mut closed = link.closed.subscribe();
-    let mut w = BufWriter::with_capacity(64 * 1024, wr);
+    let mut writer = BufWriter::with_capacity(64 * 1024, write_half);
+
     loop {
         let first = tokio::select! {
             biased;
-            _ = closed.wait_for(|c| *c) => break,
-            _ = shutdown.wait_for(|c| *c) => break,
-            f = tokio::time::timeout(ping_every, rx.recv()) => match f {
-                Ok(Some(f)) => f,
+            _ = closed.wait_for(|is_closed| *is_closed) => break,
+            _ = shutdown.wait_for(|is_shut_down| *is_shut_down) => break,
+            next = tokio::time::timeout(ping_every, outbound.recv()) => match next {
+                Ok(Some(frame)) => frame,
                 Ok(None) => break,
                 Err(_) => ping.clone(),
             },
         };
-        if w.write_all(&first).await.is_err() {
-            break;
-        }
-        // Everything queued meanwhile goes out with the same flush.
-        let mut ok = true;
-        while let Ok(f) = rx.try_recv() {
-            if w.write_all(&f).await.is_err() {
-                ok = false;
-                break;
-            }
-        }
-        if !ok || w.flush().await.is_err() {
+        if write_queued(&mut writer, &first, &mut outbound).await.is_err() {
             break;
         }
     }
-    let _ = w.shutdown().await;
+
+    let _ = writer.shutdown().await;
     link.close();
 }
 
-async fn read_loop<R: AsyncRead + Unpin>(shared: Arc<Shared>, link: Arc<Link>, rd: R) {
-    let mut r = BufReader::with_capacity(64 * 1024, rd);
+/// Writes `first` and everything queued meanwhile with one flush.
+async fn write_queued<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    first: &Bytes,
+    outbound: &mut mpsc::Receiver<Bytes>,
+) -> std::io::Result<()> {
+    writer.write_all(first).await?;
+    while let Ok(frame) = outbound.try_recv() {
+        writer.write_all(&frame).await?;
+    }
+    writer.flush().await
+}
+
+async fn read_loop<R: AsyncRead + Unpin>(shared: Arc<Shared>, link: Arc<Link>, read_half: R) {
+    let mut reader = BufReader::with_capacity(64 * 1024, read_half);
     let mut shutdown = shared.shutdown.subscribe();
     let mut closed = link.closed.subscribe();
+
     loop {
         let read = tokio::select! {
-            _ = closed.wait_for(|c| *c) => break,
-            _ = shutdown.wait_for(|c| *c) => break,
-            f = tokio::time::timeout(shared.idle_limit, frame::read(&mut r, shared.max_frame)) => f,
+            _ = closed.wait_for(|is_closed| *is_closed) => break,
+            _ = shutdown.wait_for(|is_shut_down| *is_shut_down) => break,
+            read = tokio::time::timeout(shared.idle_limit, frame::read(&mut reader, shared.max_frame)) => read,
         };
         let frame = match read {
-            Ok(Ok(Some(f))) => f,
+            Ok(Ok(Some(frame))) => frame,
             Ok(Ok(None)) => break,
-            Ok(Err(e)) => {
-                tracing::warn!(peer = link.peer, error = %e, "mesh link dropped");
+            Ok(Err(error)) => {
+                tracing::warn!(peer = link.peer, %error, "mesh link dropped");
                 break;
             }
             Err(_) => {
@@ -639,53 +675,69 @@ async fn read_loop<R: AsyncRead + Unpin>(shared: Arc<Shared>, link: Arc<Link>, r
                 break;
             }
         };
-        if !on_frame(&shared, &link, frame).await {
+        if !handle_frame(&shared, &link, frame).await {
             break;
         }
     }
+
+    // Closed before its requests fail; `Mesh::request_inner` relies on this order.
     link.close();
     shared.links.lock().remove(&link.id);
+    fail_pending(&shared, &link);
+}
+
+fn fail_pending(shared: &Shared, link: &Link) {
     let failed: Vec<_> = {
         let mut pending = shared.pending.lock();
-        let ids: Vec<u64> = pending.iter().filter(|(_, p)| p.link == link.id).map(|(id, _)| *id).collect();
-        ids.into_iter().filter_map(|id| pending.remove(&id)).collect()
+        let request_ids: Vec<u64> =
+            pending.iter().filter(|(_, request)| request.link_id == link.id).map(|(id, _)| *id).collect();
+        request_ids.into_iter().filter_map(|id| pending.remove(&id)).collect()
     };
-    for p in failed {
-        let _ = p.tx.send(Err(MeshError::LinkClosed(link.peer)));
+
+    for request in failed {
+        let _ = request.reply.send(Err(MeshError::LinkClosed(link.peer)));
     }
 }
 
-async fn on_frame(shared: &Shared, link: &Arc<Link>, f: frame::Frame) -> bool {
-    match f.kind {
+/// Returns `false` once the application stopped receiving. Waiting for room in the inbound
+/// queue stops reading the socket, which pushes back on the sender instead of growing memory.
+async fn handle_frame(shared: &Shared, link: &Arc<Link>, frame: frame::Frame) -> bool {
+    match frame.kind {
         Kind::Ping => true,
         Kind::Message | Kind::Request => {
-            let replier = (f.kind == Kind::Request).then(|| Replier {
+            let replier = (frame.kind == Kind::Request).then(|| Replier {
                 to: ReplyTo::Link(Arc::clone(link)),
-                id: f.id,
-                source: shared.me,
+                id: frame.id,
+                source: shared.cluster_id,
                 max_frame: shared.max_frame,
             });
-            shared.inbound.send(Inbound { source: link.peer, topic: f.topic, body: f.body, replier }).await.is_ok()
+            let inbound = Inbound { source: link.peer, topic: frame.topic, body: frame.body, replier };
+            shared.inbound.send(inbound).await.is_ok()
         }
-        Kind::Reply | Kind::Failure => {
-            let pending = {
-                let mut pending = shared.pending.lock();
-                // Only the link a request went out on may answer it.
-                if pending.get(&f.id).is_some_and(|p| p.link == link.id) { pending.remove(&f.id) } else { None }
-            };
-            if let Some(p) = pending {
-                let result = if f.kind == Kind::Reply {
-                    Ok(f.body)
-                } else {
-                    Err(MeshError::Remote {
-                        cluster: link.peer,
-                        message: String::from_utf8_lossy(&f.body).into_owned(),
-                    })
-                };
-                let _ = p.tx.send(result);
-            }
+        Kind::Reply => {
+            resolve_pending(shared, link, frame.id, Ok(frame.body));
             true
         }
+        Kind::Failure => {
+            let message = String::from_utf8_lossy(&frame.body).into_owned();
+            resolve_pending(shared, link, frame.id, Err(MeshError::Remote { cluster: link.peer, message }));
+            true
+        }
+    }
+}
+
+fn resolve_pending(shared: &Shared, link: &Link, request_id: u64, result: Result<Bytes, MeshError>) {
+    let request = {
+        let mut pending = shared.pending.lock();
+        // Only the link a request went out on may answer it.
+        if pending.get(&request_id).is_none_or(|request| request.link_id != link.id) {
+            return;
+        }
+        pending.remove(&request_id)
+    };
+
+    if let Some(request) = request {
+        let _ = request.reply.send(result);
     }
 }
 
@@ -700,9 +752,10 @@ mod tests {
     }
 
     fn connect(nodes: &[&Arc<Mesh>]) {
-        let table: HashMap<u32, String> = nodes.iter().map(|n| (n.cluster_id(), n.local_addr().to_string())).collect();
-        for n in nodes {
-            n.set_peers(table.clone());
+        let table: HashMap<u32, String> =
+            nodes.iter().map(|node| (node.cluster_id(), node.local_addr().to_string())).collect();
+        for node in nodes {
+            node.set_peers(table.clone());
         }
     }
 
@@ -716,18 +769,18 @@ mod tests {
                 if batch.is_empty() {
                     return messages;
                 }
-                for mut m in batch {
-                    let Some(r) = m.take_replier() else {
-                        messages.push((m.source, String::from_utf8_lossy(&m.body).into_owned()));
+                for mut inbound in batch {
+                    let Some(replier) = inbound.take_replier() else {
+                        messages.push((inbound.source, String::from_utf8_lossy(&inbound.body).into_owned()));
                         continue;
                     };
-                    let body = String::from_utf8_lossy(&m.body).into_owned();
-                    let out = if m.topic == "fail" {
+                    let body = String::from_utf8_lossy(&inbound.body).into_owned();
+                    let reply = if inbound.topic == "fail" {
                         Err("boom".to_owned())
                     } else {
-                        Ok(Bytes::from(format!("{}:{body}@{}", m.topic, node.cluster_id())))
+                        Ok(Bytes::from(format!("{}:{body}@{}", inbound.topic, node.cluster_id())))
                     };
-                    r.send(out).await;
+                    replier.send(reply).await;
                 }
             }
         })
@@ -737,16 +790,16 @@ mod tests {
     async fn request_reply_between_and_within_workers() {
         let (a, b) = (node(0, SECRET).await, node(1, SECRET).await);
         connect(&[&a, &b]);
-        let (_sa, _sb) = (serve(&a), serve(&b));
-        let t = Duration::from_secs(5);
-        assert_eq!(&a.request(1, "echo", b"hi", t).await.unwrap()[..], b"echo:hi@1");
-        assert_eq!(&b.request(0, "echo", b"yo", t).await.unwrap()[..], b"echo:yo@0");
-        assert_eq!(&a.request(0, "self", b"me", t).await.unwrap()[..], b"self:me@0");
-        match a.request(1, "fail", b"", t).await {
+        let (_server_a, _server_b) = (serve(&a), serve(&b));
+        let timeout = Duration::from_secs(5);
+        assert_eq!(&a.request(1, "echo", b"hi", timeout).await.unwrap()[..], b"echo:hi@1");
+        assert_eq!(&b.request(0, "echo", b"yo", timeout).await.unwrap()[..], b"echo:yo@0");
+        assert_eq!(&a.request(0, "self", b"me", timeout).await.unwrap()[..], b"self:me@0");
+        match a.request(1, "fail", b"", timeout).await {
             Err(MeshError::Remote { cluster: 1, message }) => assert_eq!(message, "boom"),
             other => panic!("{other:?}"),
         }
-        assert!(matches!(a.request(7, "x", b"", t).await, Err(MeshError::UnknownPeer(7))));
+        assert!(matches!(a.request(7, "x", b"", timeout).await, Err(MeshError::UnknownPeer(7))));
     }
 
     #[tokio::test]
@@ -754,18 +807,18 @@ mod tests {
         let nodes = [node(0, SECRET).await, node(1, SECRET).await, node(2, SECRET).await];
         connect(&nodes.iter().collect::<Vec<_>>());
         let _servers: Vec<_> = nodes.iter().map(serve).collect();
-        let t = Duration::from_secs(5);
-        let calls = (0..500).map(|i| {
-            let a = Arc::clone(&nodes[0]);
-            async move { a.request(1 + i % 2, "n", i.to_string().as_bytes(), t).await.unwrap() }
+        let timeout = Duration::from_secs(5);
+        let calls = (0..500).map(|index| {
+            let sender = Arc::clone(&nodes[0]);
+            async move { sender.request(1 + index % 2, "n", index.to_string().as_bytes(), timeout).await.unwrap() }
         });
         let replies = futures_util::future::join_all(calls).await;
-        for (i, r) in replies.iter().enumerate() {
-            assert_eq!(std::str::from_utf8(r).unwrap(), format!("n:{i}@{}", 1 + i % 2));
+        for (index, reply) in replies.iter().enumerate() {
+            assert_eq!(std::str::from_utf8(reply).unwrap(), format!("n:{index}@{}", 1 + index % 2));
         }
-        let all = nodes[1].request_many(&[0, 1, 2], "who", b"", t).await;
+        let all = nodes[1].request_many(&[0, 1, 2], "who", b"", timeout).await;
         let got: Vec<_> =
-            all.into_iter().map(|(id, r)| (id, String::from_utf8(r.unwrap().to_vec()).unwrap())).collect();
+            all.into_iter().map(|(id, reply)| (id, String::from_utf8(reply.unwrap().to_vec()).unwrap())).collect();
         assert_eq!(got, vec![(0, "who:@0".into()), (1, "who:@1".into()), (2, "who:@2".into())]);
     }
 
@@ -773,17 +826,17 @@ mod tests {
     async fn messages_keep_order() {
         let (a, b) = (node(0, SECRET).await, node(1, SECRET).await);
         connect(&[&a, &b]);
-        let sb = serve(&b);
-        for i in 0..200 {
-            a.send(1, "m", i.to_string().as_bytes()).await.unwrap();
+        let server_b = serve(&b);
+        for index in 0..200 {
+            a.send(1, "m", index.to_string().as_bytes()).await.unwrap();
         }
         // A request after the messages is answered only once they have all been read.
-        let _sa = serve(&a);
+        let _server_a = serve(&a);
         b.request(0, "sync", b"", Duration::from_secs(5)).await.unwrap();
         a.request(1, "sync", b"", Duration::from_secs(5)).await.unwrap();
         b.close();
-        let got = sb.await.unwrap();
-        assert_eq!(got, (0..200).map(|i| (0, i.to_string())).collect::<Vec<_>>());
+        let got = server_b.await.unwrap();
+        assert_eq!(got, (0..200).map(|index| (0, index.to_string())).collect::<Vec<_>>());
     }
 
     #[tokio::test]
@@ -791,8 +844,8 @@ mod tests {
         let a = node(0, SECRET).await;
         let intruder = node(1, b"a different secret!!").await;
         connect(&[&a, &intruder]);
-        let err = intruder.request(0, "x", b"", Duration::from_secs(5)).await.unwrap_err();
-        assert!(matches!(err, MeshError::Unreachable(0, _)), "{err:?}");
+        let error = intruder.request(0, "x", b"", Duration::from_secs(5)).await.unwrap_err();
+        assert!(matches!(error, MeshError::Unreachable(0, _)), "{error:?}");
         let quiet = tokio::time::timeout(Duration::from_millis(200), a.recv_batch(1)).await;
         assert!(quiet.is_err(), "an unauthenticated peer delivered a message");
     }
@@ -810,16 +863,16 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         b.close();
         drop(b);
-        let r = tokio::time::timeout(Duration::from_secs(5), pending).await.unwrap().unwrap();
-        assert!(matches!(r, Err(MeshError::LinkClosed(1))), "{r:?}");
+        let result = tokio::time::timeout(Duration::from_secs(5), pending).await.unwrap().unwrap();
+        assert!(matches!(result, Err(MeshError::LinkClosed(1))), "{result:?}");
         assert!(a.shared.pending.lock().is_empty());
     }
 
     #[tokio::test]
     async fn oversized_frames_are_refused_locally() {
-        let mut cfg = MeshConfig::new(0, SECRET.to_vec());
-        cfg.max_frame = 2048;
-        let a = Mesh::bind(cfg).await.unwrap();
+        let mut config = MeshConfig::new(0, SECRET.to_vec());
+        config.max_frame = 2048;
+        let a = Mesh::bind(config).await.unwrap();
         a.set_peers(HashMap::from([(1, "127.0.0.1:9".to_owned())]));
         assert!(matches!(a.send(1, "x", &[0; 4096]).await, Err(MeshError::TooLarge { .. })));
     }

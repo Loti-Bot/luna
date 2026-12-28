@@ -1,10 +1,7 @@
 //! Storage engine behind `luna.database`.
 //!
-//! Models are declared in Python and sent here as a [`Schema`]. Queries use Prisma's
-//! vocabulary (`find_many`, `where`, `order_by`, `upsert`, ...) and run unchanged on every
-//! backend: an in-memory store, a JSON file, SQLite, Postgres or Scylla. Where a backend cannot
-//! do something natively, it either emulates it with the same semantics or refuses with
-//! [`DbError::Unsupported`]; it never silently does something different.
+//! What a backend cannot do natively is emulated with the same semantics or refused with
+//! [`DbError::Unsupported`], never silently done differently.
 
 mod casefold;
 mod client;
@@ -53,6 +50,7 @@ impl Database {
         let (prefix, after_scheme) = url
             .split_once(':')
             .ok_or_else(|| DbError::Connect("the URL needs a scheme such as sqlite:// or postgres://".into()))?;
+
         let store: Arc<dyn Store> = match prefix.to_ascii_lowercase().as_str() {
             "memory" => Arc::new(memory::MemoryStore::new(Arc::clone(&schema))),
             "json" => {
@@ -70,6 +68,7 @@ impl Database {
             "scylla" | "cassandra" => Arc::new(scylla::ScyllaStore::connect(url, &schema).await?),
             other => return Err(DbError::Connect(format!("unsupported database scheme {other:?}"))),
         };
+
         Ok(Self { store, schema })
     }
 

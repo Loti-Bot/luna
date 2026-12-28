@@ -1,9 +1,4 @@
-"""Webhooks and the messages they send.
-
-Routes that take a webhook token are sent without the bot token: the token in the path is
-the credential. Templates start with ``/webhooks/{webhook_id}`` so the Rust core can stop
-calling a webhook after it returned 404.
-"""
+"""Webhooks and the messages they send. A webhook token in the path is the credential, so no bot token is sent."""
 
 from __future__ import annotations
 
@@ -27,6 +22,7 @@ _webhooks = decoder(list[Webhook])
 _message = decoder(Message)
 
 
+# Templates start with ``/webhooks/{webhook_id}`` so the Rust core can stop calling a webhook that returned 404.
 class WebhookEndpoints(Transport):
     __slots__: tuple[str, ...] = ()
 

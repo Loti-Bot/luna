@@ -1,26 +1,4 @@
-"""``luna-supervisor --clusters 4 -- python bot.py``
-
-Commands on stdin: ``restart`` (rolling restart onto the current code), ``reshard N``,
-``scale`` (run an autoscale check now), ``status`` (readable), ``health`` (one JSON line, see
-:class:`luna.cluster.Health`) and ``stop``. On POSIX, SIGHUP also triggers a rolling restart.
-
-``--autoscale`` follows Discord's recommended shard count; with ``--shards-per-cluster`` the
-cluster count follows too. See :mod:`luna.cluster.autoscale`.
-
-Several servers: ``--listen 0.0.0.0:7400`` accepts ``luna-node`` agents (see
-:mod:`luna.cluster.node`), authenticated with ``LUNA_CLUSTER_SECRET``. ``--local-capacity``
-caps the clusters run on this host; it defaults to 0 when listening, so this host only
-coordinates. ``status`` lists nodes and where each cluster runs.
-
-As a service (systemd, containers) stdin is closed, which would mean ``stop``: pass
-``--control /run/luna/control`` to read commands from that FIFO instead, e.g.
-``echo restart > /run/luna/control``.
-
-SIGTERM, Ctrl+C and, on Windows, Ctrl+Break stop it cleanly: every worker closes its shards,
-writes its snapshot and exits (see :meth:`Supervisor.stop`). Workers run in their own process
-group, so a terminal's Ctrl+C reaches only the supervisor. A second Ctrl+C exits at once; the
-workers then see their stdin close and shut down by themselves.
-"""
+"""``luna-supervisor``: runs a supervisor and takes operator commands on stdin or a FIFO."""
 
 from __future__ import annotations
 
@@ -88,8 +66,7 @@ class GatewayLookupError(RuntimeError):
 async def _discover(client: RestClient) -> GatewayBot:
     response = await client.request("GET", "/gateway/bot", [])
     if response.status != 200:  # noqa: PLR2004
-        msg = f"GET /gateway/bot failed with {response.status}"
-        raise GatewayLookupError(msg)
+        raise GatewayLookupError(f"GET /gateway/bot failed with {response.status}")
     return msgspec.json.decode(response.body, type=GatewayBot, strict=False)
 
 
@@ -105,6 +82,7 @@ def _policy(args: _Args) -> AutoScalePolicy:
 
 
 def _stdin_lines(loop: asyncio.AbstractEventLoop, queue: asyncio.Queue[str | None]) -> None:
+    """Queues each command, then ``None`` once stdin closes, which stops the supervisor."""
     for line in stdin_lines():
         _ = loop.call_soon_threadsafe(queue.put_nowait, line.decode(errors="replace").strip())
     _ = loop.call_soon_threadsafe(queue.put_nowait, None)
@@ -119,6 +97,7 @@ def _control_lines(path: Path, loop: asyncio.AbstractEventLoop, queue: asyncio.Q
         while chunk := os.read(fd, 65536):
             buffer += chunk
         os.close(fd)
+
         for line in bytes(buffer).splitlines():
             _ = loop.call_soon_threadsafe(queue.put_nowait, line.decode(errors="replace").strip())
 
@@ -126,36 +105,36 @@ def _control_lines(path: Path, loop: asyncio.AbstractEventLoop, queue: asyncio.Q
 def _open_control(path: Path) -> None:
     mkfifo = getattr(os, "mkfifo", None)
     if not callable(mkfifo):
-        msg = "--control needs a POSIX system"
-        raise SystemExit(msg)
+        raise SystemExit("--control needs a POSIX system")
     if not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True)
         # Only the supervisor's user may send it commands.
         _ = mkfifo(path, 0o600)
+
     # Whatever is there is about to be read as operator commands. It has to be a pipe this user
     # owns and nobody else can write: a file or a pipe somebody else left would be theirs to fill.
     found = os.lstat(path)
     if not stat.S_ISFIFO(found.st_mode) or found.st_uid != os.geteuid() or found.st_mode & 0o077:
-        msg = f"{path} must be a FIFO owned by this user with mode 0600; remove it and start again"
-        raise SystemExit(msg)
+        raise SystemExit(f"{path} must be a FIFO owned by this user with mode 0600; remove it and start again")
 
 
-async def _supervisor(args: _Args, command: list[str], client: RestClient | None) -> Supervisor:
+async def _supervisor(args: _Args, client: RestClient | None) -> Supervisor:
     shards = args.shards
     max_concurrency = args.max_concurrency
     if shards is None or max_concurrency is None:
         if client is None:
-            msg = "set DISCORD_TOKEN, or pass both --shards and --max-concurrency"
-            raise SystemExit(msg)
+            raise SystemExit("set DISCORD_TOKEN, or pass both --shards and --max-concurrency")
         try:
             gateway = await _discover(client)
-        except GatewayLookupError as e:
-            raise SystemExit(str(e)) from e
+        except GatewayLookupError as error:
+            raise SystemExit(str(error)) from error
         shards = shards or gateway.shards
         max_concurrency = max_concurrency or gateway.session_start_limit.max_concurrency
+
     clusters = args.clusters
     if clusters is None:
         clusters = -(-shards // args.shards_per_cluster) if args.shards_per_cluster else 1
+
     listening = args.listen is not None
     secret = cluster_secret() if listening or os.environ.get("LUNA_CLUSTER_SECRET") else None
     low, _, high = args.mesh_ports.partition("-")
@@ -171,8 +150,9 @@ async def _supervisor(args: _Args, command: list[str], client: RestClient | None
         tls_key=Path(args.tls_key) if mesh_tls and args.tls_key else None,
         tls_ca=Path(args.tls_ca) if mesh_tls and args.tls_ca else None,
     )
+
     return Supervisor(
-        command,
+        args.command,
         clusters=clusters,
         shard_count=shards,
         max_concurrency=max_concurrency,
@@ -194,13 +174,13 @@ def _server_tls(args: _Args) -> ssl.SSLContext | None:
 async def _scale(scaler: AutoScaler) -> str:
     try:
         decision = await scaler.check(force=True)
-    except GatewayLookupError as e:
-        return f"autoscale check failed: {e}"
+    except GatewayLookupError as error:
+        return f"autoscale check failed: {error}"
     return decision.reason if decision else "no scaling needed"
 
 
 async def _handle(line: str, supervisor: Supervisor, scaler: AutoScaler | None) -> bool:
-    """Runs one stdin command; ``False`` means stop."""
+    """Runs one operator command; ``False`` means stop."""
     match line.split():
         case ["restart"]:
             _ = await supervisor.rolling_restart()
@@ -230,22 +210,24 @@ def _on_stop_signals(loop: asyncio.AbstractEventLoop, stop: Callable[[], None]) 
 
     def on_signal(signum: int) -> None:
         stop()
-        if signum == signal.SIGINT:
-            if sys.platform == "win32":
-                _ = signal.signal(signal.SIGINT, signal.default_int_handler)
-            else:
-                _ = loop.remove_signal_handler(signal.SIGINT)
+        if signum != signal.SIGINT:
+            return
 
-    for sig in wanted:
+        if sys.platform == "win32":
+            _ = signal.signal(signal.SIGINT, signal.default_int_handler)
+        else:
+            _ = loop.remove_signal_handler(signal.SIGINT)
+
+    for stop_signal in wanted:
         if sys.platform == "win32":
             # No loop signal handlers on Windows; the proactor loop still wakes for them.
             def handler(signum: int, frame: FrameType | None) -> None:
                 del frame
                 _ = loop.call_soon_threadsafe(on_signal, signum)
 
-            _ = signal.signal(sig, handler)
+            _ = signal.signal(stop_signal, handler)
         else:
-            loop.add_signal_handler(sig, on_signal, sig)
+            loop.add_signal_handler(stop_signal, on_signal, stop_signal)
 
 
 async def _bring_up(args: _Args, supervisor: Supervisor) -> bool:
@@ -253,31 +235,34 @@ async def _bring_up(args: _Args, supervisor: Supervisor) -> bool:
     if args.listen is not None:
         host, _, port = args.listen.rpartition(":")
         _ = await supervisor.listen(host.strip("[]") or "0.0.0.0", int(port), ssl=_server_tls(args))  # noqa: S104
+
     try:
         await supervisor.start()
-    except WorkerError as e:
+    except WorkerError as error:
         if supervisor.health().stopping:
             return False
-        raise SystemExit(str(e)) from e
+        raise SystemExit(str(error)) from error
+
     return True
 
 
 def _read_commands(args: _Args, loop: asyncio.AbstractEventLoop, queue: asyncio.Queue[str | None]) -> None:
-    if args.control is not None:
-        control = Path(args.control)
-        _open_control(control)
-        threading.Thread(target=_control_lines, args=(control, loop, queue), daemon=True).start()
-    else:
+    if args.control is None:
         threading.Thread(target=_stdin_lines, args=(loop, queue), daemon=True).start()
+        return
+
+    control = Path(args.control)
+    _open_control(control)
+    threading.Thread(target=_control_lines, args=(control, loop, queue), daemon=True).start()
 
 
-async def _run(args: _Args, command: list[str]) -> None:
+async def _run(args: _Args) -> None:
     token = os.environ.get("DISCORD_TOKEN")
     client = RestClient(token) if token else None
     if args.autoscale and client is None:
-        msg = "--autoscale needs DISCORD_TOKEN to read the recommended shard count"
-        raise SystemExit(msg)
-    supervisor = await _supervisor(args, command, client)
+        raise SystemExit("--autoscale needs DISCORD_TOKEN to read the recommended shard count")
+
+    supervisor = await _supervisor(args, client)
     loop = asyncio.get_running_loop()
     queue: asyncio.Queue[str | None] = asyncio.Queue()
     stopping: list[asyncio.Task[None]] = []
@@ -316,7 +301,7 @@ async def _run(args: _Args, command: list[str]) -> None:
             await supervisor.stop()
 
 
-def main() -> None:
+def _parse_args() -> _Args:
     parser = argparse.ArgumentParser(prog="luna-supervisor")
     _ = parser.add_argument(
         "--clusters", type=int, default=None, help="default 1, or derived from --shards-per-cluster"
@@ -348,12 +333,19 @@ def main() -> None:
     _ = hosts.add_argument("--tls-ca", default=None, help="CA that signed every host's certificate (mesh TLS)")
     _ = parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args(namespace=_Args())
-    command = [c for c in args.command if c != "--"]
-    if not command:
+
+    args.command = [part for part in args.command if part != "--"]
+    if not args.command:
         parser.error("give the worker command after --, e.g. -- python bot.py")
+
+    return args
+
+
+def main() -> None:
+    args = _parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     with contextlib.suppress(KeyboardInterrupt):
-        asyncio.run(_run(args, command))
+        asyncio.run(_run(args))
 
 
 if __name__ == "__main__":

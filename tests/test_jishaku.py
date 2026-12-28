@@ -97,7 +97,7 @@ def test_strip_codeblock() -> None:
 
 
 def verdict(results: list[Verdict], permission: Permissions) -> tuple[bool, str]:
-    found = next(v for v in results if v.permission == permission)
+    found = next(candidate for candidate in results if candidate.permission == permission)
     return found.allowed, found.reason
 
 
@@ -162,18 +162,18 @@ def jsk_context(
     bot: FakeJskBot, cog: Jishaku, content: str, author: User = OWNER
 ) -> tuple[Context[FakeJskBot], Command, StringView]:
     bot.tree = CommandTree()
-    for cmd in cog.bound_commands():
-        bot.tree.add(cmd)
+    for command in cog.bound_commands():
+        bot.tree.add(command)
     view = StringView(content)
     resolved = bot.tree.resolve_prefix(view)
     assert resolved is not None
-    cmd, invoked = resolved
+    command, invoked = resolved
     message = MessageCreate(
         id=1, channel_id=400000000000000001, guild_id=GUILD_ID, author=author, content="!" + content
     )
     ctx: Context[FakeJskBot] = Context(
         bot,
-        cmd,
+        command,
         kind="prefix",
         author=author,
         member=None,
@@ -183,31 +183,31 @@ def jsk_context(
         prefix="!",
         invoked_with=invoked,
     )
-    return ctx, cmd, view
+    return ctx, command, view
 
 
 def test_root_name_and_aliases_come_from_config() -> None:
     bot = FakeJskBot()
     cog = Jishaku(bot, JishakuConfig(name="dev", aliases=("d",)))
-    _, cmd, _ = jsk_context(bot, cog, "d py 1")
-    assert cmd.qualified_name == "dev py"
+    _, command, _ = jsk_context(bot, cog, "d py 1")
+    assert command.qualified_name == "dev py"
 
 
 def test_checks_refuse_non_owners_and_disabled_features() -> None:
     async def main() -> None:
         bot = FakeJskBot()
         cog = Jishaku(bot, JishakuConfig(disabled=frozenset({Feature.SHELL})))
-        ctx, cmd, _ = jsk_context(bot, cog, "jsk py 1", author=AUTHOR)
+        ctx, command, _ = jsk_context(bot, cog, "jsk py 1", author=AUTHOR)
         with pytest.raises(NotOwner):
-            await cmd.run_checks(ctx)
+            await command.run_checks(ctx)
 
         bot = FakeJskBot()
         cog = Jishaku(bot, JishakuConfig(disabled=frozenset({Feature.SHELL})))
-        ctx, cmd, _ = jsk_context(bot, cog, "jsk sh echo hi")
+        ctx, command, _ = jsk_context(bot, cog, "jsk sh echo hi")
         with pytest.raises(CheckFailure, match="jsk enable shell"):
-            await cmd.run_checks(ctx)
+            await command.run_checks(ctx)
         cog.disabled.discard(Feature.SHELL)
-        await cmd.run_checks(ctx)
+        await command.run_checks(ctx)
 
     asyncio.run(main())
 
@@ -224,13 +224,13 @@ def test_py_sends_results_and_retains_variables() -> None:
             bot = FakeJskBot(discord.base_url)
             cog = Jishaku(bot, JishakuConfig(retain=True))
             for content in ("jsk py total = 40", "jsk py total + 2", "jsk py _ctx.author.id"):
-                ctx, cmd, view = jsk_context(bot, cog, content)
-                await cmd.run_checks(ctx)
-                args, kwargs = await cmd.parse_text(ctx, view)
-                await cmd.invoke(ctx, args, kwargs)
-            bodies = [b.decode() for b in discord.bodies if b]
-            assert any('"```py\\n42\\n```"' in b for b in bodies), bodies
-            assert any(str(OWNER_ID) in b for b in bodies), bodies
+                ctx, command, view = jsk_context(bot, cog, content)
+                await command.run_checks(ctx)
+                args, kwargs = await command.parse_text(ctx, view)
+                await command.invoke(ctx, args, kwargs)
+            bodies = [body.decode() for body in discord.bodies if body]
+            assert any('"```py\\n42\\n```"' in body for body in bodies), bodies
+            assert any(str(OWNER_ID) in body for body in bodies), bodies
             assert cog.last_result == OWNER_ID
             assert any(method == "PUT" and "reactions" in path for method, path, _ in discord.requests)
 
@@ -245,9 +245,9 @@ def test_exec_runs_as_another_user_through_the_bot() -> None:
         member = f'{{"user": {{"id": "{target}", "username": "target"}}, "roles": []}}'
         guild = f'{{"id": "{GUILD_ID}", "name": "Luna", "owner_id": "1", "members": [{member}]}}'
         bot.cache.apply("GUILD_CREATE", guild)
-        ctx, cmd, view = jsk_context(bot, cog, f"jsk exec <@{target}> ping now")
-        args, kwargs = await cmd.parse_text(ctx, view)
-        await cmd.invoke(ctx, args, kwargs)
+        ctx, command, view = jsk_context(bot, cog, f"jsk exec <@{target}> ping now")
+        args, kwargs = await command.parse_text(ctx, view)
+        await command.invoke(ctx, args, kwargs)
         [sent] = bot.processed
         assert sent.content == "!ping now"
         assert sent.author.id == target

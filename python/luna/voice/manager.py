@@ -1,10 +1,7 @@
 """The gateway half of voice connections.
 
-Joining sends a voice state update (opcode 4) on the guild's shard. Discord answers with a
-``VOICE_STATE_UPDATE`` holding this bot's voice ``session_id`` and a ``VOICE_SERVER_UPDATE``
-holding the server's ``endpoint`` and ``token``; with both, the Rust driver connects. Later
-updates move the connection when a moderator drags the bot or Discord changes servers, and
-end it when the bot is disconnected.
+The driver needs a ``session_id`` from ``VOICE_STATE_UPDATE`` and an ``endpoint`` and ``token``
+from ``VOICE_SERVER_UPDATE``; Discord sends both after a voice state command, in either order.
 """
 
 from __future__ import annotations
@@ -28,7 +25,6 @@ from luna.voice.client import VoiceClient, VoiceDriver
 __all__ = ("VoiceHost", "VoiceManager")
 
 _log = logging.getLogger("luna.voice")
-
 _VOICE_STATE_UPDATE = 4
 
 
@@ -135,6 +131,7 @@ class VoiceManager:
         if shard not in self._bot.shard_ids:
             raise LunaError(f"guild {guild_id} is on shard {shard}, which another process runs")
         user_id = await self._own_id()
+
         async with self._lock(guild_id):
             client = self._clients.get(guild_id)
             state = self._guilds.setdefault(guild_id, _Guild())
@@ -142,6 +139,7 @@ class VoiceManager:
                 # A fresh join must not reuse a session or token from an earlier connection.
                 state.session_id = None
                 state.server = None
+
             state.changed.clear()
             self._send(shard, guild_id, channel_id, self_mute=self_mute, self_deaf=self_deaf)
             try:
@@ -150,6 +148,7 @@ class VoiceManager:
                 if client is None:
                     self._send(shard, guild_id, None, self_mute=False, self_deaf=False)
                 raise
+
             call = client.call if client is not None else self._driver()
             await call.connect(
                 guild_id=guild_id,
@@ -159,9 +158,11 @@ class VoiceManager:
                 endpoint=server.endpoint,
                 token=server.token,
             )
+
             if client is None:
                 client = self._clients[guild_id] = VoiceClient(self, guild_id, channel_id, call)
             client.channel_id = channel_id
+
             return client
 
     async def leave(self, guild_id: int) -> None:
@@ -185,7 +186,8 @@ class VoiceManager:
     async def _ready(state: _Guild, channel_id: int) -> tuple[str, _Server]:
         """Waits until the gateway has put the bot in ``channel_id`` and named a server."""
         while True:
-            session_id, server = state.session_id, state.server
+            session_id = state.session_id
+            server = state.server
             if state.channel_id == channel_id and session_id is not None and server is not None:
                 return session_id, server
             _ = await state.changed.wait()
@@ -222,15 +224,19 @@ class VoiceManager:
         state.channel_id = event.channel_id
         state.session_id = event.session_id or None
         state.changed.set()
+
         client = self._clients.get(event.guild_id)
         if client is None or self._busy(event.guild_id):
             return
+
         if event.channel_id is None:
             _log.info("disconnected from voice in guild %d", event.guild_id)
             _ = self._clients.pop(event.guild_id, None)
             _ = self._guilds.pop(event.guild_id, None)
             await client.call.leave()
-        elif event.channel_id != client.channel_id:
+            return
+
+        if event.channel_id != client.channel_id:
             client.channel_id = event.channel_id
             await self._reconnect(event.guild_id)
 
@@ -260,5 +266,5 @@ class VoiceManager:
                     endpoint=state.server.endpoint,
                     token=state.server.token,
                 )
-            except VoiceError as e:
-                _log.warning("voice reconnect in guild %d failed: %s", guild_id, e)
+            except VoiceError as error:
+                _log.warning("voice reconnect in guild %d failed: %s", guild_id, error)

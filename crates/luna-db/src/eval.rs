@@ -1,5 +1,4 @@
-//! Filters, sorting and updates evaluated in Rust: the whole engine for the JSON and memory
-//! backends, and the part of a Scylla query that CQL cannot express.
+//! Filters, sorting and updates evaluated in Rust, for backends that cannot run them themselves.
 
 use std::cmp::Ordering;
 
@@ -13,39 +12,19 @@ use crate::value::{Row, Value};
 pub fn eval(filter: &Filter, row: &Row) -> Option<bool> {
     match filter {
         Filter::All => Some(true),
-        Filter::And(parts) => {
-            let mut unknown = false;
-            for p in parts {
-                match eval(p, row) {
-                    Some(false) => return Some(false),
-                    None => unknown = true,
-                    Some(true) => {}
-                }
-            }
-            if unknown { None } else { Some(true) }
-        }
-        Filter::Or(parts) => {
-            let mut unknown = false;
-            for p in parts {
-                match eval(p, row) {
-                    Some(true) => return Some(true),
-                    None => unknown = true,
-                    Some(false) => {}
-                }
-            }
-            if unknown { None } else { Some(false) }
-        }
-        Filter::Not(inner) => eval(inner, row).map(|b| !b),
+        Filter::And(parts) => eval_parts(parts, row, false),
+        Filter::Or(parts) => eval_parts(parts, row, true),
+        Filter::Not(inner) => eval(inner, row).map(|matched| !matched),
         Filter::Null { field, negated } => Some(row[*field].is_null() != *negated),
         Filter::Compare { field, op, value } => {
-            let ord = row[*field].compare(value)?;
+            let ordering = row[*field].compare(value)?;
             Some(match op {
-                CmpOp::Eq => ord == Ordering::Equal,
-                CmpOp::Ne => ord != Ordering::Equal,
-                CmpOp::Lt => ord == Ordering::Less,
-                CmpOp::Lte => ord != Ordering::Greater,
-                CmpOp::Gt => ord == Ordering::Greater,
-                CmpOp::Gte => ord != Ordering::Less,
+                CmpOp::Eq => ordering.is_eq(),
+                CmpOp::Ne => ordering.is_ne(),
+                CmpOp::Lt => ordering.is_lt(),
+                CmpOp::Lte => ordering.is_le(),
+                CmpOp::Gt => ordering.is_gt(),
+                CmpOp::Gte => ordering.is_ge(),
             })
         }
         Filter::In { field, values, negated } => {
@@ -53,23 +32,41 @@ pub fn eval(filter: &Filter, row: &Row) -> Option<bool> {
             if cell.is_null() {
                 return None;
             }
-            let found = values.iter().any(|v| cell.compare(v) == Some(Ordering::Equal));
-            Some(found != *negated)
+
+            let is_listed = values.iter().any(|value| cell.compare(value) == Some(Ordering::Equal));
+            Some(is_listed != *negated)
         }
         Filter::Text { field, op, value, insensitive } => {
             let Value::Text(cell) = &row[*field] else { return None };
-            let (cell, value) = if *insensitive {
-                (casefold::fold_str(cell), casefold::fold_str(value))
-            } else {
-                (cell.clone(), value.clone())
-            };
-            Some(match op {
-                TextOp::Equals => cell == value,
-                TextOp::Contains => cell.contains(&value),
-                TextOp::StartsWith => cell.starts_with(&value),
-                TextOp::EndsWith => cell.ends_with(&value),
-            })
+            if *insensitive {
+                return Some(matches_text(*op, &casefold::fold_str(cell), &casefold::fold_str(value)));
+            }
+
+            Some(matches_text(*op, cell, value))
         }
+    }
+}
+
+/// `decisive` settles the group on its own: `false` for AND, `true` for OR.
+fn eval_parts(parts: &[Filter], row: &Row, decisive: bool) -> Option<bool> {
+    let mut has_unknown = false;
+    for part in parts {
+        match eval(part, row) {
+            Some(matched) if matched == decisive => return Some(decisive),
+            Some(_) => {}
+            None => has_unknown = true,
+        }
+    }
+
+    (!has_unknown).then_some(!decisive)
+}
+
+fn matches_text(op: TextOp, cell: &str, pattern: &str) -> bool {
+    match op {
+        TextOp::Equals => cell == pattern,
+        TextOp::Contains => cell.contains(pattern),
+        TextOp::StartsWith => cell.starts_with(pattern),
+        TextOp::EndsWith => cell.ends_with(pattern),
     }
 }
 
@@ -77,73 +74,76 @@ pub fn matches(filter: &Filter, row: &Row) -> bool {
     eval(filter, row) == Some(true)
 }
 
-pub fn compare_rows(order: &[(usize, Direction)], a: &Row, b: &Row) -> Ordering {
-    for &(field, dir) in order {
-        let ord = a[field].sort_cmp(&b[field]);
-        let ord = if dir == Direction::Desc { ord.reverse() } else { ord };
-        if ord != Ordering::Equal {
-            return ord;
+pub fn compare_rows(order: &[(usize, Direction)], left: &Row, right: &Row) -> Ordering {
+    for &(field, direction) in order {
+        let ascending = left[field].sort_cmp(&right[field]);
+        let ordering = if direction == Direction::Desc { ascending.reverse() } else { ascending };
+        if ordering.is_ne() {
+            return ordering;
         }
     }
+
     Ordering::Equal
 }
 
 /// Sorts the matching rows and applies `skip`/`take`.
 pub fn page(model: &Model, find: &Find, mut rows: Vec<Row>) -> Vec<Row> {
     let order = find.full_order(model);
-    rows.sort_by(|a, b| compare_rows(&order, a, b));
+    rows.sort_by(|left, right| compare_rows(&order, left, right));
+
     let skip = usize::try_from(find.skip).unwrap_or(usize::MAX);
-    let take = find.take.map_or(usize::MAX, |t| usize::try_from(t).unwrap_or(usize::MAX));
+    let take = find.take.map_or(usize::MAX, |take| usize::try_from(take).unwrap_or(usize::MAX));
     rows.into_iter().skip(skip).take(take).collect()
 }
 
-/// Applies `changes` to a copy of `row`. Arithmetic on a null column leaves it null, as SQL does.
+/// Arithmetic reads the old `row`, and leaves a null column null, as SQL does.
 pub fn apply(model: &Model, row: &Row, changes: &[Change]) -> Result<Row> {
-    let mut out = row.clone();
+    let mut updated = row.clone();
     for change in changes {
         match change {
-            Change::Set(f, v) => out[*f] = v.clone(),
-            Change::Arith(f, op, operand) => out[*f] = arith(&model.fields[*f].name, &row[*f], *op, operand)?,
+            Change::Set(field, value) => updated[*field] = value.clone(),
+            Change::Arith(field, op, operand) => {
+                updated[*field] = arith(&model.fields[*field].name, &row[*field], *op, operand)?;
+            }
         }
     }
-    Ok(out)
+
+    Ok(updated)
 }
 
 fn arith(name: &str, current: &Value, op: Arith, operand: &Value) -> Result<Value> {
-    let overflow = || DbError::query(format!("{name}: the result does not fit in a 64-bit integer"));
-    Ok(match (current, operand) {
-        (Value::Null, _) => Value::Null,
-        (Value::Int(a), Value::Int(b)) => Value::Int(
-            match op {
-                Arith::Increment => a.checked_add(*b),
-                Arith::Decrement => a.checked_sub(*b),
-                Arith::Multiply => a.checked_mul(*b),
-                Arith::Divide => a.checked_div(*b),
-            }
-            .ok_or_else(overflow)?,
-        ),
-        (Value::Float(a), b) => {
-            let b = match b {
-                Value::Float(b) => *b,
-                #[expect(clippy::cast_precision_loss)]
-                Value::Int(b) => *b as f64,
-                _ => return Err(DbError::query(format!("{name}: arithmetic needs a number"))),
-            };
-            let result = match op {
-                Arith::Increment => a + b,
-                Arith::Decrement => a - b,
-                Arith::Multiply => a * b,
-                Arith::Divide => a / b,
-            };
-            // Postgres refuses an infinite float, and JSON cannot carry one back.
-            if !result.is_finite() {
-                return Err(DbError::query(format!("{name}: the result does not fit in a 64-bit float")));
-            }
-            // No negative zero, as in `Value::from_json`.
-            Value::Float(result + 0.0)
+    match (current, operand) {
+        (Value::Null, _) => Ok(Value::Null),
+        (Value::Int(current), Value::Int(operand)) => match op {
+            Arith::Increment => current.checked_add(*operand),
+            Arith::Decrement => current.checked_sub(*operand),
+            Arith::Multiply => current.checked_mul(*operand),
+            Arith::Divide => current.checked_div(*operand),
         }
-        _ => return Err(DbError::query(format!("{name}: arithmetic needs a number"))),
-    })
+        .map(Value::Int)
+        .ok_or_else(|| DbError::query(format!("{name}: the result does not fit in a 64-bit integer"))),
+        (Value::Float(current), Value::Float(operand)) => float_arith(name, *current, op, *operand),
+        #[expect(clippy::cast_precision_loss, reason = "SQL converts the integer operand to a float too")]
+        (Value::Float(current), Value::Int(operand)) => float_arith(name, *current, op, *operand as f64),
+        _ => Err(DbError::query(format!("{name}: arithmetic needs a number"))),
+    }
+}
+
+fn float_arith(name: &str, current: f64, op: Arith, operand: f64) -> Result<Value> {
+    let result = match op {
+        Arith::Increment => current + operand,
+        Arith::Decrement => current - operand,
+        Arith::Multiply => current * operand,
+        Arith::Divide => current / operand,
+    };
+
+    // Postgres refuses an infinite float, and JSON cannot carry one back.
+    if !result.is_finite() {
+        return Err(DbError::query(format!("{name}: the result does not fit in a 64-bit float")));
+    }
+
+    // No negative zero, as in `Value::from_json`.
+    Ok(Value::Float(result + 0.0))
 }
 
 #[cfg(test)]
@@ -153,19 +153,20 @@ mod tests {
     #[test]
     fn follows_three_valued_logic() {
         let row = vec![Value::Null, Value::Int(5)];
-        let null_eq = Filter::Compare { field: 0, op: CmpOp::Eq, value: Value::Int(1) };
-        assert_eq!(eval(&null_eq, &row), None);
-        assert_eq!(eval(&Filter::Not(Box::new(null_eq.clone())), &row), None);
-        let five = Filter::Compare { field: 1, op: CmpOp::Eq, value: Value::Int(5) };
-        assert_eq!(eval(&Filter::Or(vec![null_eq.clone(), five.clone()]), &row), Some(true));
-        assert_eq!(eval(&Filter::And(vec![null_eq, five]), &row), None);
+        let is_one = Filter::Compare { field: 0, op: CmpOp::Eq, value: Value::Int(1) };
+        assert_eq!(eval(&is_one, &row), None);
+        assert_eq!(eval(&Filter::Not(Box::new(is_one.clone())), &row), None);
+
+        let is_five = Filter::Compare { field: 1, op: CmpOp::Eq, value: Value::Int(5) };
+        assert_eq!(eval(&Filter::Or(vec![is_one.clone(), is_five.clone()]), &row), Some(true));
+        assert_eq!(eval(&Filter::And(vec![is_one, is_five]), &row), None);
     }
 
     #[test]
     fn sorts_nulls_last_ascending() {
         let order = [(0, Direction::Asc)];
         let mut rows = vec![vec![Value::Null], vec![Value::Int(2)], vec![Value::Int(1)]];
-        rows.sort_by(|a, b| compare_rows(&order, a, b));
+        rows.sort_by(|left, right| compare_rows(&order, left, right));
         assert_eq!(rows, vec![vec![Value::Int(1)], vec![Value::Int(2)], vec![Value::Null]]);
     }
 }

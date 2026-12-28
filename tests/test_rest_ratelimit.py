@@ -1,5 +1,4 @@
-"""Rate limiting against a fake that enforces its own limits: global, per-route and shared 429s,
-concurrent use of one bucket, and the invalid request (Cloudflare) budget."""
+"""Rate limiting against a fake that enforces its own limits."""
 
 from __future__ import annotations
 
@@ -101,8 +100,8 @@ def test_shared_429_is_retried_without_spending_the_budget() -> None:
 
 
 def test_concurrent_requests_respect_a_small_bucket() -> None:
-    """Many tasks on one bucket of 2 per 0.25 s: the fake 429s anything over the limit."""
-    limit, window = 2, 0.25
+    limit = 2
+    window = 0.25
     sent: list[float] = []
     rejected = 0
 
@@ -110,7 +109,7 @@ def test_concurrent_requests_respect_a_small_bucket() -> None:
         nonlocal rejected
         now = time.perf_counter()
         start = sent[0] + window * int((now - sent[0]) / window) if sent else now
-        used = sum(1 for t in sent if t >= start)
+        used = sum(1 for sent_at in sent if sent_at >= start)
         if used >= limit:
             rejected += 1
             after = f"{start + window - now:.3f}"
@@ -142,16 +141,17 @@ def test_concurrent_requests_respect_a_small_bucket() -> None:
 
 def test_429_storm_stops_at_the_invalid_request_budget() -> None:
     async def main() -> None:
-        async with FakeDiscord(lambda _m, _p: (429, {"x-ratelimit-scope": "user"}, b'{"retry_after": 0}')) as fake:
+        async with FakeDiscord(
+            lambda _method, _path: (429, {"x-ratelimit-scope": "user"}, b'{"retry_after": 0}')
+        ) as fake:
             http = HTTPClient(
                 RestClient("t", base_url=fake.base_url, max_retries=100, invalid_limit=20, invalid_halt_ratio=0.5)
             )
-            results = await asyncio.gather(*(http.raw(_route(c)) for c in range(8)), return_exceptions=True)
-            assert all(isinstance(r, (RequestsHalted, RateLimited)) for r in results), results
-            assert any(isinstance(r, RequestsHalted) for r in results)
+            results = await asyncio.gather(*(http.raw(_route(channel)) for channel in range(8)), return_exceptions=True)
+            assert all(isinstance(result, (RequestsHalted, RateLimited)) for result in results), results
+            assert any(isinstance(result, RequestsHalted) for result in results)
             stats = http.stats()
-            # Requests already past the guard when the threshold is crossed still land, at most
-            # one per task.
+            # Requests already past the guard at the threshold still land, at most one per task.
             assert 10 <= len(fake.requests) <= 10 + 8, len(fake.requests)
             assert stats.invalid_too_many_requests == len(fake.requests)
             with pytest.raises(RequestsHalted):
@@ -164,7 +164,7 @@ def test_attachments_arrive_intact() -> None:
     data = bytes(range(256)) * 4096
 
     async def main() -> None:
-        async with FakeDiscord(lambda _m, _p: (200, {}, OK)) as fake:
+        async with FakeDiscord(lambda _method, _path: (200, {}, OK)) as fake:
             http = HTTPClient(RestClient("t", base_url=fake.base_url))
             route = Route.of("POST", "/channels/{channel_id}/messages", channel_id=1)
             _ = await http.raw(route, json=b'{"content": "x"}', files=[File("a.bin", data)])
@@ -179,7 +179,7 @@ def test_cancelling_a_queued_request_means_it_is_never_sent() -> None:
     headers = {"x-ratelimit-limit": "1", "x-ratelimit-remaining": "0", "x-ratelimit-reset-after": "0.3"}
 
     async def main() -> None:
-        async with FakeDiscord(lambda _m, _p: (200, headers, OK)) as fake:
+        async with FakeDiscord(lambda _method, _path: (200, headers, OK)) as fake:
             http = HTTPClient(RestClient("t", base_url=fake.base_url))
             assert await http.raw(_route(1)) == OK
             queued = asyncio.create_task(http.raw(_route(1)))
@@ -203,7 +203,7 @@ def test_one_client_serves_several_event_loops() -> None:
         http = HTTPClient(RestClient("t", base_url=f"http://127.0.0.1:{port}/api/v10"))
 
         async def burst() -> list[bytes]:
-            return await asyncio.gather(*(http.raw(_route(c)) for c in range(20)))
+            return await asyncio.gather(*(http.raw(_route(channel)) for channel in range(20)))
 
         for _ in range(3):
             assert asyncio.run(burst()) == [OK] * 20
@@ -227,7 +227,7 @@ class _Ok(BaseHTTPRequestHandler):
 
 def test_urgent_requests_overtake_queued_background_requests() -> None:
     async def main() -> None:
-        async with FakeDiscord(lambda _m, _p: (200, {}, OK)) as fake:
+        async with FakeDiscord(lambda _method, _path: (200, {}, OK)) as fake:
             http = HTTPClient(RestClient("t", base_url=fake.base_url, global_per_second=2))
             finished: list[str] = []
 
@@ -237,7 +237,7 @@ def test_urgent_requests_overtake_queued_background_requests() -> None:
 
             await send("first", 1)
             await send("second", 2)
-            background = [asyncio.create_task(send(f"background {i}", 10 + i)) for i in range(3)]
+            background = [asyncio.create_task(send(f"background {index}", 10 + index)) for index in range(3)]
             await asyncio.sleep(0.05)
             with urgent():
                 reply = asyncio.create_task(send("reply", 20))
@@ -254,7 +254,7 @@ def test_urgent_requests_overtake_queued_background_requests() -> None:
 
 def test_a_raised_share_lets_queued_requests_go_at_once() -> None:
     async def main() -> None:
-        async with FakeDiscord(lambda _m, _p: (200, {}, OK)) as fake:
+        async with FakeDiscord(lambda _method, _path: (200, {}, OK)) as fake:
             native = RestClient("t", base_url=fake.base_url, global_per_second=1)
             http = HTTPClient(native)
             _ = await http.raw(_route(1))

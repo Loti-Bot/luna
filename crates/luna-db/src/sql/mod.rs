@@ -1,5 +1,4 @@
-//! SQLite and Postgres: one statement builder with two dialects, and one store generic over a
-//! small [`Driver`] trait that binds values and decodes rows.
+//! SQLite and Postgres: one statement builder with two dialects, and one store over [`Driver`].
 
 #[cfg(feature = "postgres")]
 pub mod postgres;
@@ -12,14 +11,13 @@ use std::marker::PhantomData;
 use async_trait::async_trait;
 
 pub use self::statement::{Dialect, Stmt, count, create_table, delete, insert, select, update, upsert};
-use self::statement::{column_def, quote};
+use self::statement::{column_definition, quote};
 use crate::error::{DbError, Result};
 use crate::query::{Change, Filter, Find};
 use crate::schema::{Model, Schema};
 use crate::store::{Affected, Executor, Output, Store, Transaction};
 use crate::value::Row;
 
-/// Pool-or-transaction plumbing for one SQL server.
 #[async_trait]
 pub trait Driver: Send + Sync + 'static {
     type Db: sqlx::Database;
@@ -55,82 +53,80 @@ pub trait Driver: Send + Sync + 'static {
     fn columns_sql() -> &'static str;
     fn indexes_sql() -> &'static str;
 
-    fn map_error(model: &Model, err: sqlx::Error) -> DbError {
-        if let sqlx::Error::Database(db) = &err {
-            if db.is_unique_violation() {
-                return unique_violation(model, db.constraint(), db.message());
-            }
-            // Postgres's numeric_value_out_of_range, and SQLite's from the guard in `assignments`.
-            if db.code().as_deref() == Some("22003") || db.message() == "integer overflow" {
-                return DbError::query(format!("{}: an arithmetic update does not fit in a 64-bit number", model.name));
-            }
+    fn map_error(model: &Model, error: sqlx::Error) -> DbError {
+        let sqlx::Error::Database(database_error) = &error else { return error.into() };
+
+        if database_error.is_unique_violation() {
+            return unique_violation(model, database_error.constraint(), database_error.message());
         }
-        err.into()
+
+        // Postgres's numeric_value_out_of_range, and SQLite's from the guard in `checked_arith`.
+        if database_error.code().as_deref() == Some("22003") || database_error.message() == "integer overflow" {
+            return DbError::query(format!("{}: an arithmetic update does not fit in a 64-bit number", model.name));
+        }
+
+        error.into()
     }
 }
 
 /// Postgres names the constraint; SQLite lists the columns in its message.
 fn unique_violation(model: &Model, constraint: Option<&str>, message: &str) -> DbError {
-    let by_name = constraint.and_then(|c| {
-        if c == format!("{}_pkey", model.table) {
-            return Some(0);
-        }
-        model.keys.iter().position(|k| model.index_name(k, "key") == c)
-    });
-    let by_columns = || {
-        let cols: Vec<&str> = message
-            .split_once("failed: ")?
-            .1
-            .split(", ")
-            .map(|c| c.rsplit_once('.').map_or(c, |(_, col)| col).trim())
-            .collect();
-        model
-            .keys
-            .iter()
-            .position(|k| k.len() == cols.len() && k.iter().all(|&f| cols.contains(&model.fields[f].column.as_str())))
+    let key = constraint
+        .and_then(|constraint| key_by_constraint(model, constraint))
+        .or_else(|| key_by_message(model, message));
+
+    DbError::UniqueViolation { model: model.name.clone(), fields: key.map(|key| model.names(key)).unwrap_or_default() }
+}
+
+fn key_by_constraint<'m>(model: &'m Model, constraint: &str) -> Option<&'m [usize]> {
+    if constraint == format!("{}_pkey", model.table) {
+        return Some(model.primary_key());
+    }
+
+    model.keys.iter().find(|key| model.index_name(key, "key") == constraint).map(Vec::as_slice)
+}
+
+fn key_by_message<'m>(model: &'m Model, message: &str) -> Option<&'m [usize]> {
+    let (_, column_list) = message.split_once("failed: ")?;
+    let columns: Vec<&str> =
+        column_list.split(", ").map(|column| column.rsplit_once('.').map_or(column, |(_, name)| name).trim()).collect();
+
+    let is_violated = |key: &Vec<usize>| {
+        key.len() == columns.len() && key.iter().all(|&field| columns.contains(&model.fields[field].column.as_str()))
     };
-    let fields = by_name.or_else(by_columns).map(|k| model.names(&model.keys[k])).unwrap_or_default();
-    DbError::UniqueViolation { model: model.name.clone(), fields }
+    model.keys.iter().find(|key| is_violated(key)).map(Vec::as_slice)
 }
 
 type Conn<D> = <<D as Driver>::Db as sqlx::Database>::Connection;
 
-async fn insert_on<D: Driver>(conn: &mut Conn<D>, model: &Model, rows: &[Row], skip: bool) -> Result<Vec<Row>> {
-    let explicit_ids = model.auto_field().is_some_and(|a| rows.iter().any(|r| !r[a].is_null()));
-    let mut out = Vec::with_capacity(rows.len());
-    for stmt in insert(D::DIALECT, model, rows, skip) {
-        out.extend(D::fetch(conn, &stmt, model).await?);
-    }
-    if explicit_ids {
-        D::after_explicit_ids(conn, model).await?;
-    }
-    Ok(out)
-}
-
-async fn update_on<D: Driver>(
+async fn insert_on<D: Driver>(
     conn: &mut Conn<D>,
     model: &Model,
-    filter: &Filter,
-    changes: &[Change],
-    output: Output,
-) -> Result<Affected> {
-    let stmt = update(D::DIALECT, model, filter, changes, output);
-    if output == Output::Rows {
-        let rows = D::fetch(conn, &stmt, model).await?;
-        Ok(Affected { count: rows.len() as u64, rows })
-    } else {
-        Ok(Affected { count: D::execute(conn, &stmt).await.map_err(|e| D::map_error(model, e))?, rows: Vec::new() })
+    rows: &[Row],
+    skip_duplicates: bool,
+) -> Result<Vec<Row>> {
+    let mut inserted = Vec::with_capacity(rows.len());
+    for stmt in insert(D::DIALECT, model, rows, skip_duplicates) {
+        inserted.extend(D::fetch(conn, &stmt, model).await?);
     }
+
+    let has_explicit_ids = model.auto_field().is_some_and(|auto| rows.iter().any(|row| !row[auto].is_null()));
+    if has_explicit_ids {
+        D::after_explicit_ids(conn, model).await?;
+    }
+
+    Ok(inserted)
 }
 
-async fn delete_on<D: Driver>(conn: &mut Conn<D>, model: &Model, filter: &Filter, output: Output) -> Result<Affected> {
-    let stmt = delete(D::DIALECT, model, filter, output);
+/// Runs an update or a delete, whose statement returns rows when `output` asks for them.
+async fn write_on<D: Driver>(conn: &mut Conn<D>, model: &Model, stmt: &Stmt, output: Output) -> Result<Affected> {
     if output == Output::Rows {
-        let rows = D::fetch(conn, &stmt, model).await?;
-        Ok(Affected { count: rows.len() as u64, rows })
-    } else {
-        Ok(Affected { count: D::execute(conn, &stmt).await.map_err(|e| D::map_error(model, e))?, rows: Vec::new() })
+        let rows = D::fetch(conn, stmt, model).await?;
+        return Ok(Affected { count: rows.len() as u64, rows });
     }
+
+    let count = D::execute(conn, stmt).await.map_err(|error| D::map_error(model, error))?;
+    Ok(Affected { count, rows: Vec::new() })
 }
 
 async fn upsert_on<D: Driver>(
@@ -145,67 +141,96 @@ async fn upsert_on<D: Driver>(
         .await?
         .pop()
         .ok_or_else(|| DbError::Backend("upsert returned no record".into()))?;
-    if model.auto_field().is_some_and(|a| !create[a].is_null()) {
+
+    if model.auto_field().is_some_and(|auto| !create[auto].is_null()) {
         D::after_explicit_ids(conn, model).await?;
     }
+
     Ok(row)
 }
 
 async fn push_on<D: Driver>(conn: &mut Conn<D>, schema: &Schema) -> Result<Vec<String>> {
-    let d = D::DIALECT;
     let mut changes = Vec::new();
     for model in &schema.models {
-        let existing = D::strings(conn, D::columns_sql(), &model.table).await?;
-        if existing.is_empty() {
-            D::execute(conn, &Stmt { sql: create_table(d, model), params: Vec::new() }).await?;
+        let existing_columns = D::strings(conn, D::columns_sql(), &model.table).await?;
+        if existing_columns.is_empty() {
+            let sql = create_table(D::DIALECT, model);
+            D::execute(conn, &Stmt { sql, params: Vec::new() }).await?;
             changes.push(format!("created table {}", model.table));
         } else {
-            for (i, f) in model.fields.iter().enumerate() {
-                if existing.iter().any(|c| c == &f.column) {
-                    continue;
-                }
-                if !f.nullable && model.defaults[i].is_none() {
-                    return Err(DbError::schema(format!(
-                        "{}.{} is new and required: give it a default or make it optional so existing rows can be filled",
-                        model.name, f.name
-                    )));
-                }
-                if f.auto {
-                    return Err(DbError::schema(format!(
-                        "{}.{}: an auto field cannot be added to an existing table",
-                        model.name, f.name
-                    )));
-                }
-                let sql = format!("ALTER TABLE {} ADD COLUMN {}", quote(&model.table), column_def(d, model, i, false));
-                D::execute(conn, &Stmt { sql, params: Vec::new() }).await?;
-                changes.push(format!("added column {}.{}", model.table, f.column));
-            }
+            add_missing_columns::<D>(conn, model, &existing_columns, &mut changes).await?;
         }
-        let indexes = D::strings(conn, D::indexes_sql(), &model.table).await?;
-        let wanted = model.keys.iter().skip(1).map(|k| (k, true)).chain(model.indexes.iter().map(|k| (k, false)));
-        for (fields, unique) in wanted {
-            let name = model.index_name(fields, if unique { "key" } else { "idx" });
-            if indexes.contains(&name) {
-                continue;
-            }
-            let cols: Vec<String> = fields.iter().map(|&f| quote(&model.fields[f].column)).collect();
-            let sql = format!(
-                "CREATE {}INDEX IF NOT EXISTS {} ON {} ({})",
-                if unique { "UNIQUE " } else { "" },
-                quote(&name),
-                quote(&model.table),
-                cols.join(", ")
-            );
-            D::execute(conn, &Stmt { sql, params: Vec::new() }).await.map_err(|e| match D::map_error(model, e) {
+
+        add_missing_indexes::<D>(conn, model, &mut changes).await?;
+    }
+
+    Ok(changes)
+}
+
+async fn add_missing_columns<D: Driver>(
+    conn: &mut Conn<D>,
+    model: &Model,
+    existing: &[String],
+    changes: &mut Vec<String>,
+) -> Result<()> {
+    for (index, field) in model.fields.iter().enumerate() {
+        if existing.contains(&field.column) {
+            continue;
+        }
+
+        if !field.nullable && model.defaults[index].is_none() {
+            return Err(DbError::schema(format!(
+                "{}.{} is new and required: give it a default or make it optional so existing rows can be filled",
+                model.name, field.name
+            )));
+        }
+        if field.auto {
+            return Err(DbError::schema(format!(
+                "{}.{}: an auto field cannot be added to an existing table",
+                model.name, field.name
+            )));
+        }
+
+        let definition = column_definition(D::DIALECT, model, index);
+        let sql = format!("ALTER TABLE {} ADD COLUMN {definition}", quote(&model.table));
+        D::execute(conn, &Stmt { sql, params: Vec::new() }).await?;
+        changes.push(format!("added column {}.{}", model.table, field.column));
+    }
+
+    Ok(())
+}
+
+async fn add_missing_indexes<D: Driver>(conn: &mut Conn<D>, model: &Model, changes: &mut Vec<String>) -> Result<()> {
+    let existing = D::strings(conn, D::indexes_sql(), &model.table).await?;
+    let unique_keys = model.keys.iter().skip(1).map(|key| (key, true));
+    let plain_indexes = model.indexes.iter().map(|index| (index, false));
+
+    for (fields, is_unique) in unique_keys.chain(plain_indexes) {
+        let name = model.index_name(fields, if is_unique { "key" } else { "idx" });
+        if existing.contains(&name) {
+            continue;
+        }
+
+        let columns: Vec<String> = fields.iter().map(|&field| quote(&model.fields[field].column)).collect();
+        let sql = format!(
+            "CREATE {}INDEX IF NOT EXISTS {} ON {} ({})",
+            if is_unique { "UNIQUE " } else { "" },
+            quote(&name),
+            quote(&model.table),
+            columns.join(", ")
+        );
+        D::execute(conn, &Stmt { sql, params: Vec::new() }).await.map_err(|error| {
+            match D::map_error(model, error) {
                 DbError::UniqueViolation { .. } => {
                     DbError::schema(format!("{name}: existing rows already break this unique constraint"))
                 }
                 other => other,
-            })?;
-            changes.push(format!("created {}index {name}", if unique { "unique " } else { "" }));
-        }
+            }
+        })?;
+        changes.push(format!("created {}index {name}", if is_unique { "unique " } else { "" }));
     }
-    Ok(changes)
+
+    Ok(())
 }
 
 pub struct SqlStore<D: Driver> {
@@ -243,19 +268,22 @@ impl<D: Driver> Executor for SqlStore<D> {
         if rows.len() == 1 {
             return insert_on::<D>(&mut *self.conn().await?, model, &rows, skip_duplicates).await;
         }
-        // Several statements: run them in one transaction so a failure inserts nothing.
+        // Several statements may be needed, and a failure must insert nothing.
         let mut tx = D::begin(&self.pool).await?;
-        let out = insert_on::<D>(&mut *tx, model, &rows, skip_duplicates).await?;
+        let inserted = insert_on::<D>(&mut *tx, model, &rows, skip_duplicates).await?;
         tx.commit().await?;
-        Ok(out)
+
+        Ok(inserted)
     }
 
     async fn update(&self, model: &Model, filter: &Filter, changes: &[Change], output: Output) -> Result<Affected> {
-        update_on::<D>(&mut *self.conn().await?, model, filter, changes, output).await
+        let stmt = update(D::DIALECT, model, filter, changes, output);
+        write_on::<D>(&mut *self.conn().await?, model, &stmt, output).await
     }
 
     async fn delete(&self, model: &Model, filter: &Filter, output: Output) -> Result<Affected> {
-        delete_on::<D>(&mut *self.conn().await?, model, filter, output).await
+        let stmt = delete(D::DIALECT, model, filter, output);
+        write_on::<D>(&mut *self.conn().await?, model, &stmt, output).await
     }
 
     async fn upsert(&self, model: &Model, key: usize, create: Row, changes: &[Change]) -> Result<Row> {
@@ -278,7 +306,8 @@ impl<D: Driver> Store for SqlStore<D> {
 
     async fn begin(&self) -> Result<Box<dyn Transaction>> {
         let tx = D::begin(&self.pool).await?;
-        Ok(Box::new(SqlTransaction::<D> { state: tokio::sync::Mutex::new(Some(TxState { tx, savepoint: false })) }))
+        let state = TxState { tx, has_savepoint: false };
+        Ok(Box::new(SqlTransaction::<D> { state: tokio::sync::Mutex::new(Some(state)) }))
     }
 
     async fn close(&self) {
@@ -292,8 +321,8 @@ pub struct SqlTransaction<D: Driver> {
 
 struct TxState<D: Driver> {
     tx: sqlx::Transaction<'static, D::Db>,
-    /// Whether `luna_request` exists, so the next request releases it before setting a new one.
-    savepoint: bool,
+    /// Whether a previous request left the `luna_request` savepoint, which the next one releases.
+    has_savepoint: bool,
 }
 
 impl<D: Driver> std::fmt::Debug for SqlTransaction<D> {
@@ -302,22 +331,23 @@ impl<D: Driver> std::fmt::Debug for SqlTransaction<D> {
     }
 }
 
-/// Each request inside a transaction runs under a savepoint, so a failed one undoes only its
-/// own writes and the transaction stays usable. Without it a failed statement aborts the whole
-/// Postgres transaction, while SQLite and memory carry on; and a `create_many` split into
-/// several statements could leave its first rows behind. Releasing the previous savepoint in
-/// the same round trip keeps the cost at one extra round trip per request.
+/// Runs a request under a savepoint, so a failed one undoes only its own writes and the
+/// transaction stays usable. Otherwise a failed statement aborts the whole Postgres transaction,
+/// and a `create_many` split into several statements could leave its first rows behind on SQLite.
+/// Both savepoint commands share one round trip, so that is the whole extra cost of a request.
 macro_rules! in_tx {
     ($self:ident, $conn:ident => $body:expr) => {{
         let mut guard = $self.state.lock().await;
         let state = guard.as_mut().ok_or(DbError::TransactionClosed)?;
-        let open = if state.savepoint {
+
+        let open = if state.has_savepoint {
             "RELEASE SAVEPOINT luna_request; SAVEPOINT luna_request"
         } else {
             "SAVEPOINT luna_request"
         };
         D::raw(&mut *state.tx, open).await?;
-        state.savepoint = true;
+        state.has_savepoint = true;
+
         let $conn: &mut Conn<D> = &mut *state.tx;
         let result = $body;
         if result.is_err() {
@@ -325,6 +355,7 @@ macro_rules! in_tx {
             // connection is gone and the next request says so.
             let _ = D::raw($conn, "ROLLBACK TO SAVEPOINT luna_request").await;
         }
+
         result
     }};
 }
@@ -344,11 +375,13 @@ impl<D: Driver> Executor for SqlTransaction<D> {
     }
 
     async fn update(&self, model: &Model, filter: &Filter, changes: &[Change], output: Output) -> Result<Affected> {
-        in_tx!(self, conn => update_on::<D>(conn, model, filter, changes, output).await)
+        let stmt = update(D::DIALECT, model, filter, changes, output);
+        in_tx!(self, conn => write_on::<D>(conn, model, &stmt, output).await)
     }
 
     async fn delete(&self, model: &Model, filter: &Filter, output: Output) -> Result<Affected> {
-        in_tx!(self, conn => delete_on::<D>(conn, model, filter, output).await)
+        let stmt = delete(D::DIALECT, model, filter, output);
+        in_tx!(self, conn => write_on::<D>(conn, model, &stmt, output).await)
     }
 
     async fn upsert(&self, model: &Model, key: usize, create: Row, changes: &[Change]) -> Result<Row> {
@@ -387,11 +420,13 @@ mod tests {
 
     #[test]
     fn maps_unique_violations_to_fields() {
-        let s = schema();
-        let m = s.model("Warn").unwrap();
-        let e = unique_violation(m, None, "UNIQUE constraint failed: warns.guild_id, warns.case");
-        assert!(matches!(e, DbError::UniqueViolation { ref fields, .. } if fields == &["guild_id", "case"]));
-        let e = unique_violation(m, Some("warns_guild_id_case_key"), "");
-        assert!(matches!(e, DbError::UniqueViolation { ref fields, .. } if fields == &["guild_id", "case"]));
+        let schema = schema();
+        let model = schema.model("Warn").unwrap();
+
+        let from_message = unique_violation(model, None, "UNIQUE constraint failed: warns.guild_id, warns.case");
+        assert!(matches!(from_message, DbError::UniqueViolation { ref fields, .. } if fields == &["guild_id", "case"]));
+
+        let from_name = unique_violation(model, Some("warns_guild_id_case_key"), "");
+        assert!(matches!(from_name, DbError::UniqueViolation { ref fields, .. } if fields == &["guild_id", "case"]));
     }
 }

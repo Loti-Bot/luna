@@ -39,68 +39,69 @@ pyo3::create_exception!(
 
 /// Halted and dead-webhook errors carry a second argument (seconds to wait, webhook id).
 pub fn rest(err: RestError) -> PyErr {
-    let msg = err.to_string();
+    let message = err.to_string();
     match err {
-        RestError::Halted(wait) => RequestsHalted::new_err((msg, wait.as_secs_f64())),
-        RestError::TokenRejected => TokenRejected::new_err(msg),
-        RestError::DeadWebhook(id) => DeadWebhook::new_err((msg, id)),
-        RestError::Route(_) => InvalidRoute::new_err(msg),
-        RestError::Config(_) => pyo3::exceptions::PyValueError::new_err(msg),
-        RestError::Transport(_) => TransportError::new_err(msg),
+        RestError::Halted(wait) => RequestsHalted::new_err((message, wait.as_secs_f64())),
+        RestError::TokenRejected => TokenRejected::new_err(message),
+        RestError::DeadWebhook(id) => DeadWebhook::new_err((message, id)),
+        RestError::Route(_) => InvalidRoute::new_err(message),
+        RestError::Config(_) => pyo3::exceptions::PyValueError::new_err(message),
+        RestError::Transport(_) => TransportError::new_err(message),
     }
 }
 
-/// Like [`rest`], with the same details also set as attributes so callers need not unpack
-/// `args`: `route` ("METHOD /template", never IDs or tokens) on every error, plus `retry_after`
-/// on `RequestsHalted` and `webhook_id` on `DeadWebhook`.
+/// Like [`rest`], with the details also set as attributes. `route` is "METHOD /template", never IDs or tokens.
 pub fn rest_on(err: RestError, route: &str) -> PyErr {
-    let extra: Option<(&str, f64)> = match &err {
-        RestError::Halted(wait) => Some(("retry_after", wait.as_secs_f64())),
+    let retry_after = match &err {
+        RestError::Halted(wait) => Some(wait.as_secs_f64()),
         _ => None,
     };
-    let webhook = match &err {
+    let webhook_id = match &err {
         RestError::DeadWebhook(id) => Some(*id),
         _ => None,
     };
     let py_err = rest(err);
+
     Python::attach(|py| {
-        let value = py_err.value(py);
-        // setattr on a fresh exception instance cannot fail short of memory exhaustion, and a
-        // missing attribute is better than replacing the real error with that one.
-        let _ = value.setattr("route", route);
-        if let Some((name, v)) = extra {
-            let _ = value.setattr(name, v);
+        let exception = py_err.value(py);
+
+        // Failures are ignored: a missing attribute is better than replacing the real error.
+        let _ = exception.setattr("route", route);
+        if let Some(retry_after) = retry_after {
+            let _ = exception.setattr("retry_after", retry_after);
         }
-        if let Some(id) = webhook {
-            let _ = value.setattr("webhook_id", id);
+        if let Some(webhook_id) = webhook_id {
+            let _ = exception.setattr("webhook_id", webhook_id);
         }
     });
+
     py_err
 }
-pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    let py = m.py();
-    m.add("LunaNativeError", py.get_type::<LunaNativeError>())?;
-    m.add("RequestsHalted", py.get_type::<RequestsHalted>())?;
-    m.add("TokenRejected", py.get_type::<TokenRejected>())?;
-    m.add("DeadWebhook", py.get_type::<DeadWebhook>())?;
-    m.add("InvalidRoute", py.get_type::<InvalidRoute>())?;
-    m.add("TransportError", py.get_type::<TransportError>())?;
-    m.add("SnapshotError", py.get_type::<SnapshotError>())?;
-    m.add("GatewayError", py.get_type::<GatewayError>())?;
-    m.add("RedisError", py.get_type::<RedisError>())?;
-    m.add("VoiceError", py.get_type::<VoiceError>())?;
-    m.add("DatabaseError", py.get_type::<DatabaseError>())?;
-    m.add("MeshError", py.get_type::<MeshError>())?;
-    m.add("MeshRemoteError", py.get_type::<MeshRemoteError>())?;
-    // Class-level defaults, so the attributes `rest_on` sets exist on every instance, including
-    // ones raised without a route or constructed in Python.
-    for ty in [
+
+pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    let py = module.py();
+    module.add("LunaNativeError", py.get_type::<LunaNativeError>())?;
+    module.add("RequestsHalted", py.get_type::<RequestsHalted>())?;
+    module.add("TokenRejected", py.get_type::<TokenRejected>())?;
+    module.add("DeadWebhook", py.get_type::<DeadWebhook>())?;
+    module.add("InvalidRoute", py.get_type::<InvalidRoute>())?;
+    module.add("TransportError", py.get_type::<TransportError>())?;
+    module.add("SnapshotError", py.get_type::<SnapshotError>())?;
+    module.add("GatewayError", py.get_type::<GatewayError>())?;
+    module.add("RedisError", py.get_type::<RedisError>())?;
+    module.add("VoiceError", py.get_type::<VoiceError>())?;
+    module.add("DatabaseError", py.get_type::<DatabaseError>())?;
+    module.add("MeshError", py.get_type::<MeshError>())?;
+    module.add("MeshRemoteError", py.get_type::<MeshRemoteError>())?;
+
+    // Class-level defaults, so the attributes exist on errors that did not come through `rest_on`.
+    for error_type in [
         py.get_type::<RequestsHalted>(),
         py.get_type::<TokenRejected>(),
         py.get_type::<DeadWebhook>(),
         py.get_type::<TransportError>(),
     ] {
-        ty.setattr("route", py.None())?;
+        error_type.setattr("route", py.None())?;
     }
     py.get_type::<RequestsHalted>().setattr("retry_after", 0.0)?;
     py.get_type::<DeadWebhook>().setattr("webhook_id", py.None())?;

@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
@@ -8,8 +9,8 @@ use luna_core::voice::{self, Source, TrackEnd, VoiceServer};
 
 use crate::errors::VoiceError;
 
-fn err(e: voice::VoiceError) -> PyErr {
-    VoiceError::new_err(e.to_string())
+fn to_py_err(error: voice::VoiceError) -> PyErr {
+    VoiceError::new_err(error.to_string())
 }
 
 /// One voice connection; see `luna.voice` for the gateway handshake around it.
@@ -40,7 +41,7 @@ impl VoiceCall {
     ) -> PyResult<Bound<'py, PyAny>> {
         let call = Arc::clone(&self.inner);
         let server = VoiceServer { guild_id, channel_id, user_id, session_id, endpoint, token };
-        pyo3_async_runtimes::tokio::future_into_py(py, async move { call.connect(server).await.map_err(err) })
+        pyo3_async_runtimes::tokio::future_into_py(py, async move { call.connect(server).await.map_err(to_py_err) })
     }
 
     /// Plays a file path or in-memory audio, replacing the current track.
@@ -49,11 +50,11 @@ impl VoiceCall {
         let source = match (path, data) {
             (Some(path), None) => Source::File(path),
             (None, Some(data)) => Source::Bytes(data),
-            _ => return Err(pyo3::exceptions::PyValueError::new_err("pass exactly one of path and data")),
+            _ => return Err(PyValueError::new_err("pass exactly one of path and data")),
         };
         let call = Arc::clone(&self.inner);
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            call.play(source).await.map(|inner| Track { inner }).map_err(err)
+            call.play(source).await.map(|inner| Track { inner }).map_err(to_py_err)
         })
     }
 
@@ -96,22 +97,22 @@ pub struct Track {
 #[pymethods]
 impl Track {
     fn pause(&self) -> PyResult<()> {
-        self.inner.pause().map_err(err)
+        self.inner.pause().map_err(to_py_err)
     }
 
     fn resume(&self) -> PyResult<()> {
-        self.inner.resume().map_err(err)
+        self.inner.resume().map_err(to_py_err)
     }
 
     fn stop(&self) -> PyResult<()> {
-        self.inner.stop().map_err(err)
+        self.inner.stop().map_err(to_py_err)
     }
 
     fn set_volume(&self, volume: f32) -> PyResult<()> {
         if !volume.is_finite() || volume < 0.0 {
-            return Err(pyo3::exceptions::PyValueError::new_err("volume must be a non-negative number"));
+            return Err(PyValueError::new_err("volume must be a non-negative number"));
         }
-        self.inner.set_volume(volume).map_err(err)
+        self.inner.set_volume(volume).map_err(to_py_err)
     }
 
     /// Resolves to `"finished"`, `"stopped"` or `"failed"`.

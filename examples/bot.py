@@ -1,5 +1,8 @@
-"""A small bot showing the main pieces. Run with ``DISCORD_TOKEN=... uv run python examples/bot.py``,
-or under the supervisor: ``uv run luna-supervisor --clusters 2 -- python examples/bot.py``."""
+"""A small bot showing the main pieces.
+
+Run with ``DISCORD_TOKEN=... uv run python examples/bot.py``, or under the supervisor:
+``uv run luna-supervisor --clusters 2 -- python examples/bot.py``.
+"""
 
 from __future__ import annotations
 
@@ -24,7 +27,7 @@ class General(Cog[Bot]):
     @cooldown(1, 5)
     @hybrid_command(description="Check the bot's latency")
     async def ping(self, ctx: Context[Bot]) -> None:
-        latencies = [s.latency for s in ctx.bot.shards.shards() if s.latency is not None]
+        latencies = [shard.latency for shard in ctx.bot.shards.shards() if shard.latency is not None]
         average = sum(latencies) / len(latencies) * 1000 if latencies else 0.0
         _ = await ctx.send(f"Pong! {average:.0f} ms across {len(latencies)} shards")
 

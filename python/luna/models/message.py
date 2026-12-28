@@ -1,6 +1,5 @@
 # pyright: reportImportCycles=false
-# Model methods return and build higher-level resources (User.send returns a Message);
-# those imports are type-only or deferred into the method, so nothing cycles at runtime.
+# Model methods return higher-level resources; those imports are type-only or deferred, so nothing cycles at runtime.
 from __future__ import annotations
 
 from collections.abc import Sequence
@@ -228,11 +227,13 @@ class Message(Model, kw_only=True):
 
     def __post_init__(self) -> None:
         # The member Discord attaches to a message carries neither the user nor the guild id.
-        if self.member is not None:
-            if self.member.user is None:
-                self.member.user = self.author
-            if self.member.guild_id is None:
-                self.member.guild_id = self.guild_id
+        if self.member is None:
+            return
+
+        if self.member.user is None:
+            self.member.user = self.author
+        if self.member.guild_id is None:
+            self.member.guild_id = self.guild_id
 
     @property
     def jump_url(self) -> str:
@@ -291,8 +292,10 @@ class Message(Model, kw_only=True):
             tts=tts,
             reference=MessageReference(message_id=self.id, channel_id=self.channel_id),
         )
+
         if mention_author and isinstance(payload.allowed_mentions, AllowedMentions):
             payload.allowed_mentions = msgspec.structs.replace(payload.allowed_mentions, replied_user=True)
+
         return await client().send_message(self.channel_id, payload, files)
 
     @overload
@@ -430,6 +433,13 @@ class MessagePayload(Payload, kw_only=True):
     enforce_nonce: bool | UnsetType = UNSET
 
 
+def _components_v2_flags(flags: int | UnsetType, *, has_content_or_embeds: bool) -> int:
+    if has_content_or_embeds:
+        raise ValueError("layout components (Components v2) cannot be sent with content or embeds")
+
+    return (0 if isinstance(flags, UnsetType) else flags) | IS_COMPONENTS_V2
+
+
 def compose(
     content: str | None = None,
     *,
@@ -444,17 +454,14 @@ def compose(
     """Builds the payload behind every model method that sends a message.
 
     Mentions default to the bound client's ``allowed_mentions``, users only unless the bot
-    configured otherwise, so echoing user input cannot ping ``@everyone`` or roles. Layout
-    components set :data:`~luna.models.IS_COMPONENTS_V2`, which Discord rejects alongside
-    ``content`` or embeds.
+    configured otherwise, so echoing user input cannot ping ``@everyone`` or roles.
     """
     all_embeds = [embed, *embeds] if embed is not None else list(embeds)
     if allowed_mentions is None:
         allowed_mentions = binding().allowed_mentions or AllowedMentions.users_only()
     if needs_components_v2(components):
-        if content is not None or all_embeds:
-            raise ValueError("layout components (Components v2) cannot be sent with content or embeds")
-        flags = (0 if isinstance(flags, UnsetType) else flags) | IS_COMPONENTS_V2
+        flags = _components_v2_flags(flags, has_content_or_embeds=content is not None or bool(all_embeds))
+
     return MessagePayload(
         content=content if content is not None else UNSET,
         embeds=all_embeds or UNSET,
@@ -475,12 +482,11 @@ def compose_edit(
     flags: int | UnsetType = UNSET,
 ) -> MessagePayload:
     """Builds the payload of a message edit. Arguments left out are unchanged and ``content=None``
-    removes the text. Layout components set :data:`~luna.models.IS_COMPONENTS_V2`, as in
-    :func:`compose`; Discord does not let an edit take the flag off again."""
+    removes the text. Discord does not let an edit take :data:`~luna.models.IS_COMPONENTS_V2` off again."""
     if not isinstance(components, UnsetType) and needs_components_v2(components):
-        if isinstance(content, str) or (not isinstance(embeds, UnsetType) and embeds):
-            raise ValueError("layout components (Components v2) cannot be sent with content or embeds")
-        flags = (0 if isinstance(flags, UnsetType) else flags) | IS_COMPONENTS_V2
+        has_embeds = not isinstance(embeds, UnsetType) and bool(embeds)
+        flags = _components_v2_flags(flags, has_content_or_embeds=isinstance(content, str) or has_embeds)
+
     return MessagePayload(
         content="" if content is None else content,
         embeds=UNSET if isinstance(embeds, UnsetType) else list(embeds),
@@ -501,7 +507,7 @@ class PinList(Model, kw_only=True):
 
 
 class MessageSearch(Model, kw_only=True):
-    """Result of Search Guild Messages. Use :attr:`found` for the matching messages."""
+    """Use :attr:`found` for the matching messages."""
 
     total_results: int = 0
     messages: list[list[Message]] = msgspec.field(default_factory=list[list[Message]])

@@ -4,6 +4,7 @@ T0 = time.perf_counter()
 
 import asyncio  # noqa: E402
 import logging  # noqa: E402
+import os  # noqa: E402
 import sys  # noqa: E402
 from pathlib import Path  # noqa: E402
 
@@ -18,17 +19,17 @@ from common import Run, args, rest_test, watchdog  # noqa: E402
 
 run = Run(T0, args(), "discord.py")
 run.imported()
-a = run.a
+options = run.options
 
-discord.http.Route.BASE = f"http://127.0.0.1:{a.port}/api/v10"
-discord.gateway.DiscordWebSocket.DEFAULT_GATEWAY = yarl.URL(f"ws://127.0.0.1:{a.port}/")
+discord.http.Route.BASE = f"http://127.0.0.1:{options.port}/api/v10"
+discord.gateway.DiscordWebSocket.DEFAULT_GATEWAY = yarl.URL(f"ws://127.0.0.1:{options.port}/")
 
 intents = discord.Intents.default()
 intents.members = True
 intents.presences = True
 intents.message_content = True
-cls = commands.AutoShardedBot if a.shards > 1 else commands.Bot
-bot = cls(command_prefix="!", intents=intents, chunk_guilds_at_startup=False, help_command=None)
+bot_type = commands.AutoShardedBot if options.shards > 1 else commands.Bot
+bot = bot_type(command_prefix="!", intents=intents, chunk_guilds_at_startup=False, help_command=None)
 
 
 @bot.event
@@ -36,7 +37,7 @@ async def on_ready() -> None:
     run.ready()
 
 
-if a.listen:
+if options.listen:
 
     @bot.listen("on_message")
     async def count(_: discord.Message) -> None:
@@ -52,11 +53,11 @@ async def ping(ctx: commands.Context) -> None:
 async def mark(ctx: commands.Context) -> None:
     if not run.mark():
         return
-    if a.rest:
-        channel = bot.get_channel(a.channel)
+    if options.rest:
+        channel = bot.get_channel(options.channel)
         assert isinstance(channel, discord.TextChannel)
         await rest_test(run, lambda: channel.fetch_message(800000000000000001))
-    if not a.stream:
+    if not options.stream:
         run.finish()
 
 
@@ -68,9 +69,9 @@ async def done(ctx: commands.Context) -> None:
 def counts() -> dict[str, int]:
     return {
         "guilds": len(bot.guilds),
-        "members": sum(len(g.members) for g in bot.guilds),
-        "channels": sum(len(g.channels) for g in bot.guilds),
-        "roles": sum(len(g.roles) for g in bot.guilds),
+        "members": sum(len(guild.members) for guild in bot.guilds),
+        "channels": sum(len(guild.channels) for guild in bot.guilds),
+        "roles": sum(len(guild.roles) for guild in bot.guilds),
     }
 
 
@@ -83,5 +84,5 @@ async def main() -> None:
         run.emit(counts())
 
 
-logging.basicConfig(level=getattr(logging, __import__("os").environ.get("LOG", "WARNING")))
+logging.basicConfig(level=getattr(logging, os.environ.get("LOG", "WARNING")))
 asyncio.run(main())

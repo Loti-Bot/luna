@@ -1,15 +1,4 @@
-"""Detects a blocked event loop and names the code that blocked it.
-
-A callback on the loop records a timestamp every ``interval`` seconds. A daemon thread
-checks that timestamp; once it is older than ``threshold`` the loop is blocked, and the
-thread samples the loop thread's Python stack until the loop runs again. The frame seen
-most often across samples is the culprit, reported as ``path:line in function`` together
-with the full stack and the total blocked time.
-
-Sampling reads ``sys._current_frames()``, which only works for code holding the GIL.
-Time spent inside a C extension that released the GIL still counts toward the duration,
-and the reported line is the Python call that entered the extension.
-"""
+"""Detects a blocked event loop from a second thread and names the code that blocked it."""
 
 from __future__ import annotations
 
@@ -29,7 +18,6 @@ __all__ = ("BlockReport", "LoopWatchdog")
 
 _log = logging.getLogger(__name__)
 _STDLIB_ASYNCIO = os.path.dirname(asyncio.__file__)  # noqa: PTH120
-_THIS_FILE = __file__
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,12 +32,14 @@ class BlockReport:
 
 
 def _frames(frame: FrameType | None) -> list[FrameType]:
-    out: list[FrameType] = []
+    """The stack that ends in ``frame``, outermost first."""
+    frames: list[FrameType] = []
     while frame is not None:
-        out.append(frame)
+        frames.append(frame)
         frame = frame.f_back
-    out.reverse()
-    return out
+
+    frames.reverse()
+    return frames
 
 
 def _describe(frame: FrameType) -> str:
@@ -91,11 +81,11 @@ class LoopWatchdog:
         ignore_paths: Sequence[str] = (),
     ) -> None:
         if threshold <= interval:
-            msg = "threshold must be larger than interval"
-            raise ValueError(msg)
+            raise ValueError("threshold must be larger than interval")
+
         self.threshold = threshold
         self.interval = interval
-        self.ignore_paths = (_STDLIB_ASYNCIO, _THIS_FILE, *ignore_paths)
+        self.ignore_paths = (_STDLIB_ASYNCIO, __file__, *ignore_paths)
         self._on_block = on_block
         self._loop = None
         self._loop_thread = 0
@@ -112,10 +102,12 @@ class LoopWatchdog:
     def start(self, loop: asyncio.AbstractEventLoop | None = None) -> None:
         if self._running:
             return
+
         self._loop = loop or asyncio.get_running_loop()
         self._loop_thread = threading.get_ident()
         self._running = True
         self._beat()
+
         self._thread = threading.Thread(target=self._watch, name="luna-loop-watchdog", daemon=True)
         self._thread.start()
 
@@ -129,18 +121,20 @@ class LoopWatchdog:
         self._thread = None
 
     def _culprit(self, frames: list[FrameType]) -> FrameType | None:
-        """Innermost frame outside asyncio and the watchdog, i.e. the user's code."""
+        """The innermost frame outside ``ignore_paths``, or the innermost of all."""
         for frame in reversed(frames):
             if not frame.f_code.co_filename.startswith(self.ignore_paths):
                 return frame
+
         return frames[-1] if frames else None
 
     def _sample(self) -> tuple[str, tuple[str, ...]] | None:
+        # Inside a C extension this is the Python frame that called it.
         frame = sys._current_frames().get(self._loop_thread)  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
-        frames = _frames(frame)
-        culprit = self._culprit(frames)
+        culprit = self._culprit(_frames(frame))
         if culprit is None:
             return None
+
         stack = tuple(line.rstrip() for line in traceback.format_list(traceback.extract_stack(culprit)))
         return _describe(culprit), stack
 
@@ -148,30 +142,37 @@ class LoopWatchdog:
         locations: Counter[str] = Counter()
         stacks: dict[str, tuple[str, ...]] = {}
         blocked_since: float | None = None
+
         while self._running:
             time.sleep(self.interval)
             now = time.perf_counter()
             lag = now - self._last_beat
+
             if lag >= self.threshold:
                 if blocked_since is None:
                     blocked_since = self._last_beat
                 sample = self._sample()
                 if sample is not None:
-                    locations[sample[0]] += 1
-                    _ = stacks.setdefault(sample[0], sample[1])
+                    location, stack = sample
+                    locations[location] += 1
+                    _ = stacks.setdefault(location, stack)
                 continue
-            if blocked_since is not None:
-                # Beats are `interval` apart even when nothing blocks.
-                duration = max(0.0, self._last_beat - blocked_since - self.interval)
-                if locations:
-                    location, samples = locations.most_common(1)[0]
-                    report = BlockReport(duration, location, stacks[location], samples)
-                else:
-                    report = BlockReport(duration, "<unknown>", (), 0)
-                self._emit(report)
-                locations.clear()
-                stacks.clear()
-                blocked_since = None
+
+            if blocked_since is None:
+                continue
+
+            # Beats are `interval` apart even when nothing blocks.
+            duration = max(0.0, self._last_beat - blocked_since - self.interval)
+            if locations:
+                location, sample_count = locations.most_common(1)[0]
+                report = BlockReport(duration, location, stacks[location], sample_count)
+            else:
+                report = BlockReport(duration, "<unknown>", (), 0)
+            self._emit(report)
+
+            locations.clear()
+            stacks.clear()
+            blocked_since = None
 
     def _emit(self, report: BlockReport) -> None:
         loop = self._loop

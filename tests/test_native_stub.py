@@ -1,8 +1,6 @@
 """Checks python/luna/_native.pyi against the compiled module.
 
-The stub is written by hand, so basedpyright trusts whatever it says. These tests read the stub
-with ``ast`` and compare it with ``luna._native`` at runtime, so a binding added, removed or
-renamed in crates/luna-native fails here instead of type-checking against a fiction.
+The stub is written by hand and basedpyright trusts it, so a drifted binding would otherwise fail only at runtime.
 """
 
 from __future__ import annotations
@@ -47,7 +45,7 @@ def _is_dunder(name: str) -> bool:
 
 
 def _decorators(node: ast.FunctionDef) -> set[str]:
-    return {d.id for d in node.decorator_list if isinstance(d, ast.Name)}
+    return {decorator.id for decorator in node.decorator_list if isinstance(decorator, ast.Name)}
 
 
 def _stub_params(node: ast.FunctionDef, *, bound: bool) -> list[Param]:
@@ -57,10 +55,13 @@ def _stub_params(node: ast.FunctionDef, *, bound: bool) -> list[Param]:
         positional = positional[1:]
     # Defaults align with the tail of the positional list, including the dropped self.
     first_default = len([*args.posonlyargs, *args.args]) - len(args.defaults) - (1 if bound else 0)
-    params = [Param(a.arg, keyword_only=False, has_default=i >= first_default) for i, a in enumerate(positional)]
+    params = [
+        Param(argument.arg, keyword_only=False, has_default=index >= first_default)
+        for index, argument in enumerate(positional)
+    ]
     params += [
-        Param(a.arg, keyword_only=True, has_default=d is not None)
-        for a, d in zip(args.kwonlyargs, args.kw_defaults, strict=True)
+        Param(argument.arg, keyword_only=True, has_default=default is not None)
+        for argument, default in zip(args.kwonlyargs, args.kw_defaults, strict=True)
     ]
     return params
 
@@ -147,12 +148,14 @@ def _runtime_params(obj: object) -> list[Param] | None:
 
 
 def _describe(params: list[Param]) -> str:
-    parts = [f"{'*' if p.keyword_only else ''}{p.name}{'=' if p.has_default else ''}" for p in params]
+    parts = [f"{'*' if param.keyword_only else ''}{param.name}{'=' if param.has_default else ''}" for param in params]
     return f"({', '.join(parts)})"
 
 
 def test_stub_and_runtime_export_the_same_names() -> None:
-    stub_names = {n for n in (*STUB_MODEL.classes, *STUB_MODEL.functions, *STUB_MODEL.attributes) if not _is_dunder(n)}
+    stub_names = {
+        name for name in (*STUB_MODEL.classes, *STUB_MODEL.functions, *STUB_MODEL.attributes) if not _is_dunder(name)
+    }
     runtime = _runtime_names()
 
     assert sorted(runtime - stub_names) == [], "exported by luna._native but missing from _native.pyi"

@@ -1,10 +1,4 @@
-"""Cache configuration.
-
-Every resource kind has its own :class:`Limit`: turn it off, cap the entry count (least
-recently used entries are evicted in batches), or expire entries some time after their last
-update. Policies can be swapped at runtime with :meth:`luna.Bot.set_cache_policy`, and the
-cache can be cleared per resource, per guild, or entirely.
-"""
+"""Cache limits per resource kind. Swap them at runtime with :meth:`luna.Bot.set_cache_policy`."""
 
 from __future__ import annotations
 

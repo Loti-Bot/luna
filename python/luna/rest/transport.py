@@ -1,8 +1,4 @@
-"""The request path shared by every endpoint group.
-
-Each module in :mod:`luna.rest.endpoints` subclasses :class:`Transport` with the routes of one
-Discord resource; :class:`~luna.rest.HTTPClient` and :class:`~luna.rest.OAuth2Client` combine them.
-"""
+"""The request path shared by every endpoint group."""
 
 from __future__ import annotations
 
@@ -44,6 +40,13 @@ def query(**values: QueryValue) -> list[tuple[str, str]]:
     return pairs
 
 
+def _attachments(files: Sequence[File] | Mapping[str, File]) -> list[tuple[str, str, bytes, str | None]]:
+    named_files = (
+        files.items() if isinstance(files, Mapping) else ((f"files[{index}]", file) for index, file in enumerate(files))
+    )
+    return [(field, file.filename, file.data, file.content_type) for field, file in named_files]
+
+
 class Transport:
     __slots__: tuple[str, ...] = ("_bearer", "_failures", "_native", "rewrite")
 
@@ -51,10 +54,7 @@ class Transport:
     _bearer: str | None
     _failures: Counter[tuple[str, int]]
     rewrite: Callable[[Route, bytes], bytes] | None
-    """Given each request's route and encoded JSON body as it is about to be sent, returns the body to send.
-
-    A bot sets this to change what it says in one place, such as wording it in the reader's language.
-    """
+    """Given a request's route and encoded JSON body, returns the body to send instead."""
 
     def __init__(self, native: RestClient, *, bearer: str | None = None) -> None:
         self._native = native
@@ -70,10 +70,7 @@ class Transport:
         return self._native.stats()
 
     def take_failures(self) -> Counter[tuple[str, int]]:
-        """Responses outside 2xx since the last call, by ``"METHOD /template"`` and status.
-
-        The native counters only say how many requests failed; this says which routes did.
-        """
+        """Responses outside 2xx since the last call, by ``"METHOD /template"`` and status."""
         taken, self._failures = self._failures, Counter()
         return taken
 
@@ -98,10 +95,7 @@ class Transport:
         body = json if isinstance(json, bytes) or json is None else _encoder.encode(json)
         if body and self.rewrite:
             body = self.rewrite(route, body)
-        attachments: list[tuple[str, str, bytes, str | None]] = []
-        if files:
-            named = files.items() if isinstance(files, Mapping) else ((f"files[{i}]", f) for i, f in enumerate(files))
-            attachments = [(field, f.filename, f.data, f.content_type) for field, f in named]
+
         response = await self._native.request(
             route.method,
             route.template,
@@ -109,7 +103,7 @@ class Transport:
             query=query,
             json=body,
             form=form,
-            files=attachments,
+            files=_attachments(files),
             reason=reason,
             authenticated=authenticated,
             bearer=self._bearer if authenticated else None,
@@ -118,13 +112,14 @@ class Transport:
         )
         if 200 <= response.status < 300:  # noqa: PLR2004
             return response
-        key = f"{route.method} {route.template}"
-        self._failures[key, response.status] += 1
+
+        route_label = f"{route.method} {route.template}"
+        self._failures[route_label, response.status] += 1
         raise http_error(
             response.status,
             response.body,
             response.retry_after,
-            route=key,
+            route=route_label,
             request_id=response.request_id,
         )
 

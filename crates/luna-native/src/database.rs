@@ -7,9 +7,9 @@ use crate::errors::DatabaseError;
 
 /// Raised as `DatabaseError(kind, message, model, fields)`; `luna.errors` turns `kind` into the
 /// matching exception class.
-fn err(e: DbError) -> PyErr {
-    let msg = e.to_string();
-    let (kind, model, fields) = match e {
+fn to_py_err(error: DbError) -> PyErr {
+    let message = error.to_string();
+    let (kind, model, fields) = match error {
         DbError::Connect(_) => ("unavailable", None, Vec::new()),
         DbError::Schema(_) => ("schema", None, Vec::new()),
         DbError::Query(_) => ("query", None, Vec::new()),
@@ -20,11 +20,12 @@ fn err(e: DbError) -> PyErr {
         DbError::TransactionClosed => ("closed", None, Vec::new()),
         DbError::Backend(_) => ("backend", None, Vec::new()),
     };
-    DatabaseError::new_err((kind, msg, model, fields))
+
+    DatabaseError::new_err((kind, message, model, fields))
 }
 
-fn bytes(v: &[u8]) -> Py<PyBytes> {
-    Python::attach(|py| PyBytes::new(py, v).unbind())
+fn py_bytes(bytes: &[u8]) -> Py<PyBytes> {
+    Python::attach(|py| PyBytes::new(py, bytes).unbind())
 }
 
 #[pyclass(frozen, module = "luna._native")]
@@ -37,10 +38,10 @@ impl DatabaseEngine {
     /// `schema` is the JSON model list built by `luna.database`.
     #[staticmethod]
     fn connect(py: Python<'_>, url: String, schema: Vec<u8>) -> PyResult<Bound<'_, PyAny>> {
-        let schema = Schema::from_json(&schema).map_err(err)?;
+        let schema = Schema::from_json(&schema).map_err(to_py_err)?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             luna_core::install_crypto_provider();
-            let inner = Database::connect(&url, schema).await.map_err(err)?;
+            let inner = Database::connect(&url, schema).await.map_err(to_py_err)?;
             Ok(DatabaseEngine { inner })
         })
     }
@@ -51,27 +52,29 @@ impl DatabaseEngine {
     }
 
     fn run<'py>(&self, py: Python<'py>, request: Vec<u8>) -> PyResult<Bound<'py, PyAny>> {
-        let db = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move { Ok(bytes(&db.run(&request).await.map_err(err)?)) })
+        let database = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            Ok(py_bytes(&database.run(&request).await.map_err(to_py_err)?))
+        })
     }
 
     fn push<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let db = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move { db.push().await.map_err(err) })
+        let database = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move { database.push().await.map_err(to_py_err) })
     }
 
     fn begin<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let db = self.inner.clone();
+        let database = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let inner = db.begin().await.map_err(err)?;
+            let inner = database.begin().await.map_err(to_py_err)?;
             Ok(DatabaseSession { inner })
         })
     }
 
     fn close<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let db = self.inner.clone();
+        let database = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            db.close().await;
+            database.close().await;
             Ok(())
         })
     }
@@ -89,17 +92,19 @@ pub struct DatabaseSession {
 #[pymethods]
 impl DatabaseSession {
     fn run<'py>(&self, py: Python<'py>, request: Vec<u8>) -> PyResult<Bound<'py, PyAny>> {
-        let tx = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move { Ok(bytes(&tx.run(&request).await.map_err(err)?)) })
+        let session = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            Ok(py_bytes(&session.run(&request).await.map_err(to_py_err)?))
+        })
     }
 
     fn commit<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let tx = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move { tx.commit().await.map_err(err) })
+        let session = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move { session.commit().await.map_err(to_py_err) })
     }
 
     fn rollback<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let tx = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move { tx.rollback().await.map_err(err) })
+        let session = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move { session.rollback().await.map_err(to_py_err) })
     }
 }

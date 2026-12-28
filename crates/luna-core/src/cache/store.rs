@@ -1,8 +1,4 @@
-//! A map with per-entry access times, TTL and batched approximate-LRU eviction.
-//!
-//! Each entry carries two `u32` second counters instead of a linked list, so recency costs
-//! 8 bytes per entry and reads only need a shared lock. When the store overflows, the oldest
-//! sixteenth is found with a selection pass and removed in one batch.
+//! A map with TTL and batched approximate-LRU eviction. Recency is a `u32` per entry, so reads share a lock.
 
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
@@ -51,8 +47,7 @@ impl<V> Slot<V> {
 
     fn touch(&self, now: u32) {
         let now = now.min(PINNED - 1);
-        // Reads of a hot entry would otherwise all write the same cache line; the clock only
-        // ticks once a second, so most reads find the value already current and skip the store.
+        // Skipping the store when the second has not changed keeps hot reads from contending on one cache line.
         let touched = self.touched.load(Ordering::Relaxed);
         if touched != PINNED && touched != now {
             self.touched.store(now, Ordering::Relaxed);
@@ -60,8 +55,12 @@ impl<V> Slot<V> {
     }
 
     fn expired(&self, policy: &ResourcePolicy, now: u32) -> bool {
-        !self.pinned() && policy.ttl.is_some_and(|ttl| u64::from(now.saturating_sub(self.written)) >= ttl.as_secs())
+        !self.pinned() && is_expired(policy, self.written, now)
     }
+}
+
+fn is_expired(policy: &ResourcePolicy, written: u32, now: u32) -> bool {
+    policy.ttl.is_some_and(|ttl| u64::from(now.saturating_sub(written)) >= ttl.as_secs())
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -72,7 +71,7 @@ pub struct StoreStats {
     pub evictions: u64,
 }
 
-/// Groups entries (members by guild, emojis by guild) so a group can be listed without a scan.
+/// Groups entries, such as members by guild, so a group can be listed without a scan.
 pub type GroupOf<K, V> = fn(&K, &V) -> u64;
 
 #[derive(Debug)]
@@ -99,8 +98,8 @@ impl<K: Eq + Hash + Copy, V> Inner<K, V> {
     fn insert(&mut self, group: Option<GroupOf<K, V>>, key: K, slot: Slot<V>) {
         if let Some(group) = group {
             if let Some(old) = self.slots.get(&key) {
-                let g = group(&key, &old.value);
-                self.ungroup(g, &key);
+                let old_group = group(&key, &old.value);
+                ungroup(&mut self.groups, old_group, &key);
             }
             self.groups.entry(group(&key, &slot.value)).or_default().insert(key);
         }
@@ -110,31 +109,29 @@ impl<K: Eq + Hash + Copy, V> Inner<K, V> {
     fn remove(&mut self, group: Option<GroupOf<K, V>>, key: &K) -> Option<Slot<V>> {
         let slot = self.slots.remove(key)?;
         if let Some(group) = group {
-            self.ungroup(group(key, &slot.value), key);
+            ungroup(&mut self.groups, group(key, &slot.value), key);
         }
         Some(slot)
     }
 
-    fn ungroup(&mut self, g: u64, key: &K) {
-        ungroup(&mut self.groups, g, key);
-    }
-
     fn retain(&mut self, group: Option<GroupOf<K, V>>, mut keep: impl FnMut(&K, &Slot<V>) -> bool) -> usize {
-        let before = self.slots.len();
+        let count_before = self.slots.len();
+
         match group {
-            None => self.slots.retain(|k, s| keep(k, s)),
+            None => self.slots.retain(|key, slot| keep(key, slot)),
             Some(group) => {
                 let groups = &mut self.groups;
-                self.slots.retain(|k, s| {
-                    let kept = keep(k, s);
-                    if !kept {
-                        ungroup(groups, group(k, &s.value), k);
+                self.slots.retain(|key, slot| {
+                    let is_kept = keep(key, slot);
+                    if !is_kept {
+                        ungroup(groups, group(key, &slot.value), key);
                     }
-                    kept
+                    is_kept
                 });
             }
         }
-        before - self.slots.len()
+
+        count_before - self.slots.len()
     }
 
     fn shrink(&mut self) {
@@ -143,12 +140,12 @@ impl<K: Eq + Hash + Copy, V> Inner<K, V> {
     }
 }
 
-fn ungroup<K: Eq + Hash>(groups: &mut FastMap<u64, FastSet<K>>, g: u64, key: &K) {
-    if let Some(set) = groups.get_mut(&g) {
-        set.remove(key);
-        if set.is_empty() {
-            groups.remove(&g);
-        }
+fn ungroup<K: Eq + Hash>(groups: &mut FastMap<u64, FastSet<K>>, group: u64, key: &K) {
+    let Some(keys) = groups.get_mut(&group) else { return };
+
+    keys.remove(key);
+    if keys.is_empty() {
+        groups.remove(&group);
     }
 }
 
@@ -194,10 +191,6 @@ impl<K: Eq + Hash + Copy, V> Store<K, V> {
         self.enabled.load(Ordering::Relaxed)
     }
 
-    fn expired(policy: &ResourcePolicy, written: u32, now: u32) -> bool {
-        policy.ttl.is_some_and(|ttl| u64::from(now.saturating_sub(written)) >= ttl.as_secs())
-    }
-
     #[must_use]
     pub fn get(&self, key: &K, now: u32) -> Option<Arc<V>> {
         let map = self.map.read();
@@ -217,7 +210,7 @@ impl<K: Eq + Hash + Copy, V> Store<K, V> {
     /// Like [`Store::get`] but without updating recency or hit counters.
     #[must_use]
     pub fn peek(&self, key: &K) -> Option<Arc<V>> {
-        self.map.read().slots.get(key).map(|s| Arc::clone(&s.value))
+        self.map.read().slots.get(key).map(|slot| Arc::clone(&slot.value))
     }
 
     pub fn insert(&self, key: K, value: V, now: u32) {
@@ -228,8 +221,7 @@ impl<K: Eq + Hash + Copy, V> Store<K, V> {
         self.put(key, value, now, now.min(PINNED - 1));
     }
 
-    /// Inserts an entry that capacity eviction and TTL leave alone until it is removed or
-    /// replaced, for the few entries the library itself depends on.
+    /// Capacity eviction and TTL leave a pinned entry alone until it is removed or replaced.
     pub fn insert_pinned(&self, key: K, value: V, now: u32) {
         self.put(key, Arc::new(value), now, PINNED);
     }
@@ -243,12 +235,12 @@ impl<K: Eq + Hash + Copy, V> Store<K, V> {
         self.enforce_capacity(&mut map);
     }
 
-    /// Inserts many entries with the same result as calling [`Store::insert`] for each, but
-    /// takes the lock once per chunk. Entries for which `unchanged(old, new)` holds are left
-    /// as they are, like a caller that peeks before inserting.
+    /// [`Store::insert`] for many entries, taking the lock once per chunk. Entries for which
+    /// `unchanged(old, new)` holds are left as they are.
     pub fn insert_many(&self, entries: impl IntoIterator<Item = (K, V)>, now: u32, unchanged: impl Fn(&V, &V) -> bool) {
         // Bounded so a 100k-member guild does not block readers for the whole batch.
         const CHUNK: usize = 1024;
+
         let mut entries = entries.into_iter().peekable();
         while entries.peek().is_some() {
             let mut map = self.map.write();
@@ -256,7 +248,7 @@ impl<K: Eq + Hash + Copy, V> Store<K, V> {
                 return;
             }
             for (key, value) in entries.by_ref().take(CHUNK) {
-                if map.slots.get(&key).is_some_and(|s| unchanged(&s.value, &value)) {
+                if map.slots.get(&key).is_some_and(|slot| unchanged(&slot.value, &value)) {
                     continue;
                 }
                 let slot = Slot { value: Arc::new(value), touched: AtomicU32::new(now.min(PINNED - 1)), written: now };
@@ -266,46 +258,51 @@ impl<K: Eq + Hash + Copy, V> Store<K, V> {
         }
     }
 
-    /// Replaces an existing entry with `f(old)`. Missing entries are left missing.
-    pub fn update(&self, key: &K, now: u32, f: impl FnOnce(&V) -> V) -> bool {
+    /// Returns whether the entry existed; missing entries are left missing.
+    pub fn update(&self, key: &K, now: u32, change: impl FnOnce(&V) -> V) -> bool {
         let mut map = self.map.write();
         let Some(slot) = map.slots.get_mut(key) else { return false };
-        let value = Arc::new(f(&slot.value));
-        let moved = self.group.map(|group| (group(key, &slot.value), group(key, &value)));
+
+        let value = Arc::new(change(&slot.value));
+        let old_and_new_group = self.group.map(|group| (group(key, &slot.value), group(key, &value)));
         slot.value = value;
         slot.written = now;
         slot.touch(now);
-        if let Some((old, new)) = moved
-            && old != new
+
+        if let Some((old_group, new_group)) = old_and_new_group
+            && old_group != new_group
         {
-            map.ungroup(old, key);
-            map.groups.entry(new).or_default().insert(*key);
+            ungroup(&mut map.groups, old_group, key);
+            map.groups.entry(new_group).or_default().insert(*key);
         }
+
         true
     }
 
     pub fn remove(&self, key: &K) -> Option<Arc<V>> {
-        self.map.write().remove(self.group, key).map(|s| s.value)
+        self.map.write().remove(self.group, key).map(|slot| slot.value)
     }
 
     pub fn retain(&self, mut keep: impl FnMut(&K, &V) -> bool) -> usize {
-        self.map.write().retain(self.group, |k, s| keep(k, &s.value))
+        self.map.write().retain(self.group, |key, slot| keep(key, &slot.value))
     }
 
-    /// Removes one group's entries through the index; a store without one scans instead.
+    /// Removes nothing from a store that was not built with [`Store::grouped`].
     pub fn remove_group(&self, group: u64) -> usize {
         let Some(group_of) = self.group else { return 0 };
         let mut map = self.map.write();
         let Some(keys) = map.groups.remove(&group) else { return 0 };
-        let mut removed = 0;
-        for k in &keys {
+
+        let mut removed_count = 0;
+        for key in &keys {
             // A key is only in the index of the group its value belongs to, so no other set holds it.
-            if map.slots.get(k).is_some_and(|s| group_of(k, &s.value) == group) {
-                let _ = map.slots.remove(k);
-                removed += 1;
+            if map.slots.get(key).is_some_and(|slot| group_of(key, &slot.value) == group) {
+                let _ = map.slots.remove(key);
+                removed_count += 1;
             }
         }
-        removed
+
+        removed_count
     }
 
     pub fn clear(&self) {
@@ -322,37 +319,41 @@ impl<K: Eq + Hash + Copy, V> Store<K, V> {
 
     fn sweep_locked(map: &mut Inner<K, V>, group: Option<GroupOf<K, V>>, now: u32) -> usize {
         let policy = map.policy;
-        let removed = if policy.ttl.is_some() { map.retain(group, |_, s| !s.expired(&policy, now)) } else { 0 };
+        let removed_count =
+            if policy.ttl.is_some() { map.retain(group, |_, slot| !slot.expired(&policy, now)) } else { 0 };
+
         if map.slots.capacity() > map.slots.len().saturating_mul(2).max(64) {
             map.shrink();
         }
-        removed
+
+        removed_count
     }
 
     fn enforce_capacity(&self, map: &mut Inner<K, V>) {
-        let Some(max) = map.policy.max_entries else { return };
-        if map.slots.len() <= max {
+        let Some(max_entries) = map.policy.max_entries else { return };
+        if map.slots.len() <= max_entries {
             return;
         }
-        let target = max.saturating_sub(max / 16);
-        let mut times: Vec<u32> =
-            map.slots.values().filter(|s| !s.pinned()).map(|s| s.touched.load(Ordering::Relaxed)).collect();
-        let excess = (map.slots.len() - target).min(times.len());
-        if excess == 0 {
+
+        let target_count = max_entries.saturating_sub(max_entries / 16);
+        let mut touch_times: Vec<u32> =
+            map.slots.values().filter(|slot| !slot.pinned()).map(|slot| slot.touched.load(Ordering::Relaxed)).collect();
+        let excess_count = (map.slots.len() - target_count).min(touch_times.len());
+        if excess_count == 0 {
             return;
         }
-        let (_, cutoff, _) = times.select_nth_unstable(excess - 1);
+
+        let (_, cutoff, _) = touch_times.select_nth_unstable(excess_count - 1);
         let cutoff = *cutoff;
-        let mut removed = 0;
-        let _ = map.retain(self.group, |_, s| {
-            if removed < excess && !s.pinned() && s.touched.load(Ordering::Relaxed) <= cutoff {
-                removed += 1;
-                false
-            } else {
-                true
-            }
+        let mut evicted_count = 0;
+        let _ = map.retain(self.group, |_, slot| {
+            // Many entries can share the cutoff second, so the count has to stop the eviction too.
+            let is_evicted =
+                evicted_count < excess_count && !slot.pinned() && slot.touched.load(Ordering::Relaxed) <= cutoff;
+            evicted_count += usize::from(is_evicted);
+            !is_evicted
         });
-        self.evictions.fetch_add(removed as u64, Ordering::Relaxed);
+        self.evictions.fetch_add(evicted_count as u64, Ordering::Relaxed);
     }
 
     #[must_use]
@@ -378,27 +379,27 @@ impl<K: Eq + Hash + Copy, V> Store<K, V> {
     /// Values with their age in seconds, for snapshots.
     #[must_use]
     pub fn export(&self, now: u32) -> Vec<(Arc<V>, u32)> {
-        self.map.read().slots.values().map(|s| (Arc::clone(&s.value), now.saturating_sub(s.written))).collect()
+        self.map.read().slots.values().map(|slot| (Arc::clone(&slot.value), now.saturating_sub(slot.written))).collect()
     }
 
-    pub fn filter_values(&self, mut f: impl FnMut(&V) -> bool) -> Vec<Arc<V>> {
-        self.map.read().slots.values().filter(|s| f(&s.value)).map(|s| Arc::clone(&s.value)).collect()
+    pub fn filter_values(&self, mut matches: impl FnMut(&V) -> bool) -> Vec<Arc<V>> {
+        self.map.read().slots.values().filter(|slot| matches(&slot.value)).map(|slot| Arc::clone(&slot.value)).collect()
     }
 
-    /// One group's entries, from the index of a [`Store::grouped`] store; empty for any other store.
+    /// Empty for a store that was not built with [`Store::grouped`].
     #[must_use]
     pub fn group_values(&self, group: u64) -> Vec<Arc<V>> {
         let map = self.map.read();
         map.groups
             .get(&group)
-            .map(|keys| keys.iter().filter_map(|k| map.slots.get(k)).map(|s| Arc::clone(&s.value)).collect())
+            .map(|keys| keys.iter().filter_map(|key| map.slots.get(key)).map(|slot| Arc::clone(&slot.value)).collect())
             .unwrap_or_default()
     }
 
     pub(crate) fn insert_aged(&self, key: K, value: V, now: u32, age: u32) {
         let mut map = self.map.write();
         let written = now.saturating_sub(age);
-        if !map.policy.enabled || Self::expired(&map.policy, written, now) {
+        if !map.policy.enabled || is_expired(&map.policy, written, now) {
             return;
         }
         map.insert(self.group, key, Slot { value: Arc::new(value), touched: AtomicU32::new(now), written });
@@ -417,8 +418,8 @@ mod tests {
     #[test]
     fn evicts_least_recently_touched() {
         let store: Store<u64, u64> = Store::new(ResourcePolicy::bounded(32));
-        for i in 0..32 {
-            store.insert(i, i, u32::try_from(i).unwrap());
+        for key in 0..32 {
+            store.insert(key, key, u32::try_from(key).unwrap());
         }
         assert!(store.get(&0, 100).is_some());
         store.insert(99, 99, 101);
@@ -433,8 +434,8 @@ mod tests {
         let policy = ResourcePolicy { enabled: true, max_entries: Some(16), ttl: Some(Duration::from_secs(10)) };
         let store: Store<u64, u64> = Store::new(policy);
         store.insert_pinned(0, 0, 0);
-        for i in 1..100 {
-            store.insert(i, i, u32::try_from(i).unwrap());
+        for key in 1..100 {
+            store.insert(key, key, u32::try_from(key).unwrap());
         }
         assert!(store.len() <= 16);
         assert!(store.get(&0, 1000).is_some(), "pinned entry is neither evicted nor expired");
@@ -456,21 +457,21 @@ mod tests {
     }
 
     fn grouped(policy: ResourcePolicy) -> Store<(u64, u64), u64> {
-        Store::grouped(policy, |&(g, _), _| g)
+        Store::grouped(policy, |&(group, _), _| group)
     }
 
-    fn sorted(store: &Store<(u64, u64), u64>, g: u64) -> Vec<u64> {
-        let mut v: Vec<u64> = store.group_values(g).iter().map(|v| **v).collect();
-        v.sort_unstable();
-        v
+    fn sorted(store: &Store<(u64, u64), u64>, group: u64) -> Vec<u64> {
+        let mut values: Vec<u64> = store.group_values(group).iter().map(|value| **value).collect();
+        values.sort_unstable();
+        values
     }
 
     #[test]
     fn groups_follow_inserts_removals_and_eviction() {
         let store = grouped(ResourcePolicy::bounded(64));
-        for g in 0..4 {
-            for u in 0..10 {
-                store.insert((g, u), g * 100 + u, 0);
+        for group in 0..4 {
+            for user in 0..10 {
+                store.insert((group, user), group * 100 + user, 0);
             }
         }
         assert_eq!(sorted(&store, 2), (200..210).collect::<Vec<_>>());
@@ -481,10 +482,10 @@ mod tests {
         assert_eq!(store.remove_group(1), 10);
         assert!(store.group_values(1).is_empty());
         assert_eq!(store.len(), 29);
-        for u in 0..100 {
-            store.insert((9, u), u, 1);
+        for user in 0..100 {
+            store.insert((9, user), user, 1);
         }
-        let listed: usize = (0..10).map(|g| store.group_values(g).len()).sum();
+        let listed: usize = (0..10).map(|group| store.group_values(group).len()).sum();
         assert_eq!(listed, store.len(), "eviction keeps the index in step with the map");
     }
 
@@ -539,8 +540,8 @@ mod tests {
         for _ in 0..3 {
             assert!(store.get(&0, 7).is_some());
         }
-        for i in 1..100 {
-            store.insert(i, i, 10);
+        for key in 1..100 {
+            store.insert(key, key, 10);
         }
         assert!(store.peek(&0).is_some(), "a read never turns a pin into a timestamp");
     }
@@ -548,8 +549,8 @@ mod tests {
     #[test]
     fn shrinking_policy_evicts_immediately() {
         let store: Store<u64, u64> = Store::new(ResourcePolicy::UNBOUNDED);
-        for i in 0..100 {
-            store.insert(i, i, 0);
+        for key in 0..100 {
+            store.insert(key, key, 0);
         }
         store.set_policy(ResourcePolicy::bounded(10), 0);
         assert!(store.len() <= 10);
