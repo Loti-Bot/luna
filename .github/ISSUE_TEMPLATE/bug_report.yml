@@ -1,0 +1,37 @@
+name: Bug report
+description: Something in Luna doesn't work as documented
+labels: [bug]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What happened?
+      description: Say what you expected as well.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Code to reproduce it
+      description: The smallest bot or script that shows the problem. Remove your token.
+      render: python
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Traceback or logs
+      render: text
+  - type: input
+    id: version
+    attributes:
+      label: Luna version or commit
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Python version and operating system
+      placeholder: Python 3.13.1, Ubuntu 24.04
+    validations:
+      required: true
