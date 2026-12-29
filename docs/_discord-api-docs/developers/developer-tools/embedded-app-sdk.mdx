@@ -47,7 +47,7 @@ Resolves when your app has successfully connected to the Discord client.
 #### Supported Platforms
 | Web | iOS | Android |
 |-----|-----|---------|
-| ✅   | ✅   | ✅       |
+| ✅  | ✅  | ✅      |
 
 #### Required Scopes
 
@@ -77,7 +77,7 @@ Used to subscribe to a specific event from the list of [SDK Events](/developers/
 #### Supported Platforms
 | Web | iOS | Android |
 |-----|-----|---------|
-| ✅   | ✅   | ✅       |
+| ✅  | ✅  | ✅      |
 
 #### Required Scopes
 
@@ -104,7 +104,7 @@ Used to unsubscribe to [SDK Events](/developers/developer-tools/embedded-app-sdk
 #### Supported Platforms
 | Web | iOS | Android |
 |-----|-----|---------|
-| ✅   | ✅   | ✅       |
+| ✅  | ✅  | ✅      |
 
 #### Required Scopes
 
@@ -133,7 +133,7 @@ Used to close your app with a specified code and reason.
 #### Supported Platforms
 | Web | iOS | Android |
 |-----|-----|---------|
-| ✅   | ✅   | ✅       |
+| ✅  | ✅  | ✅      |
 
 #### Required Scopes
 
@@ -161,7 +161,7 @@ Developers can use these commands to interact with the Discord client. The follo
 |-----------------------------------------------------------------------------------------------------------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | [authenticate](/developers/developer-tools/embedded-app-sdk#authenticate)                                                         | Authenticate an existing client with your app                                                                                                                                                                                                                                                                                                                                                                              |
 | [authorize](/developers/developer-tools/embedded-app-sdk#authorize)                                                               | Authorize a new client with your app                                                                                                                                                                                                                                                                                                                                                                                       |
-| [captureLog](/developers/developer-tools/embedded-app-sdk#capturelog)                                                             | Forward logs to your own logger                                                                                                                                                                                                                                                                                                                                                                                            |
+| [captureLog](/developers/developer-tools/embedded-app-sdk#capturelog)                                                             | Sends a log message to the Discord client's logs. The SDK already forwards console calls this way unless `disableConsoleLogOverride` is set.                                                                                                                                                                                                                                                                               |
 | [encourageHardwareAcceleration](/developers/developer-tools/embedded-app-sdk#encouragehardwareacceleration)                       | Presents a modal dialog to allow enabling of hardware acceleration                                                                                                                                                                                                                                                                                                                                                         |
 | [getActivityInstanceConnectedParticipants](/developers/developer-tools/embedded-app-sdk#getactivityinstanceconnectedparticipants) | Returns all participants connected to the instance                                                                                                                                                                                                                                                                                                                                                                         |
 | [getChannel](/developers/developer-tools/embedded-app-sdk#getchannel)                                                             | Returns information about the channel, per the channel_id                                                                                                                                                                                                                                                                                                                                                                  |
@@ -174,6 +174,7 @@ Developers can use these commands to interact with the Discord client. The follo
 | [openExternalLink](/developers/developer-tools/embedded-app-sdk#openexternallink)                                                 | Allows for opening an external link from within the Discord client                                                                                                                                                                                                                                                                                                                                                         |
 | [openInviteDialog](/developers/developer-tools/embedded-app-sdk#openinvitedialog)                                                 | Presents a modal dialog with Channel Invite UI without requiring additional OAuth scopes                                                                                                                                                                                                                                                                                                                                   |
 | [openShareMomentDialog](/developers/developer-tools/embedded-app-sdk#opensharemomentdialog)                                       | Presents a modal dialog to share media to a channel or DM                                                                                                                                                                                                                                                                                                                                                                  |
+| [requestProxyTicketRefresh](/developers/developer-tools/embedded-app-sdk#requestproxyticketrefresh)                               | Returns a new proxy ticket to refresh your app's proxy authentication token                                                                                                                                                                                                                                                                                                                                                |
 | [setActivity](/developers/developer-tools/embedded-app-sdk#setactivity)                                                           | Modifies how your activity's rich presence is displayed in the Discord client                                                                                                                                                                                                                                                                                                                                              |
 | [setConfig](/developers/developer-tools/embedded-app-sdk#setconfig)                                                               | Set whether or not the PIP (picture-in-picture) is interactive                                                                                                                                                                                                                                                                                                                                                             |
 | [setOrientationLockState](/developers/developer-tools/embedded-app-sdk#setorientationlockstate)                                   | Set options for orientation and picture-in-picture (PIP) modes                                                                                                                                                                                                                                                                                                                                                             |
@@ -188,7 +189,7 @@ Authenticate an existing client with your app.
 #### Supported Platforms
 | Web | iOS | Android |
 |-----|-----|---------|
-| ✅   | ✅   | ✅       |
+| ✅  | ✅  | ✅      |
 
 #### Required Scopes
 
@@ -217,7 +218,7 @@ Authorize a new client with your app.
 #### Supported Platforms
 | Web | iOS | Android |
 |-----|-----|---------|
-| ✅   | ✅   | ✅       |
+| ✅  | ✅  | ✅      |
 
 #### Required Scopes
 
@@ -265,12 +266,12 @@ await discordSdk.commands.authorize({
 
 ### captureLog()
 
-Forward logs to your own logger.
+Sends a log message to the Discord client's logs. The SDK already forwards console calls this way unless `disableConsoleLogOverride` is set.
 
 #### Supported Platforms
 | Web | iOS | Android |
 |-----|-----|---------|
-| ✅   | ✅   | ✅       |
+| ✅  | ✅  | ✅      |
 
 #### Required Scopes
 
@@ -300,7 +301,7 @@ Presents a modal dialog to allow enabling of hardware acceleration.
 #### Supported Platforms
 | Web | iOS | Android |
 |-----|-----|---------|
-| ✅   | ⛔️  | ⛔️      |
+| ✅  | ⛔️  | ⛔️      |
 
 #### Required Scopes
 
@@ -327,7 +328,7 @@ Returns all participants connected to the instance.
 #### Supported Platforms
 | Web | iOS | Android |
 |-----|-----|---------|
-| ✅   | ✅   | ✅       |
+| ✅  | ✅  | ✅      |
 
 #### Required Scopes
 
@@ -354,7 +355,7 @@ Returns information about the channel for a provided channel ID.
 #### Supported Platforms
 | Web | iOS | Android |
 |-----|-----|---------|
-| ✅   | ✅   | ✅       |
+| ✅  | ✅  | ✅      |
 
 #### Required Scopes
 
@@ -383,7 +384,7 @@ Returns permissions for the current user in the currently connected channel.
 #### Supported Platforms
 | Web | iOS | Android |
 |-----|-----|---------|
-| ✅   | ✅   | ✅       |
+| ✅  | ✅  | ✅      |
 
 #### Required Scopes
 
@@ -410,7 +411,7 @@ Returns a list of entitlements for the current user.
 #### Supported Platforms
 | Web | iOS | Android |
 |-----|-----|---------|
-| ✅   | ✅   | ✅       |
+| ✅  | ✅  | ✅      |
 
 #### Required Scopes
 
@@ -437,7 +438,7 @@ Returns information about supported platform behaviors.
 #### Supported Platforms
 | Web | iOS | Android |
 |-----|-----|---------|
-| ✅   | ✅   | ✅       |
+| ✅  | ✅  | ✅      |
 
 #### Required Scopes
 
@@ -466,7 +467,7 @@ Returns the current user's relationships.
 #### Supported Platforms
 | Web | iOS | Android |
 |-----|-----|---------|
-| ✅   | ✅   | ✅       |
+| ✅  | ✅  | ✅      |
 
 #### Required Scopes
 
@@ -497,7 +498,7 @@ Returns a list of SKU objects. SKUs without prices are automatically filtered ou
 #### Supported Platforms
 | Web | iOS | Android |
 |-----|-----|---------|
-| ✅   | ✅   | ✅       |
+| ✅  | ✅  | ✅      |
 
 #### Required Scopes
 
@@ -524,7 +525,7 @@ Presents the file upload flow in the Discord client.
 #### Supported Platforms
 | Web | iOS | Android |
 |-----|-----|---------|
-| ✅   | ✅   | ✅       |
+| ✅  | ✅  | ✅      |
 
 #### Required Scopes
 
@@ -551,7 +552,7 @@ Allows for opening an external link from within the Discord client.
 #### Supported Platforms
 | Web | iOS | Android |
 |-----|-----|---------|
-| ✅   | ✅   | ✅       |
+| ✅  | ✅  | ✅      |
 
 #### Required Scopes
 
@@ -580,7 +581,7 @@ Presents a modal dialog with Channel Invite UI without requiring additional OAut
 #### Supported Platforms
 | Web | iOS | Android |
 |-----|-----|---------|
-| ✅   | ✅   | ✅       |
+| ✅  | ✅  | ✅      |
 
 #### Required Scopes
 
@@ -607,7 +608,7 @@ Presents a modal dialog to share media to a channel or direct message.
 #### Supported Platforms
 | Web | iOS | Android |
 |-----|-----|---------|
-| ✅   | ⛔️  | ⛔️      |
+| ✅  | ⛔️  | ⛔️      |
 
 #### Required Scopes
 
@@ -629,6 +630,34 @@ await discordSdk.commands.openShareMomentDialog({
 
 ---
 
+### requestProxyTicketRefresh()
+
+Returns a new proxy ticket. Send it as the `discord_proxy_ticket` query parameter on a request through Discord's proxy to get a new proxy authentication token. See [Refreshing Proxy Tokens](/developers/activities/development-guides/multiplayer-experience#refreshing-proxy-tokens).
+
+#### Supported Platforms
+| Web | iOS | Android |
+|-----|-----|---------|
+| ✅  | ✅  | ✅      |
+
+#### Required Scopes
+
+No scopes required
+
+#### Signature
+
+<Monospace>
+requestProxyTicketRefresh(): Promise\<[RequestProxyTicketRefreshResponse](/developers/developer-tools/embedded-app-sdk#requestproxyticketrefreshresponse)\>
+</Monospace>
+
+#### Usage
+
+```js
+const {ticket} = await discordSdk.commands.requestProxyTicketRefresh();
+await fetch(`/api/session?discord_proxy_ticket=${encodeURIComponent(ticket)}`);
+```
+
+---
+
 ### setActivity()
 
 Modifies how your Activity's Rich Presence data is displayed in the Discord client. The inner `activity` field is a partial [Activity object](/developers/events/gateway-events#activity-object-activity-structure).
@@ -639,7 +668,7 @@ Read the guide on [Using Rich Presence with the Embedded App SDK](/developers/ri
 
 | Web | iOS | Android |
 |-----|-----|---------|
-| ✅   | ✅   | ✅       |
+| ✅  | ✅  | ✅      |
 
 #### Required Scopes
 
@@ -672,7 +701,7 @@ Set whether or not the PIP (picture-in-picture) is interactive.
 #### Supported Platforms
 | Web | iOS | Android |
 |-----|-----|---------|
-| ✅   | ⛔️  | ⛔️      |
+| ✅  | ⛔️  | ⛔️      |
 
 #### Required Scopes
 
@@ -701,7 +730,7 @@ Locks the application to specific orientations in each of the supported layout m
 #### Supported Platforms
 | Web | iOS | Android |
 |-----|-----|---------|
-| ⛔️  | ✅   | ✅       |
+| ⛔️  | ✅  | ✅      |
 
 #### Required Scopes
 
@@ -735,7 +764,7 @@ Presents the user with a modal to share a link
 #### Supported Platforms
 | Web | iOS | Android |
 |-----|-----|---------|
-| ✅   | ✅   | ✅       |
+| ✅  | ✅  | ✅      |
 
 #### Required Scopes
 
@@ -766,7 +795,7 @@ Launches the purchase flow for a specific SKU ID.
 #### Supported Platforms
 | Web | iOS | Android |
 |-----|-----|---------|
-| ✅   | ⛔️  | ⛔️      |
+| ✅  | ⛔️  | ⛔️      |
 
 #### Required Scopes
 
@@ -793,7 +822,7 @@ Returns the current user's locale.
 #### Supported Platforms
 | Web | iOS | Android |
 |-----|-----|---------|
-| ✅   | ✅   | ✅       |
+| ✅  | ✅  | ✅      |
 
 #### Required Scopes
 
@@ -817,21 +846,21 @@ await discordSdk.commands.userSettingsGetLocale();
 
 Developers may use the following events alongside the `subscribe()` SDK method to subscribe to events from Discord and supported devices.
 
-| Name                                                                                                                     | Description                                                                               |
-|--------------------------------------------------------------------------------------------------------------------------|-------------------------------------------------------------------------------------------|
-| [READY](/developers/developer-tools/embedded-app-sdk#ready)                                                              | non-subscription event sent immediately after connecting, contains server information     |
-| [ERROR](/developers/developer-tools/embedded-app-sdk#error)                                                              | non-subscription event sent when there is an error, including command responses           |
-| [VOICE_STATE_UPDATE](/developers/developer-tools/embedded-app-sdk#voicestateupdate)                                      | sent when a user's voice state changes in a subscribed voice channel (mute, volume, etc.) |
-| [SPEAKING_START](/developers/developer-tools/embedded-app-sdk#speakingstart)                                             | sent when a user in a subscribed voice channel speaks                                     |
-| [SPEAKING_STOP](/developers/developer-tools/embedded-app-sdk#speakingstop)                                               | sent when a user in a subscribed voice channel stops speaking                             |
-| [ACTIVITY_LAYOUT_MODE_UPDATE](/developers/developer-tools/embedded-app-sdk#activitylayoutmodeupdate)                     | Received when a user changes the layout mode in the Discord client                        |
-| [ORIENTATION_UPDATE](/developers/developer-tools/embedded-app-sdk#orientationupdate)                                     | Received when screen orientation changes                                                  |
-| [CURRENT_USER_UPDATE](/developers/developer-tools/embedded-app-sdk#currentuserupdate)                                    | Received when the current user object changes                                             |
-| [CURRENT_GUILD_MEMBER_UPDATE](/developers/developer-tools/embedded-app-sdk#currentguildmemberupdate)                     | Received when the current guild member object changes                                     |
-| [THERMAL_STATE_UPDATE](/developers/developer-tools/embedded-app-sdk#thermalstateupdate)                                  | Received when Android or iOS thermal states are surfaced to the Discord app               |
-| [ACTIVITY_INSTANCE_PARTICIPANTS_UPDATE](/developers/developer-tools/embedded-app-sdk#activityinstanceparticipantsupdate) | Received when the number of instance participants changes                                 |
-| [RELATIONSHIP_UPDATE](/developers/developer-tools/embedded-app-sdk#relationshipupdate)                                   | Received when a relationship of the current user is updated                               |
-| [ENTITLEMENT_CREATE](/developers/developer-tools/embedded-app-sdk#entitlementcreate)                                     | Received when an entitlement is created for a SKU                                         |
+| Name                                                                                                                        | Description                                                                               |
+|-----------------------------------------------------------------------------------------------------------------------------|-------------------------------------------------------------------------------------------|
+| [READY](/developers/developer-tools/embedded-app-sdk#ready)                                                                 | non-subscription event sent immediately after connecting, contains server information     |
+| [ERROR](/developers/developer-tools/embedded-app-sdk#error)                                                                 | non-subscription event sent when there is an error, including command responses           |
+| [VOICE_STATE_UPDATE](/developers/developer-tools/embedded-app-sdk#voice_state_update)                                       | sent when a user's voice state changes in a subscribed voice channel (mute, volume, etc.) |
+| [SPEAKING_START](/developers/developer-tools/embedded-app-sdk#speaking_start)                                               | sent when a user in a subscribed voice channel speaks                                     |
+| [SPEAKING_STOP](/developers/developer-tools/embedded-app-sdk#speaking_stop)                                                 | sent when a user in a subscribed voice channel stops speaking                             |
+| [ACTIVITY_LAYOUT_MODE_UPDATE](/developers/developer-tools/embedded-app-sdk#activity_layout_mode_update)                     | Received when a user changes the layout mode in the Discord client                        |
+| [ORIENTATION_UPDATE](/developers/developer-tools/embedded-app-sdk#orientation_update)                                       | Received when screen orientation changes                                                  |
+| [CURRENT_USER_UPDATE](/developers/developer-tools/embedded-app-sdk#current_user_update)                                     | Received when the current user object changes                                             |
+| [CURRENT_GUILD_MEMBER_UPDATE](/developers/developer-tools/embedded-app-sdk#current_guild_member_update)                     | Received when the current guild member object changes                                     |
+| [THERMAL_STATE_UPDATE](/developers/developer-tools/embedded-app-sdk#thermal_state_update)                                   | Received when Android or iOS thermal states are surfaced to the Discord app               |
+| [ACTIVITY_INSTANCE_PARTICIPANTS_UPDATE](/developers/developer-tools/embedded-app-sdk#activity_instance_participants_update) | Received when the number of instance participants changes                                 |
+| [RELATIONSHIP_UPDATE](/developers/developer-tools/embedded-app-sdk#relationship_update)                                     | Received when a relationship of the current user is updated                               |
+| [ENTITLEMENT_CREATE](/developers/developer-tools/embedded-app-sdk#entitlement_create)                                       | Received when an entitlement is created for a SKU                                         |
 
 
 ### READY
@@ -1503,6 +1532,12 @@ Coming soon! Not available during Developer Preview
 | Property | Type   |
 |----------|--------|
 | mediaUrl | string |
+
+#### RequestProxyTicketRefreshResponse
+
+| Property | Type   |
+|----------|--------|
+| ticket   | string |
 
 #### Party
 

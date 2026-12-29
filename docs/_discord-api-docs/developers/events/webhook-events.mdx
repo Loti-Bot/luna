@@ -163,7 +163,7 @@ The "Value" column corresponds to the event's `type` field value in the [event b
 <ManualAnchor id="application-authorized-application-authorized-example" />
 ###### Application Authorized Example
 
-```json
+```jsonc
 {
   "version": 1,
   "application_id": "1234560123453231555",
@@ -198,7 +198,7 @@ The "Value" column corresponds to the event's `type` field value in the [event b
 <ManualAnchor id="application-deauthorized-application-deauthorized-example" />
 ###### Application Deauthorized Example
 
-```json
+```jsonc
 {
   "version": 1,
   "application_id": "1234560123453231555",
@@ -217,7 +217,7 @@ The "Value" column corresponds to the event's `type` field value in the [event b
 
 ###### Discord Social SDK
 
-For [Discord Social SDK](/developers/discord-social-sdk) apps, `APPLICATION_DEAUTHORIZED` is the **only out-of-game signal that a user's link state has changed**. Listening for it is required to keep your application state in sync — if you miss the webhook, the [next token use will fail](/developers/discord-social-sdk/development-guides/account-linking-with-discord#when-refresh-fails) and the game should fall back to the [provisional account flow](/developers/discord-social-sdk/development-guides/provisional-accounts/overview#implementing-provisional-accounts).
+For [Discord Social SDK](/developers/discord-social-sdk/overview) apps, `APPLICATION_DEAUTHORIZED` is the **only out-of-game signal that a user's link state has changed**. Listening for it is required to keep your application state in sync — if you miss the webhook, the [next token use will fail](/developers/discord-social-sdk/development-guides/account-linking-with-discord#when-refresh-fails) and the game should fall back to the [provisional account flow](/developers/discord-social-sdk/development-guides/provisional-accounts/overview#implementing-provisional-accounts).
 
 Every revocation that fires this event is mechanically an [unmerge](/developers/discord-social-sdk/development-guides/provisional-accounts/unmerging-accounts#unmerging-provisional-accounts) — the merged Discord account reverts to a new provisional account, and the OAuth2 tokens for the Discord user become invalid. The triggers include:
 
@@ -345,7 +345,7 @@ The inner payload is a [lobby message object](/developers/events/webhook-events#
 
 ###### Lobby Message Create Example
 
-```json
+```jsonc
 {
   "version": 1,
   "application_id": "1234567765431056709",
@@ -379,7 +379,7 @@ The inner payload is a [lobby message object](/developers/events/webhook-events#
 
 ###### Lobby Message Update Example
 
-```json
+```jsonc
 {
   "version": 1,
   "application_id": "1234567765431056709",
@@ -443,7 +443,7 @@ The inner payload is a [message object](/developers/events/webhook-events#messag
 
 ###### Game Direct Message Create Example
 
-```json
+```jsonc
 {
   "version": 1,
   "application_id": "1234567765431056709",
@@ -477,7 +477,7 @@ The inner payload is a [message object](/developers/events/webhook-events#messag
 
 ###### Game Direct Message Update Example
 
-```json
+```jsonc
 {
   "version": 1,
   "application_id": "1234567765431056709",
@@ -508,7 +508,7 @@ The inner payload is a [message object](/developers/events/webhook-events#messag
 
 ###### Game Direct Message Delete Example
 
-```json
+```jsonc
 {
   "version": 1,
   "application_id": "1234567765431056709",
